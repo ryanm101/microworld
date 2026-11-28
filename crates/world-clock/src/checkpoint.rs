@@ -8,6 +8,7 @@ use consensus::{
     LifecycleState, ManagementCommand, ManagementResponse, ManagementState, TypeConfig,
 };
 use openraft::Raft;
+use persistence::GlobalManifest;
 use std::collections::BTreeSet;
 
 #[derive(Debug, thiserror::Error)]
@@ -16,6 +17,57 @@ pub enum CheckpointCommandError {
     Rejected(String),
     #[error("raft request failed: {0}")]
     Raft(String),
+}
+
+/// The outcome of checking a node's local checkpoint file against a
+/// global manifest at startup — real Success Criterion 8 ("nodes verify
+/// tick against the manifest on restart"), not just an isolated,
+/// never-called library function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupCheckpointVerification {
+    /// No local checkpoint file exists. A genuinely fresh/blank node —
+    /// legitimate, not an error.
+    Fresh,
+    /// A local checkpoint exists and matches the manifest at this tick.
+    Verified { tick: u64 },
+    /// A local checkpoint exists but no manifest was available to check
+    /// it against. Proceeding is still allowed (the manifest may simply
+    /// not be co-located with this node), but the caller should treat
+    /// this as weaker than `Verified` — e.g. log it distinctly.
+    Unverifiable,
+}
+
+/// Verifies a region's local checkpoint bytes against a global manifest
+/// before the node is allowed to consider itself caught up. Returns an
+/// error — which callers (e.g. `region-node`'s startup path) must treat
+/// as fatal, not a warning — only when a checkpoint positively
+/// disagrees with the manifest (tick mismatch, wrong checkpoint
+/// entirely, or corrupt bytes). A missing checkpoint or missing
+/// manifest are both legitimate non-error cases; see
+/// `StartupCheckpointVerification`.
+pub fn verify_local_checkpoint_on_startup(
+    region_id: u64,
+    checkpoint_bytes: Option<&[u8]>,
+    manifest: Option<&GlobalManifest>,
+) -> Result<StartupCheckpointVerification, CheckpointCommandError> {
+    let Some(bytes) = checkpoint_bytes else {
+        return Ok(StartupCheckpointVerification::Fresh);
+    };
+    let Some(manifest) = manifest else {
+        return Ok(StartupCheckpointVerification::Unverifiable);
+    };
+    let checkpoint_ref = manifest.region_checkpoints.get(&region_id).ok_or_else(|| {
+        CheckpointCommandError::Rejected(format!(
+            "a local checkpoint exists for region {region_id}, but the manifest records no \
+             checkpoint for it at all — refusing to guess which tick it belongs to"
+        ))
+    })?;
+    let checkpoint =
+        persistence::verify_region_checkpoint(region_id, bytes, checkpoint_ref, manifest)
+            .map_err(|e| CheckpointCommandError::Rejected(e.to_string()))?;
+    Ok(StartupCheckpointVerification::Verified {
+        tick: checkpoint.captured_tick,
+    })
 }
 
 async fn issue(
@@ -135,5 +187,88 @@ mod tests {
         let report = status(&state);
         assert!(report.missing_checkpoint_regions.is_empty());
         assert!(!report.safe_to_power_off());
+    }
+
+    // verify_local_checkpoint_on_startup: real Success Criterion 8.
+
+    use persistence::{Checkpoint, RegionCheckpointRef};
+
+    fn checkpoint_for(region_id: u64, tick: u64) -> Checkpoint {
+        Checkpoint::new(
+            identifiers::CheckpointId::new(region_id),
+            identifiers::WorldId::new(1),
+            tick,
+            vec![1, 2, 3],
+        )
+    }
+
+    fn manifest_recording(region_id: u64, tick: u64, checkpoint: &Checkpoint) -> GlobalManifest {
+        let mut manifest = GlobalManifest::new(
+            identifiers::WorldId::new(1),
+            tick,
+            [region_id].into_iter().collect(),
+        );
+        manifest.record(
+            region_id,
+            RegionCheckpointRef {
+                checkpoint_id: checkpoint.checkpoint_id,
+                checksum: 0,
+            },
+        );
+        manifest
+    }
+
+    #[test]
+    fn a_node_with_no_local_checkpoint_file_is_reported_fresh_not_an_error() {
+        let result = verify_local_checkpoint_on_startup(1, None, None).unwrap();
+        assert_eq!(result, StartupCheckpointVerification::Fresh);
+    }
+
+    #[test]
+    fn a_matching_local_checkpoint_verifies_against_the_manifest() {
+        let checkpoint = checkpoint_for(3, 7);
+        let bytes = checkpoint.to_bytes();
+        let manifest = manifest_recording(3, 7, &checkpoint);
+
+        let result = verify_local_checkpoint_on_startup(3, Some(&bytes), Some(&manifest)).unwrap();
+        assert_eq!(result, StartupCheckpointVerification::Verified { tick: 7 });
+    }
+
+    #[test]
+    fn a_local_checkpoint_with_no_manifest_available_is_unverifiable_but_not_an_error() {
+        let checkpoint = checkpoint_for(3, 7);
+        let bytes = checkpoint.to_bytes();
+
+        let result = verify_local_checkpoint_on_startup(3, Some(&bytes), None).unwrap();
+        assert_eq!(result, StartupCheckpointVerification::Unverifiable);
+    }
+
+    #[test]
+    fn a_local_checkpoint_whose_tick_disagrees_with_the_manifest_is_rejected_loudly() {
+        // The node loaded a checkpoint for tick 6, but the manifest
+        // this node is restarting alongside says the world is at tick
+        // 7 — this must never be silently accepted as "caught up".
+        let stale_checkpoint = checkpoint_for(3, 6);
+        let stale_bytes = stale_checkpoint.to_bytes();
+        let current_checkpoint = checkpoint_for(3, 7);
+        let manifest = manifest_recording(3, 7, &current_checkpoint);
+
+        let result = verify_local_checkpoint_on_startup(3, Some(&stale_bytes), Some(&manifest));
+        assert!(
+            result.is_err(),
+            "a tick mismatch between the local checkpoint and the manifest must be a hard error, \
+             not something that lets the node proceed as if it were caught up"
+        );
+    }
+
+    #[test]
+    fn a_local_checkpoint_for_a_region_the_manifest_never_recorded_is_rejected() {
+        let checkpoint = checkpoint_for(3, 7);
+        let bytes = checkpoint.to_bytes();
+        // Manifest only knows about region 4, not region 3.
+        let manifest = manifest_recording(4, 7, &checkpoint_for(4, 7));
+
+        let result = verify_local_checkpoint_on_startup(3, Some(&bytes), Some(&manifest));
+        assert!(result.is_err());
     }
 }

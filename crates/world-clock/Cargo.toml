@@ -6,6 +6,7 @@ version.workspace = true
 [dependencies]
 consensus = { path = "../consensus" }
 openraft = { version = "0.9", features = ["serde"] }
+persistence = { path = "../persistence" }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["sync"] }
 
