@@ -1,1 +1,5 @@
-//! Placeholder crate. Real content (checkpoint format, storage) lands in Phase A5.
+//! Checkpoint format and (later in A5) global manifest / restore logic.
+
+mod checkpoint;
+
+pub use checkpoint::{Checkpoint, CheckpointError, CHECKPOINT_SCHEMA_VERSION};

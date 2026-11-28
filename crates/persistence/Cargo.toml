@@ -4,3 +4,8 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+identifiers = { path = "../identifiers" }
+protocol = { path = "../protocol" }
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
