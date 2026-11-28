@@ -83,7 +83,9 @@ mod tests {
     use crate::Traits;
 
     fn traits_with(strength: f32, endurance: f32) -> Traits {
-        Traits::new(strength, endurance, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 50_000.0, 0.5)
+        Traits::new(
+            strength, endurance, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 50_000.0, 0.5,
+        )
     }
 
     #[test]
