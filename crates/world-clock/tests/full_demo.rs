@@ -319,13 +319,51 @@ async fn run_scenario() {
     let _ = std::fs::remove_file(replaced_dir.path().join("log"));
 
     // --- Step 14: restart the five healthy nodes from their durable
-    // storage; they must recover the exact Paused state and tick. ---
+    // storage; they must recover the exact Paused state and tick.
+    //
+    // Real Success Criterion 8 ("nodes verify tick against the manifest
+    // on restart"): before each survivor is trusted, verify its real,
+    // on-disk checkpoint.bin against the real manifest using the exact
+    // same function `region-node`'s production binary calls at startup
+    // (`world_clock::checkpoint::verify_local_checkpoint_on_startup`) —
+    // not a mock, not Raft catch-up standing in for it. ---
     let mut recovered: Vec<TestNode> = Vec::new();
     for &id in ALL_REGIONS.iter().filter(|&&id| id != replaced_region) {
+        let checkpoint_bytes = std::fs::read(dirs[(id - 1) as usize].path().join("checkpoint.bin"))
+            .expect("every surviving region wrote a real checkpoint file in step 9");
+        let verification = world_clock::checkpoint::verify_local_checkpoint_on_startup(
+            id,
+            Some(&checkpoint_bytes),
+            Some(&manifest),
+        )
+        .expect("a healthy survivor's own checkpoint must verify cleanly against the manifest");
+        assert_eq!(
+            verification,
+            world_clock::checkpoint::StartupCheckpointVerification::Verified { tick: 4 },
+            "node {id}: must be positively verified against the manifest, not just assumed caught up"
+        );
+
         let storage = GenesisStorage::open_durable(dirs[(id - 1) as usize].path().join("log"))
             .expect("the five healthy regions' durable storage must survive the stop");
         recovered.push(spawn_node_with_storage(id, &net, storage).await);
     }
+
+    // The replaced region, by contrast, never checkpointed in this
+    // scenario (it was already crashed before step 9) — it has no
+    // backup to restore from, so `Fresh` is the correct, honest
+    // outcome, not a gap. Restoring a *genuinely* backed-up node with
+    // zero live Raft peers to replicate from (full-cluster disaster
+    // recovery, as opposed to this single-node replacement with five
+    // healthy peers still available) is a distinct capability, still
+    // open — see `persistence`'s `restore` tests for what's proven at
+    // the data level today, and `tasks/todo.md` for what remains.
+    let replaced_region_verification =
+        world_clock::checkpoint::verify_local_checkpoint_on_startup(replaced_region, None, None)
+            .unwrap();
+    assert_eq!(
+        replaced_region_verification,
+        world_clock::checkpoint::StartupCheckpointVerification::Fresh
+    );
     wait_for_leader(&recovered, CONVERGE)
         .await
         .expect("the five surviving voters/learner must re-elect a leader after restart");
