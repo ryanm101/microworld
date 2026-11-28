@@ -165,6 +165,7 @@ dependencies = [
  "postcard",
  "senses",
  "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -490,6 +491,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "genome"
+version = "0.1.0"
+dependencies = [
+ "biology",
+ "postcard",
+ "serde",
+]
+
+[[package]]
 name = "geography"
 version = "0.1.0"
 dependencies = [
@@ -674,7 +684,25 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "memory"
 version = "0.1.0"
 dependencies = [
+ "postcard",
  "serde",
+]
+
+[[package]]
+name = "migration"
+version = "0.1.0"
+dependencies = [
+ "consensus",
+ "geography",
+ "identifiers",
+ "motor",
+ "openraft",
+ "platform-api",
+ "postcard",
+ "protocol",
+ "thiserror 2.0.21",
+ "tokio",
+ "transport",
 ]
 
 [[package]]
@@ -759,9 +787,17 @@ dependencies = [
 name = "persistence"
 version = "0.1.0"
 dependencies = [
+ "biology",
+ "brain-api",
+ "brain-tabular",
+ "genome",
  "identifiers",
+ "memory",
+ "motor",
  "postcard",
  "protocol",
+ "reproduction",
+ "senses",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -975,6 +1011,19 @@ dependencies = [
  "tokio",
  "transport",
  "world-clock",
+]
+
+[[package]]
+name = "reproduction"
+version = "0.1.0"
+dependencies = [
+ "biology",
+ "genome",
+ "identifiers",
+ "memory",
+ "postcard",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
