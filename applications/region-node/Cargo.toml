@@ -11,6 +11,7 @@ identifiers = { path = "../../crates/identifiers" }
 transport = { path = "../../crates/transport" }
 platforms-linux = { path = "../../platforms/linux" }
 platform-api = { path = "../../crates/platform-api" }
+telemetry = { path = "../../crates/telemetry" }
 openraft = { version = "0.9", features = ["serde"] }
 postcard.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }

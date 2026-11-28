@@ -182,6 +182,59 @@ fn verify_local_checkpoint_or_die(
     }
 }
 
+/// Converts this process's real lifecycle state into the telemetry crate's
+/// independent mirror enum. `telemetry` has zero dependency on `consensus`
+/// (see `crates/telemetry/src/lib.rs`'s doc comment) — this conversion is
+/// why that boundary doesn't need a `From` impl living in either crate.
+fn to_telemetry_lifecycle(state: consensus::LifecycleState) -> telemetry::TelemetryLifecycleState {
+    use consensus::LifecycleState as C;
+    use telemetry::TelemetryLifecycleState as T;
+    match state {
+        C::Uninitialised => T::Uninitialised,
+        C::Initialising => T::Initialising,
+        C::Running => T::Running,
+        C::Pausing => T::Pausing,
+        C::Checkpointing => T::Checkpointing,
+        C::Paused => T::Paused,
+        C::Resuming => T::Resuming,
+        C::Maintenance => T::Maintenance,
+        C::Recovering => T::Recovering,
+        C::Degraded => T::Degraded,
+        C::Failed => T::Failed,
+        C::Shutdown => T::Shutdown,
+    }
+}
+
+/// Emits `WorldStatus`/`WorldClock` telemetry for the current state. Per
+/// this spec's Boundaries ("never let the observatory gate or block
+/// simulation progression"), a publish failure is deliberately swallowed,
+/// not propagated — telemetry is loss-tolerant by design, the real tick
+/// loop must never stall or panic because of it.
+fn emit_telemetry(
+    sink: &mut dyn telemetry::TelemetrySink,
+    world_id: Option<u64>,
+    lifecycle: consensus::LifecycleState,
+    authorized_tick: u64,
+) {
+    let Some(world_id) = world_id else {
+        return;
+    };
+    let status = telemetry::WorldStatus {
+        world_id,
+        lifecycle: to_telemetry_lifecycle(lifecycle),
+    };
+    if let Ok(bytes) = postcard::to_allocvec(&status) {
+        let _ = sink.publish(&telemetry::world_status_topic(world_id), &bytes);
+    }
+    let clock = telemetry::WorldClock {
+        world_id,
+        authorized_tick,
+    };
+    if let Ok(bytes) = postcard::to_allocvec(&clock) {
+        let _ = sink.publish(&telemetry::world_clock_topic(world_id), &bytes);
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args = parse_args();
@@ -307,6 +360,10 @@ async fn main() {
 
     let mut last_acked_tick = None;
     let mut last_logged_tick = None;
+    // No real broker exists yet (see docs/decisions/web-observatory-stack.md)
+    // — this proves the emission call site and payload shape are correct
+    // ahead of a real MQTT-backed TelemetrySink landing in a follow-up pass.
+    let mut telemetry_sink = telemetry::InMemorySink::new(telemetry::SinkConfig::default());
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -327,6 +384,12 @@ async fn main() {
                 args.node_id, state.lifecycle, state.authorized_tick
             );
             last_logged_tick = Some(state.authorized_tick);
+            emit_telemetry(
+                &mut telemetry_sink,
+                state.world_id,
+                state.lifecycle,
+                state.authorized_tick,
+            );
         }
         // Scoping note (found by this binary's own OS-process smoke
         // test, not caught by the in-process simulated-network suites):
@@ -375,8 +438,56 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_peer_addr, resolve_peer_addr_with_timeout};
+    use super::{emit_telemetry, resolve_peer_addr, resolve_peer_addr_with_timeout};
     use std::time::Duration;
+
+    #[test]
+    fn emitting_telemetry_publishes_world_status_and_world_clock() {
+        let mut sink = telemetry::InMemorySink::new(telemetry::SinkConfig::default());
+        emit_telemetry(&mut sink, Some(42), consensus::LifecycleState::Running, 7);
+
+        assert_eq!(sink.published.len(), 2);
+        assert_eq!(sink.published[0].0, telemetry::world_status_topic(42));
+        assert_eq!(sink.published[1].0, telemetry::world_clock_topic(42));
+
+        let clock: telemetry::WorldClock = postcard::from_bytes(&sink.published[1].1).unwrap();
+        assert_eq!(
+            clock,
+            telemetry::WorldClock {
+                world_id: 42,
+                authorized_tick: 7
+            }
+        );
+    }
+
+    #[test]
+    fn emitting_telemetry_with_no_world_id_yet_publishes_nothing() {
+        let mut sink = telemetry::InMemorySink::new(telemetry::SinkConfig::default());
+        emit_telemetry(&mut sink, None, consensus::LifecycleState::Uninitialised, 0);
+        assert!(sink.published.is_empty());
+    }
+
+    #[test]
+    fn a_sink_that_always_rejects_never_panics_or_propagates_an_error() {
+        struct AlwaysRejects;
+        impl telemetry::TelemetrySink for AlwaysRejects {
+            fn publish(
+                &mut self,
+                _topic: &str,
+                _payload: &[u8],
+            ) -> Result<(), telemetry::TelemetryError> {
+                Err(telemetry::TelemetryError::PayloadTooLarge {
+                    actual: 1,
+                    limit: 0,
+                })
+            }
+        }
+        // The real assertion is that this doesn't panic: emit_telemetry's
+        // return type is `()`, so a caller has no way to observe failure —
+        // telemetry must never be able to stall or crash the real tick loop.
+        let mut sink = AlwaysRejects;
+        emit_telemetry(&mut sink, Some(1), consensus::LifecycleState::Running, 1);
+    }
 
     #[test]
     fn an_ip_literal_resolves_without_touching_dns() {
