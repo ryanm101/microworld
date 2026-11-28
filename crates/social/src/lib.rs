@@ -3,8 +3,12 @@
 //! transfer, cooperation, and aggression/injury are follow-up work
 //! (see `tasks/todo-communication-social.md`).
 
+mod history;
 mod interaction;
 mod recognition;
 
+pub use history::{
+    InteractionHistory, InteractionHistoryConfig, InteractionKind, InteractionRecord,
+};
 pub use interaction::{inflict_injury, transfer_resources, InjuryError, TransferError};
 pub use recognition::{RecognitionConfig, RecognitionMemory};
