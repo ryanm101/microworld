@@ -120,11 +120,9 @@ pub async fn spawn_node(id: NodeId, net: &Arc<Mutex<SimulatedNetwork>>) -> TestN
     }
 }
 
-/// Spawns a cluster of `voter_count + learner_count` nodes and initializes
-/// Raft membership over the voters (node ids `1..=voter_count`); learners
-/// (if any) are ids `voter_count+1..=voter_count+learner_count`, added via
-/// `add_learner` after the initial election. Returns the nodes with the
-/// cluster already electing a leader.
+/// Spawns `voter_count` nodes (ids `1..=voter_count`) and initializes
+/// Raft membership over all of them. Returns the nodes with the cluster
+/// already electing a leader.
 pub async fn build_cluster(net: &Arc<Mutex<SimulatedNetwork>>, voter_count: u64) -> Vec<TestNode> {
     let mut nodes = Vec::new();
     for id in 1..=voter_count {
@@ -139,6 +137,50 @@ pub async fn build_cluster(net: &Arc<Mutex<SimulatedNetwork>>, voter_count: u64)
         .initialize(members)
         .await
         .expect("initialize should succeed");
+    nodes
+}
+
+/// Spawns `voter_count` voting nodes (ids `1..=voter_count`) plus
+/// `learner_ids.len()` non-voting learners (the given ids), initializes
+/// Raft over the voters, waits for an initial election, then adds each
+/// learner via `add_learner`. Mirrors Genesis's real 5-voter + 1-learner
+/// shape (SPEC-infrastructure.md §9.1) — every node still hosts a region
+/// and participates in the tick barrier regardless of voter status.
+pub async fn build_cluster_with_learners(
+    net: &Arc<Mutex<SimulatedNetwork>>,
+    voter_count: u64,
+    learner_ids: &[NodeId],
+) -> Vec<TestNode> {
+    let mut nodes = build_cluster(net, voter_count).await;
+    for &learner_id in learner_ids {
+        nodes.push(spawn_node(learner_id, net).await);
+    }
+    let leader_id = wait_for_leader(&nodes[..voter_count as usize], Duration::from_secs(5))
+        .await
+        .expect("voter election must succeed before adding learners");
+    let leader = nodes.iter().find(|n| n.id == leader_id).unwrap();
+    for &learner_id in learner_ids {
+        // The initial `initialize()` membership entry can still be
+        // reported "in progress" by openraft for a brief moment even
+        // after a leader is known (electing a leader and fully
+        // committing the membership change are not the same instant).
+        // Retry rather than race it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match leader
+                .raft
+                .add_learner(learner_id, BasicNode::default(), true)
+                .await
+            {
+                Ok(_) => break,
+                Err(e) if tokio::time::Instant::now() < deadline => {
+                    let _ = e; // transient (e.g. ChangeMembershipError::InProgress); retry
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("adding a learner must succeed: {e}"),
+            }
+        }
+    }
     nodes
 }
 
@@ -175,6 +217,59 @@ pub async fn wait_for_leader_excluding(
 
 pub async fn wait_for_leader(nodes: &[TestNode], timeout: Duration) -> Option<NodeId> {
     wait_for_leader_excluding(nodes, &[], timeout).await
+}
+
+/// Polls `node`'s locally-applied state until `authorized_tick` reaches
+/// `tick` or `timeout` elapses. A leader's `client_write` returning
+/// success only means *the leader* has committed the entry — followers
+/// (and learners) apply replicated entries to their local state machine
+/// asynchronously, so reading a follower's state immediately after a
+/// leader-side write can observe stale data. This is normal eventual
+/// consistency, not a bug; tests must wait for it explicitly.
+pub async fn wait_for_tick(node: &TestNode, tick: u64, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async {
+        loop {
+            if node.management_state().authorized_tick == tick {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+pub async fn wait_for_lifecycle(
+    node: &TestNode,
+    lifecycle: consensus::LifecycleState,
+    timeout: Duration,
+) -> bool {
+    tokio::time::timeout(timeout, async {
+        loop {
+            if node.management_state().lifecycle == lifecycle {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Polls `node` until its `pending_tick_acks` reaches exactly `count`
+/// entries or `timeout` elapses (same replication-lag rationale as
+/// `wait_for_tick`).
+pub async fn wait_for_pending_ack_count(node: &TestNode, count: usize, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async {
+        loop {
+            if node.management_state().pending_tick_acks.len() == count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 /// Issues `command` against whichever node is currently leader. Follower

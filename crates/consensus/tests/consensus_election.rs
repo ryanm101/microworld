@@ -322,12 +322,28 @@ async fn a_non_voting_learner_never_becomes_leader() {
         .await
         .expect("5-voter election must succeed before adding the learner");
 
-    // Add node 6 as a non-voting learner.
-    nodes[0]
-        .raft
-        .add_learner(6, BasicNode::default(), true)
-        .await
-        .expect("adding a learner must succeed");
+    // Add node 6 as a non-voting learner. The initial `initialize()`
+    // membership entry can still be reported "in progress" by openraft
+    // for a brief moment even after a leader is known (electing a
+    // leader and fully committing the membership change are not the
+    // same instant) — retry rather than race it. Found via repeated runs
+    // of this exact test while building A4.3's related test harness,
+    // which hit the identical race.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match nodes[0]
+            .raft
+            .add_learner(6, BasicNode::default(), true)
+            .await
+        {
+            Ok(_) => break,
+            Err(e) if tokio::time::Instant::now() < deadline => {
+                let _ = e; // transient (e.g. ChangeMembershipError::InProgress); retry
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("adding a learner must succeed: {e}"),
+        }
+    }
 
     // Observe for a while: the learner must never report itself (or be
     // reported by anyone else) as the current leader, and the effective

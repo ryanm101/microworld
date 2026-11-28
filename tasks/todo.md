@@ -281,32 +281,39 @@ eligible node if it can't provide external connectivity.
 
 ### A4 — Distributed Clock
 
-#### Task A4.1: Tick authorization + global tick barrier
+#### Task A4.1: Tick authorization + global tick barrier — **DONE**
 **Description:** Management plane authorizes tick T+1 only once every
 active region acknowledges completion of tick T.
 **Acceptance criteria:**
-- [ ] No region can advance past the currently authorized tick
-- [ ] Tick authorization commits as a small Raft entry (not a large
+- [x] No region can advance past the currently authorized tick
+- [x] Tick authorization commits as a small Raft entry (not a large
       per-action entry)
 **Verification:**
-- [ ] `cargo test -p world-clock -- tick_barrier`
+- [x] `cargo test -p world-clock -- tick_barrier` (4 passing). Core
+      barrier/rejection logic additionally unit-tested directly against
+      `ManagementState::apply` in `crates/consensus/src/type_config.rs`
+      (17 tests) since that's where the replicated logic actually lives.
 **Dependencies:** A3.3
-**Files:** `crates/world-clock/src/tick.rs`
+**Files:** `crates/world-clock/src/tick.rs`, `crates/world-clock/Cargo.toml`,
+`crates/world-clock/tests/tick_barrier.rs`, `crates/world-clock/tests/support/mod.rs`,
+`crates/consensus/src/type_config.rs` (extended — see deviation note
+under Checkpoint A4)
 **Estimated scope:** M
 
-#### Task A4.2: Lifecycle state machine + pause/resume protocol
+#### Task A4.2: Lifecycle state machine + pause/resume protocol — **DONE**
 **Description:** `UNINITIALISED/INITIALISING/RUNNING/PAUSING/
 CHECKPOINTING/PAUSED/RESUMING/...` states; pause protocol steps 1–6 from
 the source doc (through "freeze simulation state" — checkpoint creation
 itself is A5).
 **Acceptance criteria:**
-- [ ] Pause request results in all regions completing their final
+- [x] Pause request results in all regions completing their final
       authorized tick, then freezing
-- [ ] No tick-advancing operation is possible while `PAUSED`
+- [x] No tick-advancing operation is possible while `PAUSED`
 **Verification:**
-- [ ] `cargo test -p world-clock -- lifecycle`
+- [x] `cargo test -p world-clock -- lifecycle` (6 passing, incl. the
+      freeze-not-advance case and all three invalid-transition negatives)
 **Dependencies:** A4.1
-**Files:** `crates/world-clock/src/lifecycle.rs`
+**Files:** `crates/world-clock/src/lifecycle.rs`, `crates/world-clock/tests/lifecycle.rs`
 **Estimated scope:** M
 
 #### Task A4.3: Multi-region tick-sync integration test
