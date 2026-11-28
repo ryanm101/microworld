@@ -13,6 +13,7 @@ members = [
     "crates/biology",
     "crates/senses",
     "crates/motor",
+    "crates/brain/api",
     "crates/brain/random",
     "crates/brain/tabular",
     "crates/memory",

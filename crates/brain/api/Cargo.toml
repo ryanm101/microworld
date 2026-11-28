@@ -1,0 +1,12 @@
+[package]
+name = "brain-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+motor = { path = "../../motor" }
+senses = { path = "../../senses" }
+serde.workspace = true
+
+[dev-dependencies]
+postcard.workspace = true
