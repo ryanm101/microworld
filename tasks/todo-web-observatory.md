@@ -1,0 +1,118 @@
+# Task List: Genesis — Web Observatory
+
+Index in `tasks/plan-web-observatory.md`. Spec: `SPEC-web-observatory.md`.
+
+---
+
+## W1 — Telemetry foundation
+
+#### Task W1.1: Topic structure + `TelemetryMessage` wire types
+**Description:** `genesis/{world_id}/world/status` and
+`genesis/{world_id}/world/clock` topics + matching `serde`/`postcard`
+message types. Region/Individual/History topics deferred to when a
+collector exists to consume them meaningfully.
+**Acceptance criteria:**
+- [ ] Message round-trips through postcard byte-for-byte
+- [ ] Topic string helper produces the exact `genesis/{world_id}/...`
+      format from the source spec's §33.3 convention
+**Verification:** `cargo test -p telemetry`
+**Dependencies:** None (reads `consensus`'s public status types by
+value/copy only — no dependency edge back to `consensus` itself)
+**Files:** `crates/telemetry/src/{topic,message}.rs`
+**Estimated scope:** S
+
+#### Task W1.2: `TelemetrySink` trait + bounded in-memory test double
+**Description:** `trait TelemetrySink { fn publish(&mut self, topic: &str, payload: &[u8]) -> Result<(), TelemetryError>; }`, mirroring `Transport`/`Storage`. `InMemorySink` test double for use until a real MQTT client is wired (W2.3).
+**Acceptance criteria:**
+- [ ] Oversized payload (over a configured max) is rejected before
+      publish, not silently sent
+- [ ] `InMemorySink` records exactly what was published, for test
+      assertions
+**Verification:** `cargo test -p telemetry`
+**Dependencies:** W1.1
+**Files:** `crates/telemetry/src/sink.rs`
+**Estimated scope:** S
+
+#### Task W1.3: Minimal emission hook in `region-node`
+**Description:** `region-node` calls a `TelemetrySink` (an `InMemorySink`
+for now — no real broker exists) to emit `WorldStatus`/`WorldClock` on
+relevant transitions. Minimal, clearly-scoped addition — does not change
+`region-node`'s actual consensus/tick logic.
+**Acceptance criteria:**
+- [ ] A running node emits a `WorldClock` message when its tick advances
+- [ ] Telemetry emission failure (sink full/rejecting) does not crash or
+      block the node's real tick progression — read Boundaries: the
+      observatory must never gate simulation progression
+**Verification:** `cargo test -p region-node -- telemetry`
+**Dependencies:** W1.2
+**Files:** `applications/region-node/src/main.rs` (minimal addition)
+**Estimated scope:** S
+
+### Checkpoint W1
+- [ ] Telemetry types round-trip; oversized/malformed payloads rejected
+      before publish
+- [ ] `crates/telemetry` has zero dependency on `crates/consensus`
+      (`cargo tree -p telemetry` shows no `consensus` edge) — the
+      read-only boundary is enforced by dependency graph, not convention
+- [ ] Telemetry emission failure never blocks tick progression
+
+---
+
+## W2 — Collector
+
+#### Task W2.1: Postgres schema design
+**Description:** Design (not yet apply — no Postgres instance) the
+schema for world/region/individual history per the source spec's
+historical-record intent. Document in `docs/schemas/`.
+**Acceptance criteria:**
+- [ ] Schema covers world status history, region population/health
+      history, at minimum
+**Verification:** manual review (no DB to run migrations against yet)
+**Dependencies:** None
+**Files:** `docs/schemas/postgres-schema.sql`, `docs/schemas/README.md`
+**Estimated scope:** S
+
+#### Task W2.2: Collector subscribe+archive logic (test-double broker/DB)
+**Description:** `applications/collector` subscribes via a broker
+abstraction (test double for now) and archives via an `ArchiveStore`
+trait (in-memory/file-based test double for now), proving the logic
+without needing Mosquitto/Postgres installed.
+**Acceptance criteria:**
+- [ ] A published telemetry message is correctly archived and
+      retrievable
+- [ ] A malformed/corrupted message is rejected, not archived as garbage
+**Verification:** `cargo test -p collector`
+**Dependencies:** W1, W2.1
+**Files:** `applications/collector/src/*.rs`
+**Estimated scope:** M
+
+#### Task W2.3: Real Mosquitto + Postgres wiring — **BLOCKED**
+**Blocked:** needs explicit approval to install Mosquitto and
+PostgreSQL on this machine (same rule as the ESP32 toolchain). Not
+started.
+**Dependencies:** W2.2, human approval
+**Files:** TBD
+
+---
+
+## W3 — Observatory API
+*(tasks to be detailed when W2 lands — API surface depends on the
+collector's actual archive shape)*
+
+- [ ] W3.1 Axum REST read endpoints
+- [ ] W3.2 WebSocket live relay
+- [ ] W3.3 Separately authenticated admin router
+
+## W4 — Frontend
+*(tasks to be detailed when W3 lands)*
+
+- [ ] W4.1 World/regional/individual/cognitive views
+- [ ] W4.2 Historical replay UI
+
+## W5 — Historical replay correctness
+*(tasks to be detailed when W2/W4 land)*
+
+- [ ] W5.1 Reconstruct observational state without mutating live world
+
+### Checkpoint W5 (= spec done)
+- [ ] All 5 of SPEC-web-observatory.md's Success Criteria pass
