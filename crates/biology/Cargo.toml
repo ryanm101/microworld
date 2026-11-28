@@ -12,3 +12,7 @@ thiserror.workspace = true
 geography = { path = "../geography" }
 motor = { path = "../motor" }
 senses = { path = "../senses" }
+ecology = { path = "../ecology" }
+brain-api = { path = "../brain/api" }
+brain-random = { path = "../brain/random" }
+brain-tabular = { path = "../brain/tabular" }
