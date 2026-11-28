@@ -6,6 +6,10 @@ version.workspace = true
 [dependencies]
 identifiers = { path = "../identifiers" }
 protocol = { path = "../protocol" }
+biology = { path = "../biology" }
+reproduction = { path = "../reproduction" }
+brain-api = { path = "../brain/api" }
+memory = { path = "../memory" }
 serde.workspace = true
 postcard.workspace = true
 thiserror.workspace = true

@@ -1,10 +1,31 @@
 use identifiers::{CheckpointId, WorldId};
+use identifiers::{IndividualId, RegionId};
 use protocol::crc32;
 
-/// Bumped whenever `Checkpoint`'s fields change shape. Phase B will add
-/// population state additively; this stays stable so old infra-only
-/// checkpoints remain distinguishable from population-inclusive ones.
-pub const CHECKPOINT_SCHEMA_VERSION: u16 = 1;
+/// `Checkpoint`'s own Rust-level field shape hasn't changed since Phase
+/// A (it's still an opaque, checksummed `payload: Vec<u8>` envelope) —
+/// but `schema_version` does double duty as the discriminator for what
+/// convention `payload`'s *bytes* follow, so old infra-only checkpoints
+/// stay distinguishable from population-inclusive ones without any
+/// payload-sniffing (postcard isn't self-describing; sniffing would be
+/// unsafe). A checkpoint stamped `INFRA_ONLY_SCHEMA_VERSION` has
+/// `payload` = raw serialized `ManagementState` bytes, unchanged from
+/// Phase A. A checkpoint stamped `POPULATION_SCHEMA_VERSION` has
+/// `payload` = a serialized [`RegionalPayload`] (see below), which
+/// itself still carries the management state bytes plus a population.
+pub const INFRA_ONLY_SCHEMA_VERSION: u16 = 1;
+
+/// Deprecated alias for [`INFRA_ONLY_SCHEMA_VERSION`] — kept so
+/// `Checkpoint::new`'s existing Phase A call sites (and their stamped
+/// bytes) are untouched by this change.
+pub const CHECKPOINT_SCHEMA_VERSION: u16 = INFRA_ONLY_SCHEMA_VERSION;
+
+/// `payload` is a serialized [`RegionalPayload`] — introduced in Phase
+/// B (B4.4) to additively carry individual/brain/genome/memory state
+/// alongside the management state, without changing
+/// [`INFRA_ONLY_SCHEMA_VERSION`]'s meaning or breaking any checkpoint
+/// already written under it.
+pub const POPULATION_SCHEMA_VERSION: u16 = 2;
 
 /// A regional (or, for infra-only state, world-level) checkpoint: an
 /// opaque, schema-versioned, checksummed snapshot. `payload` is whatever
@@ -23,13 +44,24 @@ pub struct Checkpoint {
 pub enum CheckpointError {
     #[error("checksum mismatch: expected {expected:#010x}, computed {computed:#010x} — the checkpoint is corrupt")]
     ChecksumMismatch { expected: u32, computed: u32 },
-    #[error("schema version {found} is not supported here (expected {expected})")]
-    UnsupportedSchemaVersion { found: u16, expected: u16 },
+    #[error("schema version {found} is not supported here (supported: {supported:?})")]
+    UnsupportedSchemaVersion { found: u16, supported: Vec<u16> },
     #[error("failed to decode checkpoint bytes: {message}")]
     Decode { message: String },
+    #[error(
+        "checkpoint is schema version {found}, not {POPULATION_SCHEMA_VERSION} — it has no population payload to decode"
+    )]
+    NotAPopulationCheckpoint { found: u16 },
 }
 
+/// All schema versions this build knows how to decode. Order doesn't
+/// matter; this is a membership check, not a range.
+const SUPPORTED_SCHEMA_VERSIONS: [u16; 2] = [INFRA_ONLY_SCHEMA_VERSION, POPULATION_SCHEMA_VERSION];
+
 impl Checkpoint {
+    /// Builds an infra-only checkpoint, `payload` being exactly the raw
+    /// bytes the caller passes (Phase A's original, unchanged
+    /// behavior — e.g. serialized `ManagementState`).
     pub fn new(
         checkpoint_id: CheckpointId,
         world_id: WorldId,
@@ -37,12 +69,56 @@ impl Checkpoint {
         payload: Vec<u8>,
     ) -> Self {
         Self {
-            schema_version: CHECKPOINT_SCHEMA_VERSION,
+            schema_version: INFRA_ONLY_SCHEMA_VERSION,
             checkpoint_id,
             world_id,
             captured_tick,
             payload,
         }
+    }
+
+    /// Builds a population-inclusive checkpoint: `payload` is a
+    /// serialized [`RegionalPayload`] wrapping both the management
+    /// state bytes and the population, stamped
+    /// [`POPULATION_SCHEMA_VERSION`] so a reader knows how to interpret
+    /// `payload` without guessing.
+    pub fn new_with_population(
+        checkpoint_id: CheckpointId,
+        world_id: WorldId,
+        captured_tick: u64,
+        management_state: Vec<u8>,
+        population: Vec<IndividualRecord>,
+    ) -> Self {
+        let regional_payload = RegionalPayload {
+            management_state,
+            population,
+        };
+        let payload =
+            postcard::to_allocvec(&regional_payload).expect("RegionalPayload always serializes");
+        Self {
+            schema_version: POPULATION_SCHEMA_VERSION,
+            checkpoint_id,
+            world_id,
+            captured_tick,
+            payload,
+        }
+    }
+
+    /// Decodes `payload` as a [`RegionalPayload`] — only valid when
+    /// `schema_version == POPULATION_SCHEMA_VERSION`; an infra-only
+    /// checkpoint has nothing to decode here and returns
+    /// [`CheckpointError::NotAPopulationCheckpoint`] rather than
+    /// attempting to sniff `payload`'s bytes (unsafe: postcard isn't
+    /// self-describing).
+    pub fn decode_population(&self) -> Result<RegionalPayload, CheckpointError> {
+        if self.schema_version != POPULATION_SCHEMA_VERSION {
+            return Err(CheckpointError::NotAPopulationCheckpoint {
+                found: self.schema_version,
+            });
+        }
+        postcard::from_bytes(&self.payload).map_err(|err| CheckpointError::Decode {
+            message: err.to_string(),
+        })
     }
 
     /// Serializes to `postcard` bytes with a trailing little-endian
@@ -76,15 +152,60 @@ impl Checkpoint {
                 message: err.to_string(),
             })?;
 
-        if checkpoint.schema_version != CHECKPOINT_SCHEMA_VERSION {
+        if !SUPPORTED_SCHEMA_VERSIONS.contains(&checkpoint.schema_version) {
             return Err(CheckpointError::UnsupportedSchemaVersion {
                 found: checkpoint.schema_version,
-                expected: CHECKPOINT_SCHEMA_VERSION,
+                supported: SUPPORTED_SCHEMA_VERSIONS.to_vec(),
             });
         }
 
         Ok(checkpoint)
     }
+}
+
+/// One individual's full checkpointable acquired+inherited state
+/// (SPEC-survival-learning.md §13.2/B4.4): identity, phenotype,
+/// biological state, genealogy, brain, and the two memory systems with
+/// real long-term value.
+///
+/// Deliberately **not included**:
+/// - A separate `genome` field — `genome::Genome` is isomorphic to
+///   `biology::Traits` (`Genome::from_traits`/`to_traits` are a lossless
+///   bijection), so storing `traits` already lets a restored individual
+///   reproduce correctly; a redundant second copy would only be able to
+///   drift from `traits`, never usefully differ from it.
+/// - `memory::WorkingMemory` — purely short-term, per-tick scratch
+///   context (recent observations/actions), not the kind of
+///   accumulated-over-a-lifetime state the source spec's "memories"
+///   checkpoint requirement is about. Losing it across a
+///   pause/checkpoint/restore cycle is an accepted, documented scope
+///   limit, not an oversight.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IndividualRecord {
+    pub id: IndividualId,
+    pub region: RegionId,
+    pub traits: biology::Traits,
+    pub biology: biology::BiologicalState,
+    /// `None` for a founder (no parents); `Some` for anyone born during
+    /// the simulation.
+    pub genealogy: Option<reproduction::Genealogy>,
+    pub brain: brain_api::BrainSnapshot,
+    pub associative_memory: memory::AssociativeMemory,
+    pub spatial_memory: memory::SpatialMemory,
+}
+
+/// What a [`POPULATION_SCHEMA_VERSION`] checkpoint's `payload` actually
+/// contains: the same management-state bytes an infra-only checkpoint
+/// would have carried, plus the population. `population` is simply
+/// empty for a world that has no individuals yet (e.g. right after
+/// Phase B's crates land but before any are spawned) — an empty
+/// population is still meaningfully different from an infra-only
+/// checkpoint, because `schema_version` already told the reader to
+/// expect this shape.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RegionalPayload {
+    pub management_state: Vec<u8>,
+    pub population: Vec<IndividualRecord>,
 }
 
 #[cfg(test)]
@@ -137,12 +258,135 @@ mod tests {
     #[test]
     fn a_future_schema_version_is_rejected_even_with_a_correct_checksum() {
         let mut checkpoint = sample();
-        checkpoint.schema_version = CHECKPOINT_SCHEMA_VERSION + 1;
+        // One past the highest version this build knows about — not
+        // merely CHECKPOINT_SCHEMA_VERSION + 1, since POPULATION_SCHEMA_VERSION
+        // now legitimately occupies that slot.
+        let unsupported = POPULATION_SCHEMA_VERSION + 1;
+        checkpoint.schema_version = unsupported;
         let bytes = checkpoint.to_bytes(); // checksum computed over the *bumped* version, so it's "valid" on the wire
         let result = Checkpoint::from_bytes(&bytes);
         assert!(matches!(
             result,
-            Err(CheckpointError::UnsupportedSchemaVersion { found, .. }) if found == CHECKPOINT_SCHEMA_VERSION + 1
+            Err(CheckpointError::UnsupportedSchemaVersion { found, .. }) if found == unsupported
         ));
+    }
+
+    fn sample_individual(id: u64) -> IndividualRecord {
+        IndividualRecord {
+            id: IndividualId::new(id),
+            region: RegionId::new(1),
+            traits: biology::Traits::new(
+                0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 50_000.0, 0.5,
+            ),
+            biology: biology::BiologicalState::founder(biology::Sex::Female),
+            genealogy: None,
+            brain: brain_api::BrainSnapshot {
+                architecture: brain_api::BrainArchitecture::Random,
+                payload: Vec::new(),
+            },
+            associative_memory: memory::AssociativeMemory::new(
+                memory::AssociativeMemoryConfig::default(),
+            ),
+            spatial_memory: memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+        }
+    }
+
+    #[test]
+    fn a_population_checkpoint_round_trips_through_bytes_identically() {
+        let population = vec![sample_individual(1), sample_individual(2)];
+        let checkpoint = Checkpoint::new_with_population(
+            CheckpointId::new(1),
+            WorldId::new(1),
+            10,
+            vec![9, 9, 9],
+            population,
+        );
+        let bytes = checkpoint.to_bytes();
+        let decoded = Checkpoint::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.schema_version, POPULATION_SCHEMA_VERSION);
+
+        let original_payload = checkpoint.decode_population().unwrap();
+        let decoded_payload = decoded.decode_population().unwrap();
+        assert_eq!(decoded_payload.management_state, vec![9, 9, 9]);
+        assert_eq!(
+            decoded_payload.population.len(),
+            original_payload.population.len()
+        );
+        assert_eq!(decoded_payload.population[0].id, IndividualId::new(1));
+        assert_eq!(decoded_payload.population[1].id, IndividualId::new(2));
+    }
+
+    #[test]
+    fn an_infra_only_checkpoint_created_before_this_change_still_decodes_correctly() {
+        // Simulates a checkpoint written by Phase A code (schema
+        // version 1, payload = raw bytes) that predates this crate
+        // knowing about populations at all. `Checkpoint::new` is
+        // untouched by B4.4, so this is exactly what it always produced.
+        let old_checkpoint = Checkpoint::new(
+            CheckpointId::new(5),
+            WorldId::new(1),
+            7,
+            vec![1, 2, 3], // stand-in for serialized ManagementState bytes
+        );
+        let bytes = old_checkpoint.to_bytes();
+
+        let decoded = Checkpoint::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.schema_version, INFRA_ONLY_SCHEMA_VERSION);
+        assert_eq!(decoded.payload, vec![1, 2, 3]);
+
+        // And it is correctly distinguishable from a population
+        // checkpoint — decode_population must refuse it, not guess.
+        assert!(matches!(
+            decoded.decode_population(),
+            Err(CheckpointError::NotAPopulationCheckpoint {
+                found: INFRA_ONLY_SCHEMA_VERSION
+            })
+        ));
+    }
+
+    #[test]
+    fn decode_population_on_an_infra_only_checkpoint_is_rejected_not_guessed() {
+        let checkpoint = sample(); // INFRA_ONLY_SCHEMA_VERSION, arbitrary raw payload
+        let result = checkpoint.decode_population();
+        assert!(matches!(
+            result,
+            Err(CheckpointError::NotAPopulationCheckpoint { found }) if found == INFRA_ONLY_SCHEMA_VERSION
+        ));
+    }
+
+    #[test]
+    fn a_corrupted_population_payload_is_still_caught_by_the_outer_checksum() {
+        let checkpoint = Checkpoint::new_with_population(
+            CheckpointId::new(1),
+            WorldId::new(1),
+            10,
+            vec![9, 9, 9],
+            vec![sample_individual(1)],
+        );
+        let mut bytes = checkpoint.to_bytes();
+        let flip_index = bytes.len() / 2; // somewhere inside the body, not the checksum tail
+        bytes[flip_index] ^= 0xFF;
+        let result = Checkpoint::from_bytes(&bytes);
+        assert!(matches!(
+            result,
+            Err(CheckpointError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn an_empty_population_is_still_a_valid_distinct_population_checkpoint() {
+        let checkpoint = Checkpoint::new_with_population(
+            CheckpointId::new(1),
+            WorldId::new(1),
+            10,
+            vec![9, 9, 9],
+            Vec::new(),
+        );
+        let bytes = checkpoint.to_bytes();
+        let decoded = Checkpoint::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.schema_version, POPULATION_SCHEMA_VERSION);
+        let payload = decoded.decode_population().unwrap();
+        assert!(payload.population.is_empty());
+        assert_eq!(payload.management_state, vec![9, 9, 9]);
     }
 }
