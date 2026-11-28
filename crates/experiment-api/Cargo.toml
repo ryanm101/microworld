@@ -4,3 +4,9 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+serde.workspace = true
+brain-api = { path = "../brain/api" }
+biology = { path = "../biology" }
+
+[dev-dependencies]
+postcard.workspace = true
