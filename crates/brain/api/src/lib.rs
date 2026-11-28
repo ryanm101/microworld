@@ -71,6 +71,8 @@ pub enum BrainArchitecture {
     Random,
     Tabular,
     Linear,
+    FeedForward,
+    Recurrent,
 }
 
 /// Opaque, architecture-tagged serialized brain state, suitable for

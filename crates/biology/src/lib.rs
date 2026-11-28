@@ -14,11 +14,13 @@
 
 mod founders;
 mod metabolism;
+mod processing;
 mod reward;
 mod traits;
 
 pub use founders::{generate_founders, generate_founders_with, Founder};
 pub use metabolism::{apply_metabolic_consequences, MetabolicConfig};
+pub use processing::apply_processing_cost;
 pub use reward::{calculate_reward, BiologicalDelta, RewardWeights, REWARD_MODEL_VERSION};
 pub use traits::{LifespanRange, Traits};
 
