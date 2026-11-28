@@ -7,7 +7,8 @@
 //! high-level action: only primitives that the world can evaluate
 //! directly against geography and the actor's own aliveness.
 
-use geography::{RegionMap, REGION_SIZE};
+use geography::{RegionMap, TerrainType, REGION_SIZE};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Direction {
@@ -66,15 +67,54 @@ pub struct LocalPosition {
     pub y: u32,
 }
 
+/// Which terrain types the world currently refuses to let anyone move
+/// onto. The default matches `TerrainType::is_passable()`'s built-in
+/// rule (deep ocean and mountains), but this is the knob to change it —
+/// e.g. to allow movement onto `Mountain` once a future climbing
+/// mechanic exists, add it to a custom `MotorConfig` and remove it from
+/// `impassable_terrain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MotorConfig {
+    pub impassable_terrain: HashSet<TerrainType>,
+}
+
+impl Default for MotorConfig {
+    fn default() -> Self {
+        Self {
+            impassable_terrain: [TerrainType::DeepOcean, TerrainType::Mountain].into(),
+        }
+    }
+}
+
 /// Evaluate whether `intent` is legal for an actor at `position` within
-/// `region`, given whether the actor is currently alive. On success for
-/// a `Move`, returns the resulting position; every other legal action
-/// leaves position unchanged.
+/// `region`, given whether the actor is currently alive, using the
+/// default [`MotorConfig`]. Equivalent to
+/// `evaluate_action_with(intent, actor_is_alive, position, region, &MotorConfig::default())`.
 pub fn evaluate_action(
     intent: ActionIntent,
     actor_is_alive: bool,
     position: LocalPosition,
     region: &RegionMap,
+) -> Result<LocalPosition, ActionError> {
+    evaluate_action_with(
+        intent,
+        actor_is_alive,
+        position,
+        region,
+        &MotorConfig::default(),
+    )
+}
+
+/// Evaluate whether `intent` is legal for an actor at `position` within
+/// `region`, given whether the actor is currently alive and an explicit
+/// [`MotorConfig`]. On success for a `Move`, returns the resulting
+/// position; every other legal action leaves position unchanged.
+pub fn evaluate_action_with(
+    intent: ActionIntent,
+    actor_is_alive: bool,
+    position: LocalPosition,
+    region: &RegionMap,
+    config: &MotorConfig,
 ) -> Result<LocalPosition, ActionError> {
     if !actor_is_alive {
         return Err(ActionError::IndividualIsDead);
@@ -91,7 +131,7 @@ pub fn evaluate_action(
             }
             let (new_x, new_y) = (new_x as u32, new_y as u32);
             let destination = region.tile_at(new_x, new_y);
-            if !destination.terrain.is_passable() {
+            if config.impassable_terrain.contains(&destination.terrain) {
                 return Err(ActionError::ImpassableTerrain);
             }
             Ok(LocalPosition { x: new_x, y: new_y })
@@ -217,6 +257,78 @@ mod tests {
             &region,
         );
         assert_eq!(result, Err(ActionError::OutOfBounds));
+    }
+
+    #[test]
+    fn evaluate_action_with_default_config_matches_the_plain_evaluate_action_function() {
+        let region = geography::generate_region(1, RegionId::new(0));
+        let impassable = find_position_with_terrain(&region, false);
+        let from = if impassable.x > 0 {
+            LocalPosition {
+                x: impassable.x - 1,
+                y: impassable.y,
+            }
+        } else {
+            LocalPosition {
+                x: impassable.x + 1,
+                y: impassable.y,
+            }
+        };
+        let direction = if impassable.x > 0 {
+            Direction::East
+        } else {
+            Direction::West
+        };
+        let intent = ActionIntent {
+            kind: ActionKind::Move(direction),
+        };
+
+        let via_default_fn = evaluate_action(intent, true, from, &region);
+        let via_explicit_default_config =
+            evaluate_action_with(intent, true, from, &region, &MotorConfig::default());
+        assert_eq!(
+            via_default_fn, via_explicit_default_config,
+            "the config-struct refactor must not change default behavior"
+        );
+    }
+
+    #[test]
+    fn a_custom_config_can_permit_movement_onto_terrain_the_default_forbids() {
+        let region = geography::generate_region(1, RegionId::new(0));
+        let impassable_by_default = find_position_with_terrain(&region, false);
+        let from = if impassable_by_default.x > 0 {
+            LocalPosition {
+                x: impassable_by_default.x - 1,
+                y: impassable_by_default.y,
+            }
+        } else {
+            LocalPosition {
+                x: impassable_by_default.x + 1,
+                y: impassable_by_default.y,
+            }
+        };
+        let direction = if impassable_by_default.x > 0 {
+            Direction::East
+        } else {
+            Direction::West
+        };
+        let intent = ActionIntent {
+            kind: ActionKind::Move(direction),
+        };
+
+        // Confirm the default really does reject this move first.
+        assert_eq!(
+            evaluate_action(intent, true, from, &region),
+            Err(ActionError::ImpassableTerrain)
+        );
+
+        // An empty impassable set permits it — proving this is a real,
+        // live knob, not a config struct that's plumbed through and
+        // ignored.
+        let permissive = MotorConfig {
+            impassable_terrain: HashSet::new(),
+        };
+        assert!(evaluate_action_with(intent, true, from, &region, &permissive).is_ok());
     }
 
     #[test]
