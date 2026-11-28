@@ -1,10 +1,11 @@
 # Communication (`crates/communication`)
 
-Arbitrary vocal signals and their physical propagation. Describes the
-code as it exists today — this is a first slice (C1 in
-`tasks/todo-communication-social.md`); learned sound→outcome
-associations, vocalisation-as-a-brain-action, and gestures are
-follow-up work (C2+), not built yet.
+Arbitrary vocal signals, their physical propagation, and (as of C2)
+wiring a perceived signal into an individual's own learned memory.
+Describes the code as it exists today — C1+C2 in
+`tasks/todo-communication-social.md`; social interaction primitives and
+the signals-on-vs-off falsifiability harness are follow-up work (C3+),
+not built yet.
 
 ## What's actually implemented
 
@@ -42,6 +43,36 @@ follow-up work (C2+), not built yet.
      below `min_perceptible_intensity` is also treated as inaudible —
      avoids listeners "hearing" an infinitesimal trace of every signal
      ever produced in the region.
+
+- `motor::ActionKind::Vocalise(u8)` is a new primitive action (C2.2):
+  "produce sound #N." `motor` carries no dependency on this crate —
+  the index is just a `u8`, interpreted by whichever `SignalRepertoire`
+  the caller is using. Always legal for a living individual (like
+  `Rest`/`NoOp`), never moves it; an out-of-range index is the caller's
+  `SignalRepertoire::signature_for` returning `None`, not a `motor`
+  concern.
+- `association::observe_signal_outcome(memory, perceived, outcome, tick)`
+  (C2.1) wires a `PerceivedSignal` into `memory::AssociativeMemory`
+  with **no transformation**: `PerceivedSignal::acoustic_signature` and
+  `memory::SensorySignature` are both `[f32; 8]` by construction, so the
+  sound *is* the memory key. `outcome` is caller-supplied — this crate
+  has no opinion on what counts as a worth-learning outcome, but the
+  integration test (`tests/learned_signal_outcome_association.rs`) uses
+  a real `biology::reward::calculate_reward` result, which is the
+  intended real-world usage.
+- **Honest limitation, found while proving this (C2.3), not designed
+  around:** `AssociativeMemory`'s `strength` tracks exposure count, not
+  outcome *consistency*. A signal paired with the same real outcome
+  every time and a signal paired with a different real outcome every
+  time end up with **equal strength** after equal exposure counts —
+  only `predict()`'s *value* differs (it always reflects the most
+  recent observation). This means the mechanism can prove "a
+  consistently-paired signal ends up with an accurate learned
+  prediction," but cannot yet prove "a consistently-paired signal is
+  more strongly/durably remembered than a randomly-paired one" without
+  a change to `memory` itself (e.g. tracking outcome variance). Flagged
+  in `tasks/todo-communication-social.md` as a named follow-up, not
+  silently worked around.
 
 ## How to tweak this
 

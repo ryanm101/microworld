@@ -54,23 +54,26 @@ test, not just a design intention); propagation is physically grounded;
 recognition persists across repeated encounters. Satisfies Success
 Criteria 1 (partially — production, not yet learning) and 3.
 
-### C2 — Learned associations (not started)
-- [ ] C2.1 Wire `memory::AssociativeMemory`'s existing sound→outcome
-      capability to real `PerceivedSignal`s (it already accepts an
-      8-float `SensorySignature` — `VocalSignal::acoustic_signature`
-      is already that shape; this is substantially wiring, not new
-      memory design)
-- [ ] C2.2 Let a brain's `ActionIntent` include "vocalise" (extends
-      `motor::ActionKind` with a signal-producing action, or a
-      sibling action type specific to communication — resolve in this
-      task) and reward/learn from the consequence of producing a signal
-- [ ] C2.3 Integration test: an individual that vocalises before eating,
-      repeatedly, develops a measurable associative-memory entry linking
-      that signature to the outcome (uses real `biology::reward`)
+### C2 — Learned associations — **done**
+- [x] C2.1 Wired via `communication::observe_signal_outcome` (direct
+      pass-through, both types are `[f32; 8]`); added
+      `AssociativeMemory::strength_for` for observability
+- [x] C2.2 Added `motor::ActionKind::Vocalise(u8)` (raw index, no
+      `motor`→`communication` dependency). Wiring it into
+      `brain-api::ALL_ACTIONS` so a real brain can choose it is a named
+      follow-up — out of scope this pass (owned by the concurrently-
+      running cognitive-evolution agent)
+- [x] C2.3 Integration test proves the real mechanism — with an honest
+      finding: `AssociativeMemory` strength tracks exposure count, not
+      outcome consistency, so "more reliable → more strongly
+      remembered" isn't provable without changing `memory` itself
+      (also a named follow-up, not attempted)
 
-**Checkpoint C2:** Success Criterion 2 — individuals can learn
-sound→outcome associations and learn to produce signals that improve
-their own outcomes.
+**Checkpoint C2 (done):** Success Criterion 2 demonstrated for real —
+individuals can learn sound→outcome associations from a real biological
+outcome. "Learn to produce signals that improve their own outcomes"
+(the second half of Criterion 2) still needs the `ALL_ACTIONS` wiring
+above before a real brain can exercise it end to end — tracked as open.
 
 ### C3 — Social interaction primitives (not started)
 - [ ] C3.1 `social::interaction`: resource transfer between two
