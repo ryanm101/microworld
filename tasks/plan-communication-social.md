@@ -1,0 +1,130 @@
+# Implementation Plan: Communication and Social Emergence
+
+Covers `SPEC-communication-social.md`. Depends on `SPEC-survival-learning.md`
+(done). Does not require `SPEC-cognitive-evolution.md` (benefits from it,
+doesn't need it — tabular brains can learn signal associations too).
+
+## Overview
+
+Give individuals the physical capability to vocalise and perceive
+arbitrary signals with no predefined meaning, recognize other
+individuals through repeated encounters, and engage in primitive social
+interactions (resource transfer, cooperation, aggression) — then prove
+or disprove communication emergence through paired signals-on/
+signals-off experiments rather than asserting it.
+
+## Architecture Decisions
+
+- `VocalSignal` carries its own `acoustic_signature` rather than an
+  index looked up against a shared repertoire at perception time —
+  matches how physical sound works and avoids assuming both speaker
+  and listener share one `SignalRepertoire` instance.
+- Attenuation is linear (intensity → 0 at `max_range`), not
+  inverse-square — simplest model satisfying "strictly decreases,
+  reaches exactly zero at a bound." Swappable later without touching
+  callers if a future experiment wants a different curve (see
+  Interface Audit below).
+- No cross-region signal propagation. A signal is inaudible outside its
+  source region unconditionally — enforced in `propagation::perceive`
+  before distance is even computed.
+- `social::RecognitionMemory` is per-individual, bounded, deterministic
+  LRU-style eviction — same discipline as `memory::AssociativeMemory`
+  from Phase B.
+- Interface audit (communication/propagation): no trait introduced.
+  Only one propagation model is needed for any planned experiment
+  (signals on/off/randomized varies signal *content*, not the physics
+  of how sound travels) — if a future experiment needs two coexisting
+  propagation models, `propagation::perceive` is the seam to trait-ify.
+
+## Task List
+
+### C1 — Physical foundation (DONE, this pass)
+- [x] C1.1 `communication` crate: `VocalSignal`, `SignalRepertoire`
+      (8 canonical arbitrary signatures), no semantic payload anywhere
+      in the type system
+- [x] C1.2 `communication::propagation`: distance-based linear
+      attenuation, inaudible beyond `max_range`, no cross-region
+      broadcast
+- [x] C1.3 `social::RecognitionMemory`: bounded, deterministic
+      least-recently-seen eviction, repeated-encounter persistence
+
+**Checkpoint C1 (done):** 15 tests passing (10 communication + 5
+social). Signals have no predefined meaning (enforced by a dedicated
+test, not just a design intention); propagation is physically grounded;
+recognition persists across repeated encounters. Satisfies Success
+Criteria 1 (partially — production, not yet learning) and 3.
+
+### C2 — Learned associations (not started)
+- [ ] C2.1 Wire `memory::AssociativeMemory`'s existing sound→outcome
+      capability to real `PerceivedSignal`s (it already accepts an
+      8-float `SensorySignature` — `VocalSignal::acoustic_signature`
+      is already that shape; this is substantially wiring, not new
+      memory design)
+- [ ] C2.2 Let a brain's `ActionIntent` include "vocalise" (extends
+      `motor::ActionKind` with a signal-producing action, or a
+      sibling action type specific to communication — resolve in this
+      task) and reward/learn from the consequence of producing a signal
+- [ ] C2.3 Integration test: an individual that vocalises before eating,
+      repeatedly, develops a measurable associative-memory entry linking
+      that signature to the outcome (uses real `biology::reward`)
+
+**Checkpoint C2:** Success Criterion 2 — individuals can learn
+sound→outcome associations and learn to produce signals that improve
+their own outcomes.
+
+### C3 — Social interaction primitives (not started)
+- [ ] C3.1 `social::interaction`: resource transfer between two
+      individuals (voluntary — one gives, one receives; extends
+      `biology`'s inventory/resource-holding, which doesn't fully exist
+      yet post-B4 — check and extend minimally if needed)
+- [ ] C3.2 `social::interaction`: aggression/injury (one individual's
+      action reduces another's health — reuses `biology`'s existing
+      bounded health mutation)
+- [ ] C3.3 Bounded social interaction history per individual (same
+      capacity-bounded pattern as recognition/associative memory)
+- [ ] C3.4 `social::imitation`: observational learning hook — an
+      individual that observes another perform an action-then-outcome
+      can bias its own policy toward that action (exact mechanism
+      depends on brain architecture; tabular SARSA can at minimum bias
+      Q-table initialization or add a pseudo-experience)
+
+**Checkpoint C3:** Success Criterion 4 — resource transfer, cooperation,
+aggression/injury exist and produce measurable social interaction
+history.
+
+### C4 — Falsifiability harness (not started)
+- [ ] C4.1 `make experiment-communication SEED=<n> --signals=on|off`
+      (Makefile target + experiment-runner extension, reusing
+      `experiment-api`'s provenance pattern from Phase B)
+- [ ] C4.2 Communication-analysis telemetry: signal frequency, context,
+      response-probability, regional divergence, cross-generation
+      transmission metrics (per source doc §26.4) — note: this may
+      need the `telemetry` crate the web-observatory track is building;
+      coordinate rather than duplicate if that lands first
+- [ ] C4.3 Paired experiment: signals-on vs. signals-off/randomized,
+      multiple seeds, report generated and saved (same honesty standard
+      as Phase B's `docs/experiments/survival-learning-comparison.md` —
+      a null result is acceptable and must be reported as such)
+
+**Checkpoint C4 (= spec done):** Success Criterion 5 — the falsifiable
+comparison exists and is honestly reported; Success Criterion 6 — a
+code-review pass confirms no god's-eye semantic shortcuts anywhere in
+this crate or its integration points.
+
+## Risks and Mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Communication never meaningfully emerges | Low (acceptable per spec) | C4.3 is designed to report a null result honestly, same as Phase B's negative SARSA finding |
+| C3.1 needs an inventory/resource-holding model that doesn't fully exist in `biology` | Medium | Check `biology`'s actual state before starting C3.1; extend minimally, don't redesign |
+| C4.2's telemetry needs overlap with the web-observatory track's `telemetry` crate | Low | Coordinate before building a second, incompatible telemetry surface |
+
+## Open Questions
+
+- Gestures as a distinct channel from vocal signals — deferred; not
+  started in C1-C4, revisit only if vocal-only communication proves too
+  limited to produce any measurable signal.
+- Scope of §27/§28 group conflict/territorial exclusion — per the
+  spec's own Open Questions, scoped to primitives (C3) only; sustained
+  "warfare" classification stays observational tooling (C4.2), not a
+  system to build.
