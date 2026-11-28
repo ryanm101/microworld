@@ -117,10 +117,23 @@ Representation only — no mutation/energy-cost/recombination logic
 
 ### Checkpoint C4
 - [x] Brain genome representation exists, validated, round-trips
-- [ ] Review with human before starting C5 (structural mutation)
+- [x] Review with human before starting C5 (structural mutation)
 
-## Phase C5 — Structural mutation (not started)
-*(Deferred — see plan.)*
+## Phase C5 — Structural mutation (done)
+- [x] C5.1 `crates/evolution::structural_mutation`: `add_neuron`,
+      `remove_neuron` (also prunes referencing connections),
+      `add_connection`, `remove_connection` (disables, per
+      `ConnectionGene`'s NEAT-style retained-but-inactive design),
+      `mutate_hyperparameters` (clamped into `BrainGenomeBounds`, never
+      produces an invalid genome). All deterministic given a seeded
+      `Xorshift64Rng`. 11 tests, `docs/mechanics/evolution-mutation.md`.
+      "Change activation function" (from the source spec's mutation
+      list) deliberately not implemented — no architecture crate
+      exposes a per-genome activation choice to mutate yet.
+      No orchestrating `mutate_all` entry point yet — not driven by
+      reproduction anywhere (Phase B's `give_birth` only inherits the
+      biological trait genome, not a brain genome). No new trait
+      introduced (audited — single-algorithm-per-operator case).
 
 ## Phase C6 — Cognitive energy cost (not started)
 *(Deferred — see plan; must integrate with, not duplicate, the existing

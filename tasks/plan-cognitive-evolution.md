@@ -76,10 +76,18 @@ restore. Human review pending before starting C4 (brain genome).
       `docs/mechanics/brain-genome.md` written. No new trait needed
       (pure data representation).
 
-### Phase C5 — Structural mutation (not started)
-- [ ] C5.1 `crates/evolution`: NEAT-inspired add/remove neuron/
-      connection, change-activation/learning-rate/memory-capacity genes,
-      operating on the Phase C4 genome representation.
+### Phase C5 — Structural mutation (done)
+- [x] C5.1 `crates/evolution`: NEAT-inspired add/remove neuron/
+      connection, learning-rate/discount/exploration/plasticity/
+      memory-capacity gene perturbation, operating on the Phase C4
+      genome representation. "Change activation" gene skipped (no
+      field exists for it yet — see `docs/mechanics/evolution-mutation.md`).
+
+**Checkpoint C5 (done):** all five operators deterministic given a
+seed; every operator proven to never produce a genome that fails
+`BrainGenome::new`'s own validation (property test over 200 seeds for
+the hyperparameter perturbation, direct tests for the structural ops).
+11 tests. Human review pending before starting C6.
 
 ### Phase C6 — Cognitive energy cost (not started)
 - [ ] C6.1 Biological energy cost as a function of neuron count/

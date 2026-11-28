@@ -4,3 +4,5 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+brain-api = { path = "../brain/api" }
+brain-genome = { path = "../brain/genome" }
