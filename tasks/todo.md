@@ -30,10 +30,10 @@ Index in `tasks/plan.md`. Specs: `SPEC-infrastructure.md` (Phase A),
 `HardwareId`, `IncarnationId`, `CheckpointId`, `TransactionId`, with
 `serde` support.
 **Acceptance criteria:**
-- [ ] Each identifier is a distinct type (no accidental interchangeability)
-- [ ] Serialize/deserialize round-trips in a test
+- [x] Each identifier is a distinct type (no accidental interchangeability)
+- [x] Serialize/deserialize round-trips in a test
 **Verification:**
-- [ ] `cargo test -p identifiers`
+- [x] `cargo test -p identifiers`
 **Dependencies:** A1.1
 **Files:** `crates/identifiers/src/lib.rs`, `crates/identifiers/src/*.rs`
 **Estimated scope:** S
