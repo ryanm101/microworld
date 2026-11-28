@@ -32,10 +32,21 @@ struct TestNode {
 }
 
 impl TestNode {
-    fn crash(&mut self) {
+    /// Stops both the network pump and the openraft core itself. Stopping
+    /// only the pump leaves the core's internal tick/election task alive
+    /// in the background for an unbounded window after this call returns
+    /// (the pump notices and exits asynchronously, on its own schedule) --
+    /// during that window a "crashed" leader can still relay one more
+    /// heartbeat and reset a survivor's election timer, which is exactly
+    /// the kind of real scheduling-dependent race that caused this test
+    /// to be flaky. Awaiting `raft.shutdown()` makes the crash observably
+    /// complete before this returns, matching the pattern already used in
+    /// `crates/consensus/tests/crash_rejoin_convergence.rs`.
+    async fn crash(&mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
+        let _ = self.raft.shutdown().await;
     }
 }
 
@@ -225,7 +236,8 @@ async fn a_crashed_follower_is_reported_as_an_unresponsive_voter_while_quorum_st
         .iter_mut()
         .find(|n| n.id == victim_id)
         .unwrap()
-        .crash();
+        .crash()
+        .await;
 
     let leader = nodes.iter().find(|n| n.id == leader_id).unwrap();
     write_noop_entries(&leader.raft, 20).await;
@@ -279,7 +291,7 @@ async fn a_minority_partition_reports_quorum_lost_rather_than_a_false_healthy_st
     }
     for node in nodes.iter_mut() {
         if to_crash.contains(&node.id) {
-            node.crash();
+            node.crash().await;
         }
     }
 
@@ -291,14 +303,28 @@ async fn a_minority_partition_reports_quorum_lost_rather_than_a_false_healthy_st
     // No leader can ever be (re-)elected among the 2 surviving
     // followers; poll rather than guess a fixed sleep duration, since
     // this depends on the survivor's own election-timeout firing.
+    //
+    // Poll for `current_leader == None`, not `state == Candidate`: with
+    // only one other voter possibly reachable, a campaign is decided
+    // (and lost) almost immediately, so `Candidate` is a genuinely
+    // transient state the survivor may occupy for under a millisecond
+    // before reverting to `Follower` -- a 10ms poll can easily step
+    // over that window (this was the actual flakiness, not a shutdown-
+    // ordering race). `current_leader` clearing to `None` is the stable
+    //, persistent fact that actually matters: once it fires, no leader
+    // can ever be re-established with a 2-of-5 minority, so unlike
+    // `Candidate` this condition can't be missed by polling too coarsely.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let state = survivor.raft.metrics().borrow().state;
-        if state == openraft::ServerState::Candidate {
+        let metrics = survivor.raft.metrics().borrow().clone();
+        if metrics.current_leader.is_none() {
             break;
         }
         if tokio::time::Instant::now() > deadline {
-            panic!("survivor never started campaigning; last observed state: {state:?}");
+            panic!(
+                "survivor never lost its leader; current_leader: {:?}, state: {:?}",
+                metrics.current_leader, metrics.state
+            );
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
