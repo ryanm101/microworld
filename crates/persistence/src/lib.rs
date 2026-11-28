@@ -2,6 +2,7 @@
 
 mod checkpoint;
 mod manifest;
+mod replay;
 mod restore;
 
 pub use checkpoint::{
@@ -9,4 +10,5 @@ pub use checkpoint::{
     INFRA_ONLY_SCHEMA_VERSION, POPULATION_SCHEMA_VERSION,
 };
 pub use manifest::{GlobalManifest, RegionCheckpointRef};
+pub use replay::{load_checkpoint_readonly, ReplayError};
 pub use restore::{restore, verify_region_checkpoint, RestoreError, RestoredRegion};

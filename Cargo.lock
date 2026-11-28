@@ -742,6 +742,10 @@ dependencies = [
 [[package]]
 name = "evolution"
 version = "0.1.0"
+dependencies = [
+ "brain-api",
+ "brain-genome",
+]
 
 [[package]]
 name = "experiment-api"
@@ -1758,6 +1762,7 @@ dependencies = [
  "reproduction",
  "senses",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
