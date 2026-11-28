@@ -4,3 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+identifiers = { path = "../identifiers" }
+materials = { path = "../materials" }
+serde = { workspace = true }
+thiserror = { workspace = true }

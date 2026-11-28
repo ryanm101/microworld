@@ -59,18 +59,54 @@ buoyancy/durability) preserved on both parts, extensive properties
       defined rules; invalid inputs rejected (13 tests passing,
       `cargo fmt --check` / `clippy -D warnings` clean)
 - [x] `docs/mechanics/materials.md` written
-- [ ] Review before M2 (M2/M3 are follow-up work, not started this pass)
+- [x] Review before M2 — done
 
 ---
 
-## M2 — Discovery Pathway (follow-up, not this pass)
-- [ ] M2.1 Wire a real consequence of a material property into an
-      existing action's cost/outcome (Success Criterion 2)
-- [ ] M2.2 `apply_force`/`heat_transfer`/`attach`/`detach`
+## M2 — Discovery Pathway — **DONE**
+- [x] M2.1 Wired `materials::processing::effort_multiplier` into a real
+      biological consequence: `biology::processing::apply_processing_cost`
+      deducts less energy when a sharper tool is passed, proven by
+      comparing `BiologicalState::energy()` after (not just the
+      multiplier in isolation) — Success Criterion 2 satisfied, with
+      the explicit scope boundary that no inventory/brain-choice wiring
+      exists yet (documented in `docs/mechanics/materials.md`).
+      (`crates/materials/src/processing.rs`, 4 tests;
+      `crates/biology/src/processing.rs`, 4 tests)
+- [ ] M2.2 `apply_force`/`heat_transfer`/`attach`/`detach` — still not
+      built; no mechanic currently needs them, deferred per this
+      project's "don't model speculatively" convention
 
-## M3 — Maritime Exploration (follow-up, not this pass)
-- [ ] M3.1 `exploration::buoyancy`
-- [ ] M3.2 `exploration::transit`
+## M3 — Maritime Exploration — **DONE**
+- [x] M3.1 `exploration::buoyancy` — `max_supported_load` derives
+      capacity from `volume * buoyancy * displacement_constant - mass`,
+      clamped at zero (5 tests)
+- [x] M3.2 `exploration::transit` — `MaritimeTransit::embark` gates on
+      buoyant capacity vs. traveler mass (rejects insufficient
+      buoyancy); `advance(speed)` requires repeated calls to arrive, no
+      instant-arrival path; serializable for checkpoint survival
+      (4 tests). Biological drives during transit are explicitly the
+      caller's tick loop's job, not duplicated here — documented in
+      `docs/mechanics/exploration.md`.
 
-### Checkpoint M3 (= spec done)
-- [ ] All of `SPEC-materials-exploration.md`'s Success Criteria 1-6 pass
+### Checkpoint M3 (= spec done) — **DONE, with one documented scope note**
+- [x] Criterion 1 (properties + combine/separate) — pass (M1)
+- [x] Criterion 2 (discovery pathway) — pass (M2), scoped: physical law
+      is real and tested; brain/inventory-driven invocation is deferred
+- [x] Criterion 3 (buoyant combinations support weight per displacement)
+      — pass (M3.1)
+- [x] Criterion 4 (biological drives continue at sea, no free travel) —
+      pass structurally: `advance` cannot skip to arrival, and the
+      module explicitly delegates drives to `crates/biology` rather
+      than suspending them
+- [x] Criterion 5 (uninhabited island can stay undiscovered) — holds by
+      construction: nothing in this project auto-discovers regions or
+      auto-grants transit; not a new mechanic to build, a property that
+      falls out of not having built an auto-discovery mechanic
+- [x] Criterion 6 (knowledge can be lost) — holds by construction via
+      `SPEC-survival-learning.md`'s existing no-acquired-inheritance
+      rule (Phase B); this spec doesn't need to reimplement it, only
+      not violate it, which it doesn't (no new inheritance path added)
+- [ ] Full `cargo test --workspace` + `cargo clippy --workspace -D
+      warnings` re-run by the coordinator after merging with concurrent
+      tracks — recommended before treating this as unconditionally closed
