@@ -1,0 +1,61 @@
+# Ecology (`crates/ecology`)
+
+Finite and renewable resource pools: consumption, logistic regeneration,
+depletion. Describes the code as it exists today.
+
+## What's actually implemented
+
+- A `ResourcePool` tracks one resource (`ResourceKind`) at one location:
+  current `quantity`, a `capacity` ceiling, and a `regeneration_rate`.
+- `ResourceKind::is_renewable()` is a hardcoded, binary classification:
+  `Stone` and `Flint` are finite (never regenerate); every other kind
+  (`FreshWater`, `Fruit`, `Roots`, `Seeds`, `Vegetation`, `Wood`, `Fish`,
+  `AnimalBiomass`) is renewable.
+- `consume(amount)` removes up to `amount`, capped at whatever stock
+  remains — it returns the amount actually removed, and quantity never
+  goes negative, by construction (it's `amount.min(self.quantity)`, not
+  a check-then-subtract that could race or overshoot).
+- `regenerate()` advances one tick of **logistic growth**:
+  `quantity += rate * quantity * (1 - quantity / capacity)`, clamped to
+  `[0, capacity]`. This is a no-op for finite resources, and also a
+  no-op once quantity has been driven to exactly zero — logistic growth
+  has no stock to grow *from* at zero, so a renewable resource depleted
+  to exactly zero stays at zero forever. This is deliberate: it's what
+  "sustained overconsumption can drive a renewable resource to
+  permanent local depletion" (SPEC-survival-learning.md §17.2) means
+  mechanically, not a bug.
+
+## Configuration
+
+**Already fully configurable, per-pool, via the constructor** — nothing
+was retrofitted here because nothing needed to be:
+
+```rust
+ResourcePool::new(kind: ResourceKind, quantity: f32, capacity: f32, regeneration_rate: f32)
+```
+
+- To make a resource regenerate faster, pass a higher
+  `regeneration_rate` when constructing that pool (there is no global
+  default rate to tune — every pool gets its own rate at construction
+  time, which is the point: a poor region's `Vegetation` pool and a
+  rich region's `Vegetation` pool can simply be constructed with
+  different rates/capacities).
+- To make resources more abundant/scarce, change `capacity` at
+  construction.
+- There is currently no world-level "resource distribution" config that
+  decides what pools exist where and with what starting values — that
+  wiring (geography → which resources exist in which region, at what
+  starting quantities) doesn't exist yet; it's downstream of this crate,
+  not inside it.
+
+## Interface-driven design: audited, no new trait introduced
+
+The logistic-growth formula inside `regenerate()` is the one place in
+this crate that could plausibly become a swappable `RegenerationStrategy`
+trait (linear growth, seasonal growth, etc., as alternatives). Audited
+and declined for now: SPEC-survival-learning.md's own comparative
+experiments (§35.1) contrast *abundant vs. scarce* resources — a
+parameter difference (`rate`/`capacity`, already configurable above),
+not an algorithm difference. No planned experiment needs two
+regeneration algorithms coexisting in the same running world. If that
+changes, this is the right place to introduce the trait.
