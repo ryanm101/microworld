@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare
+.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare observability-up observability-down observability-integration-test
 
 build: build-linux build-esp32
 
@@ -57,3 +57,19 @@ demo-containers:
 # to stdout only, doesn't touch the report file.
 experiment-compare:
 	cargo run -p experiment-runner --release $(if $(SEED),-- --seed $(SEED))
+
+# Web-observatory (SPEC-web-observatory.md) support infra: real Mosquitto
+# + Postgres via Podman, independent of the simulation cluster (cluster-up/
+# cluster-down above) — the observatory must never be required for the
+# simulation to run, and vice versa.
+observability-up:
+	podman-compose -f deployments/observability/compose.yaml up -d
+
+observability-down:
+	podman-compose -f deployments/observability/compose.yaml down -v
+
+# Real end-to-end proof: publish -> real Mosquitto -> collector ->
+# real Postgres -> query. Requires `make observability-up` first.
+observability-integration-test: observability-up
+	sleep 3
+	GENESIS_OBSERVABILITY_INTEGRATION=1 cargo test -p collector --test collector_integration -- --nocapture

@@ -2,6 +2,16 @@
 //! this project's Podman container deployment (see
 //! `deployments/observability/compose.yaml`). Uses `rumqttc`'s synchronous
 //! client to match `TelemetrySink::publish`'s synchronous signature.
+//!
+//! **Calling convention:** `MqttSink::connect` drives rumqttc's sync
+//! `Client`, which internally spins up its own blocking event loop. Calling
+//! it directly from inside an async fn running on a tokio runtime panics —
+//! "Cannot start a runtime from within a runtime" — confirmed by this
+//! crate's own integration test needing `tokio::task::spawn_blocking` to
+//! call it from `applications/collector/tests/collector_integration.rs`.
+//! Any async caller (a future async `region-node` telemetry path, for
+//! instance) must construct and use `MqttSink` inside `spawn_blocking`,
+//! not call it directly.
 
 use crate::sink::{SinkConfig, TelemetryError, TelemetrySink};
 use rumqttc::{Client, MqttOptions, QoS};
