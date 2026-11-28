@@ -445,6 +445,17 @@ idempotent where practical.
       binary, not originally in this task's file list) separately
       proves real multi-process operation over real UDP, smoke-tested
       as 3 OS processes electing a leader and replicating ticks.
+
+**Hardening follow-up (post-A5.7):** `cluster-health` command added —
+reports per-voter responsiveness and a 3-state quorum status (Intact/
+Degraded/Lost), computed from `Raft::metrics()`. Fixed a real bug along
+the way: a stale committed vote for a dead leader, while the local node
+is actively campaigning (`ServerState::Candidate`), is now correctly
+reported as "no working leader" rather than falsely healthy. Tested
+against a real 5-voter+1-learner in-process cluster (intact/degraded/
+quorum-lost cases), 21/21 `genesis-cli` tests passing. Still not invoked
+from `full_demo.rs` itself — that remains a follow-up if the capstone
+scenario should assert on CLI output directly.
 **Dependencies:** A5.4, A3.5
 **Files:** `applications/genesis-cli/{src,tests}/*`,
 `applications/region-node/src/main.rs` (new), `crates/world-clock/src/checkpoint.rs` (new)
