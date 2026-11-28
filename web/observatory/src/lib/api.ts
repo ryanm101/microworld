@@ -1,4 +1,13 @@
-import type { ApiResult, ClockHistoryEntry, ClockHistoryResponse, WorldStatus } from './types';
+import type {
+  ApiResult,
+  ClockHistoryEntry,
+  ClockHistoryResponse,
+  IndividualDetail,
+  IndividualSummary,
+  ReplaySnapshot,
+  TraitSummary,
+  WorldStatus,
+} from './types';
 
 /** Third-party/network responses are untrusted input — shape-check before
  * use rather than trusting `res.json()`'s inferred type. */
@@ -27,6 +36,78 @@ function isClockHistoryResponse(value: unknown): value is ClockHistoryResponse {
     Array.isArray((value as Record<string, unknown>).data) &&
     ((value as Record<string, unknown>).data as unknown[]).every(isClockHistoryEntry) &&
     ('next_cursor' in (value as Record<string, unknown>))
+  );
+}
+
+function isIndividualSummary(value: unknown): value is IndividualSummary {
+  const v = value as Record<string, unknown>;
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof v.id === 'number' &&
+    typeof v.region === 'number' &&
+    typeof v.age_ticks === 'number' &&
+    typeof v.health === 'number' &&
+    typeof v.alive === 'boolean' &&
+    typeof v.generation === 'number'
+  );
+}
+
+function isReplaySnapshot(value: unknown): value is ReplaySnapshot {
+  const v = value as Record<string, unknown>;
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    typeof v.world_id !== 'number' ||
+    typeof v.region_id !== 'number' ||
+    typeof v.captured_tick !== 'number' ||
+    typeof v.schema_version !== 'number'
+  ) {
+    return false;
+  }
+  // `population` is `null` for an infra-only checkpoint — that is a
+  // valid shape, not a missing field.
+  return v.population === null || (Array.isArray(v.population) && v.population.every(isIndividualSummary));
+}
+
+function isTraitSummary(value: unknown): value is TraitSummary {
+  const keys: (keyof TraitSummary)[] = [
+    'strength',
+    'endurance',
+    'movement_speed',
+    'sensory_acuity',
+    'curiosity',
+    'aggression',
+    'sociability',
+    'risk_tolerance',
+    'metabolic_efficiency',
+    'lifespan_ticks',
+    'fertility',
+  ];
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return keys.every((key) => typeof v[key] === 'number');
+}
+
+function isIndividualDetail(value: unknown): value is IndividualDetail {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.id === 'number' &&
+    typeof v.region === 'number' &&
+    typeof v.alive === 'boolean' &&
+    typeof v.sex === 'string' &&
+    typeof v.age_ticks === 'number' &&
+    typeof v.health === 'number' &&
+    typeof v.brain_architecture === 'string' &&
+    typeof v.generation === 'number' &&
+    (v.parent_a === null || typeof v.parent_a === 'number') &&
+    (v.parent_b === null || typeof v.parent_b === 'number') &&
+    isTraitSummary(v.traits)
   );
 }
 
@@ -78,4 +159,29 @@ export async function fetchClockHistory(
     return { status: 'empty' };
   }
   return { status: 'ok', data: result.data.data };
+}
+
+export function fetchReplaySnapshot(
+  apiBase: string,
+  worldId: string,
+  regionId: string,
+  tick: string,
+): Promise<ApiResult<ReplaySnapshot>> {
+  return fetchJson(
+    `${apiBase}/worlds/${encodeURIComponent(worldId)}/replay/${encodeURIComponent(regionId)}/${encodeURIComponent(tick)}`,
+    isReplaySnapshot,
+  );
+}
+
+export function fetchIndividualDetail(
+  apiBase: string,
+  worldId: string,
+  regionId: string,
+  tick: string,
+  individualId: string,
+): Promise<ApiResult<IndividualDetail>> {
+  return fetchJson(
+    `${apiBase}/worlds/${encodeURIComponent(worldId)}/replay/${encodeURIComponent(regionId)}/${encodeURIComponent(tick)}/individuals/${encodeURIComponent(individualId)}`,
+    isIndividualDetail,
+  );
 }

@@ -26,5 +26,6 @@ tempfile = "3"
 identifiers = { path = "../../crates/identifiers" }
 brain-api = { path = "../../crates/brain/api" }
 brain-tabular = { path = "../../crates/brain/tabular" }
+brain-linear = { path = "../../crates/brain/linear" }
 memory = { path = "../../crates/memory" }
 reproduction = { path = "../../crates/reproduction" }

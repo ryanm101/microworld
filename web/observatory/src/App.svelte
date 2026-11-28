@@ -5,6 +5,8 @@
   import StatusPanel from './components/StatusPanel.svelte';
   import ClockHistoryPanel from './components/ClockHistoryPanel.svelte';
   import WorldCanvas from './components/WorldCanvas.svelte';
+  import ReplayPanel from './components/ReplayPanel.svelte';
+  import IndividualDetailPanel from './components/IndividualDetailPanel.svelte';
 
   // Config, not hardcoded: set via .env / VITE_* at build time.
   const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080';
@@ -17,6 +19,10 @@
   let clockResult = $state<ApiResult<ClockHistoryEntry[]>>({ status: 'loading' });
 
   let lifecycle = $derived(statusResult.status === 'ok' ? statusResult.data.lifecycle : null);
+
+  let replayRegionId = $state<string | null>(null);
+  let replayTick = $state<string | null>(null);
+  let selectedIndividualId = $state<number | null>(null);
 
   async function refresh() {
     statusResult = { status: 'loading' };
@@ -58,6 +64,23 @@
     <StatusPanel result={statusResult} />
     <WorldCanvas {lifecycle} />
     <ClockHistoryPanel result={clockResult} />
+  </div>
+
+  <div class="panels">
+    <ReplayPanel
+      {apiBase}
+      worldId={activeWorldId}
+      bind:activeRegionId={replayRegionId}
+      bind:activeTick={replayTick}
+      bind:selectedIndividualId
+    />
+    <IndividualDetailPanel
+      {apiBase}
+      worldId={activeWorldId}
+      regionId={replayRegionId}
+      tick={replayTick}
+      individualId={selectedIndividualId}
+    />
   </div>
 </main>
 
