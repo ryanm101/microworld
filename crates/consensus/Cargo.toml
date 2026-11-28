@@ -4,3 +4,20 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+# Pinned to 0.9 (not the newer 0.10 line) deliberately: 0.10 introduced a
+# materially more complex storage API (stream-based `apply`, EntryResponder,
+# SnapshotBuilder machinery) for throughput optimizations this project does
+# not need yet. 0.9's `RaftStorage`/`RaftNetwork` traits are the simpler,
+# widely-documented request/response shape and are sufficient for A3-A5.
+# Revisit only if a concrete 0.10-only feature becomes necessary.
+openraft = { version = "0.9", features = ["serde"] }
+serde = { workspace = true }
+postcard = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# A3.2 (network layer) will reintroduce identifiers/protocol/transport/
+# platform-api as real dependencies — not added speculatively here.
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+tempfile = "3"
