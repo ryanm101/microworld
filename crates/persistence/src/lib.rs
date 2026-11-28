@@ -2,6 +2,8 @@
 
 mod checkpoint;
 mod manifest;
+mod restore;
 
 pub use checkpoint::{Checkpoint, CheckpointError, CHECKPOINT_SCHEMA_VERSION};
 pub use manifest::{GlobalManifest, RegionCheckpointRef};
+pub use restore::{restore, RestoreError, RestoredRegion};
