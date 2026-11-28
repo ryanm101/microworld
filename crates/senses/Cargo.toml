@@ -1,0 +1,10 @@
+[package]
+name = "senses"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+postcard.workspace = true

@@ -608,17 +608,22 @@ temperature/fertility/pregnancy), inherited trait struct, death.
 `crates/identifiers/src/lib.rs` (added `IndividualId`, needed by B2.4)
 **Estimated scope:** M
 
-#### Task B2.2: `senses` crate
+#### Task B2.2: `senses` crate — **DONE**
 **Description:** Bounded, non-semantic observation encoding (~64 values:
 8 internal + 32 visual + 16 auditory + 8 tactile).
 **Acceptance criteria:**
-- [ ] `Observation` contains no boolean/semantic shortcut fields
-      (reviewed against `SPEC-survival-learning.md`'s Boundaries)
-- [ ] Encoding is versioned
+- [x] `Observation` contains no boolean/semantic shortcut fields —
+      every field is `f32`/`[f32; N]` by construction (a structural, not
+      just documented, guarantee: Rust has no runtime reflection to
+      assert this directly, so the test suite instead asserts the exact
+      64-value count and range via `all_values()`, which would drift if
+      a field were added without updating it)
+- [x] Encoding is versioned (`ENCODING_VERSION`, `is_compatible_encoding()`,
+      with a negative test proving a mismatched version is detected)
 **Verification:**
-- [ ] `cargo test -p senses`
+- [x] `cargo test -p senses` (5 passing)
 **Dependencies:** B2.1, B1.1
-**Files:** `crates/senses/src/*.rs`
+**Files:** `crates/senses/src/lib.rs`
 **Estimated scope:** S
 
 #### Task B2.3: `motor` crate

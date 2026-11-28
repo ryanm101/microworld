@@ -11,6 +11,7 @@ members = [
     "crates/geography",
     "crates/ecology",
     "crates/biology",
+    "crates/senses",
     "platforms/linux",
     "applications/genesis-cli",
     "applications/region-node",
