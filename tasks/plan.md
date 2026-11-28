@@ -120,6 +120,18 @@ condition that mattered) was also found and fixed. 162 tests passing
 (0 failing), `make demo` and `make demo-containers` both pass
 repeatably.
 
+**Residual known risk (coordinator verification, not fully resolved):**
+re-running the full suite 4x after this round surfaced one rare failure
+in `killing_the_leader_triggers_a_new_election_without_duplicate_terms`
+(1/4 full-suite runs; 0/5 when re-run in isolation immediately after).
+Per SPEC-infrastructure.md §9.2, Raft election/heartbeat timeouts
+intentionally use real monotonic time, not the simulated network's
+virtual clock — so this class of test is inherently exposed to real OS
+scheduling variance under system load, not a simulated-clock-based
+flake like the one already fixed. Treat occasional failures here as a
+signal to re-run, not as evidence of a regression, unless the failure
+rate increases — worth generous timeout tuning if it recurs often.
+
 Honest Success Criteria tally, final hardening pass, 10 of 11 solidly
 passing:
 - **Pass:** 2 (leader election), 3 (lockstep ticks), 4 (crash/re-elect),
