@@ -4,11 +4,13 @@
 //! (see `tasks/todo-communication-social.md`).
 
 mod history;
+mod imitation;
 mod interaction;
 mod recognition;
 
 pub use history::{
     InteractionHistory, InteractionHistoryConfig, InteractionKind, InteractionRecord,
 };
+pub use imitation::imitate;
 pub use interaction::{inflict_injury, transfer_resources, InjuryError, TransferError};
 pub use recognition::{RecognitionConfig, RecognitionMemory};

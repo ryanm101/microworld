@@ -6,5 +6,11 @@ version.workspace = true
 [dependencies]
 identifiers = { path = "../identifiers" }
 biology = { path = "../biology" }
+brain-api = { path = "../brain/api" }
+motor = { path = "../motor" }
+senses = { path = "../senses" }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+brain-tabular = { path = "../brain/tabular" }
