@@ -59,6 +59,16 @@ fn discretize(observation: &Observation, buckets_per_dimension: u8) -> StateKey 
 
 type QKey = (StateKey, usize);
 
+/// Returned by [`TabularBrain::from_snapshot`] when the bytes can't be
+/// restored into a working brain.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum FromSnapshotError {
+    #[error("snapshot is tagged {found:?}, not Tabular — wrong brain type for this restore path")]
+    WrongArchitecture { found: brain_api::BrainArchitecture },
+    #[error("failed to decode snapshot payload: {message}")]
+    Decode { message: String },
+}
+
 /// Tabular SARSA brain. See the module docs and `docs/mechanics/brain.md`
 /// for the discretisation scheme, update rule, and eviction policy.
 pub struct TabularBrain {
@@ -85,6 +95,55 @@ impl TabularBrain {
 
     pub fn with_defaults(seed: u64) -> Self {
         Self::new(seed, TabularConfig::default())
+    }
+
+    /// Reconstruct a brain from a previously captured
+    /// [`brain_api::BrainSnapshot`] — the live restore path checkpoint
+    /// round-tripping actually uses, not just an assertion that bytes
+    /// exist. `seed` reseeds the exploration RNG fresh (the snapshot
+    /// doesn't capture RNG state — restored exploration *noise* won't
+    /// replay bit-for-bit, but every learned Q-value does).
+    ///
+    /// Eviction *recency order* is not preserved across a round-trip:
+    /// every restored entry is treated as written at the same instant,
+    /// so the very next eviction (if the table is already at
+    /// `max_q_table_entries`) picks arbitrarily among them rather than
+    /// genuinely-oldest-first. This is a deliberate, documented scope
+    /// limit, not a silent bug — see `docs/mechanics/brain.md`.
+    pub fn from_snapshot(
+        snapshot: &brain_api::BrainSnapshot,
+        seed: u64,
+        config: TabularConfig,
+    ) -> Result<Self, FromSnapshotError> {
+        if snapshot.architecture != brain_api::BrainArchitecture::Tabular {
+            return Err(FromSnapshotError::WrongArchitecture {
+                found: snapshot.architecture,
+            });
+        }
+        let entries: Vec<(Vec<i8>, usize, f32)> =
+            postcard::from_bytes(&snapshot.payload).map_err(|err| FromSnapshotError::Decode {
+                message: err.to_string(),
+            })?;
+
+        let mut brain = Self::new(seed, config);
+        for (state_vec, action, q) in entries {
+            let mut state = [0i8; TOTAL_LEN];
+            if state_vec.len() != TOTAL_LEN {
+                return Err(FromSnapshotError::Decode {
+                    message: format!(
+                        "state vector has {} entries, expected {}",
+                        state_vec.len(),
+                        TOTAL_LEN
+                    ),
+                });
+            }
+            state.copy_from_slice(&state_vec);
+            let key = (StateKey(state), action);
+            brain.q_values.insert(key, q);
+            brain.clock += 1;
+            brain.last_written_at.insert(key, brain.clock);
+        }
+        Ok(brain)
     }
 
     pub fn config(&self) -> &TabularConfig {
@@ -540,5 +599,68 @@ mod tests {
         let obs = observation_with_internal_0(0.0);
         let intent = brain.decide(&obs);
         assert!(ALL_ACTIONS.contains(&intent.kind));
+    }
+
+    #[test]
+    fn from_snapshot_restores_every_learned_q_value_exactly() {
+        let mut brain = TabularBrain::with_defaults(1);
+        let action = ALL_ACTIONS[0];
+        for i in 0..10 {
+            let obs = observation_with_internal_0(i as f32 * 0.05);
+            brain.learn(&Experience {
+                observation: obs,
+                action: ActionIntent { kind: action },
+                reward: i as f32,
+                next_observation: obs,
+                next_action: None,
+                terminal: true,
+            });
+        }
+        let snapshot = brain.snapshot();
+        let restored =
+            TabularBrain::from_snapshot(&snapshot, 999, TabularConfig::default()).unwrap();
+
+        assert_eq!(restored.q_table_len(), brain.q_table_len());
+        for i in 0..10 {
+            let obs = observation_with_internal_0(i as f32 * 0.05);
+            assert_eq!(
+                restored.q_value(&obs, action),
+                brain.q_value(&obs, action),
+                "restored Q-value for entry {i} must exactly match the original"
+            );
+        }
+    }
+
+    #[test]
+    fn from_snapshot_rejects_a_random_architecture_snapshot() {
+        let wrong = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Random,
+            payload: Vec::new(),
+        };
+        let result = TabularBrain::from_snapshot(&wrong, 1, TabularConfig::default());
+        assert!(matches!(
+            result,
+            Err(FromSnapshotError::WrongArchitecture {
+                found: brain_api::BrainArchitecture::Random
+            })
+        ));
+    }
+
+    #[test]
+    fn from_snapshot_rejects_corrupted_payload_bytes() {
+        let corrupted = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Tabular,
+            payload: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+        };
+        let result = TabularBrain::from_snapshot(&corrupted, 1, TabularConfig::default());
+        assert!(matches!(result, Err(FromSnapshotError::Decode { .. })));
+    }
+
+    #[test]
+    fn an_empty_snapshot_restores_to_an_untrained_brain() {
+        let brain = TabularBrain::with_defaults(1);
+        let snapshot = brain.snapshot();
+        let restored = TabularBrain::from_snapshot(&snapshot, 1, TabularConfig::default()).unwrap();
+        assert_eq!(restored.q_table_len(), 0);
     }
 }
