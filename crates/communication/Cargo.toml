@@ -7,3 +7,6 @@ version.workspace = true
 identifiers = { path = "../identifiers" }
 motor = { path = "../motor" }
 memory = { path = "../memory" }
+
+[dev-dependencies]
+biology = { path = "../biology" }
