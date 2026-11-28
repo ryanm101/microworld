@@ -188,7 +188,17 @@ all 6 regions, 20 founders each, 5,000 ticks, real geography/biology/
 senses/motor integration. 54 new tests this round (11 geography + 6
 ecology + 16 biology + 5 senses + 5 motor + 1 cross-crate capstone +
 10 identifiers, counting the new `IndividualId` tests), full workspace
-still green. Human review pending before starting B3.
+still green.
+
+**Retrofit pass (user-requested, post-checkpoint):** mechanics docs
+written for all five crates (`docs/mechanics/`); configurability added
+where genuinely experiment-worthy (`NoiseConfig`/`TerrainThresholds` in
+geography, `MotorConfig` in motor, `LifespanRange` in biology), each
+with a default-equivalence test; `ecology`/`senses` audited and left
+as-is with reasoning recorded; no new trait introduced anywhere — audited
+and declined, reasoning recorded in each doc (these are world-wide rules,
+not per-instance-pluggable implementations). 12 more tests added, full
+workspace still green. Human review pending before starting B3.
 
 #### B3 — Learning
 - [ ] B3.1 `Brain` trait + random-action control brain

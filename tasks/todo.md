@@ -670,6 +670,31 @@ randomized genomes/traits and zero acquired knowledge, per `FIXED` mode.
       motor integration, per-tick invariant assertions, zero panics)
 - [ ] Review with human before proceeding to B3
 
+**Retrofit pass (post-checkpoint, user-requested):**
+- Docs: `docs/mechanics/{geography,ecology,biology,senses,motor}.md` —
+  what's actually implemented + "how to tweak this", written against
+  the real code, not aspirational spec text.
+- Configurability added: `geography::NoiseConfig` (terrain roughness),
+  `geography::TerrainThresholds` (classification calibration),
+  `motor::MotorConfig` (impassable terrain set), `biology::LifespanRange`
+  (lifespan clamp bounds for `Traits`/`generate_founders`). Each has a
+  default-equivalence test proving the refactor didn't change existing
+  behavior, plus a test proving the new knob actually does something.
+  `ecology` and `senses` audited and left as-is with reasoning recorded
+  in their docs (ecology's rate/capacity were already per-pool
+  constructor params; senses' array lengths are compile-time type-level
+  guarantees, not practically convertible to runtime config).
+- Interface-driven design audited across all five crates: no new trait
+  introduced. Reasoning (recorded in each doc): terrain generation,
+  resource regeneration, and legality-checking are world-wide "laws of
+  physics" with exactly one implementation needed at a time, not
+  per-instance-pluggable the way `Brain`/`Transport`/`Storage` are —
+  introducing a trait with a single implementation and no planned
+  second one would be premature abstraction.
+- All pre-existing tests pass unchanged; 12 new tests added for the
+  configurability retrofit. `make build && make test && make lint`
+  (incl. ESP32 cross-compile) clean throughout.
+
 ---
 
 ### B3 — Learning
