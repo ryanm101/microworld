@@ -13,7 +13,17 @@ use senses::Observation;
 /// brains key their Q-table on this index, so reordering this array
 /// would silently invalidate every previously-persisted Q-table. If
 /// this ever needs to change, bump a version alongside it.
-pub const ALL_ACTIONS: [ActionKind; 13] = [
+///
+/// The 8 `Vocalise` entries correspond to this project's default
+/// vocal-signal repertoire size (`communication::DEFAULT_REPERTOIRE_SIZE`
+/// — duplicated here as a literal rather than a dependency, since
+/// `brain-api` otherwise has no reason to depend on `communication`;
+/// if that repertoire size ever changes, this array's `Vocalise`
+/// entries must be updated to match). They were appended at the end,
+/// not inserted among the existing 13, so every previously-assigned
+/// index is unchanged — the exact invariant this const's own doc
+/// comment above requires when growing it.
+pub const ALL_ACTIONS: [ActionKind; 21] = [
     ActionKind::Move(Direction::North),
     ActionKind::Move(Direction::South),
     ActionKind::Move(Direction::East),
@@ -27,6 +37,14 @@ pub const ALL_ACTIONS: [ActionKind; 13] = [
     ActionKind::Ingest,
     ActionKind::Rest,
     ActionKind::NoOp,
+    ActionKind::Vocalise(0),
+    ActionKind::Vocalise(1),
+    ActionKind::Vocalise(2),
+    ActionKind::Vocalise(3),
+    ActionKind::Vocalise(4),
+    ActionKind::Vocalise(5),
+    ActionKind::Vocalise(6),
+    ActionKind::Vocalise(7),
 ];
 
 /// The index of `action` within [`ALL_ACTIONS`].
@@ -179,7 +197,42 @@ mod tests {
             assert!(ALL_ACTIONS.contains(&ActionKind::Move(direction)));
             assert!(ALL_ACTIONS.contains(&ActionKind::Rotate(direction)));
         }
-        assert_eq!(ALL_ACTIONS.len(), 13);
+        assert_eq!(ALL_ACTIONS.len(), 21);
+    }
+
+    #[test]
+    fn all_actions_includes_every_vocalise_index_in_the_default_repertoire() {
+        for signal_index in 0u8..8 {
+            assert!(
+                ALL_ACTIONS.contains(&ActionKind::Vocalise(signal_index)),
+                "ALL_ACTIONS is missing Vocalise({signal_index})"
+            );
+        }
+    }
+
+    #[test]
+    fn vocalise_entries_were_appended_not_inserted_among_existing_actions() {
+        // Growing ALL_ACTIONS must never change any existing entry's
+        // index — this project's tabular brains persist Q-tables keyed
+        // on that index, so reordering would silently corrupt restored
+        // state. The original 13 non-Vocalise actions must still
+        // occupy indices 0..13, in their original order.
+        let original_13 = [
+            ActionKind::Move(Direction::North),
+            ActionKind::Move(Direction::South),
+            ActionKind::Move(Direction::East),
+            ActionKind::Move(Direction::West),
+            ActionKind::Rotate(Direction::North),
+            ActionKind::Rotate(Direction::South),
+            ActionKind::Rotate(Direction::East),
+            ActionKind::Rotate(Direction::West),
+            ActionKind::Grasp,
+            ActionKind::Release,
+            ActionKind::Ingest,
+            ActionKind::Rest,
+            ActionKind::NoOp,
+        ];
+        assert_eq!(ALL_ACTIONS[0..13], original_13);
     }
 
     #[test]
