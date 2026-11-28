@@ -84,12 +84,14 @@ passing. Pinned `openraft` to 0.9.x rather than 0.10.x — see A3
 completion notes. Human review pending before starting A4.
 
 #### A4 — Distributed Clock
-- [ ] A4.1 Tick authorization + global tick barrier
-- [ ] A4.2 Lifecycle state machine + pause/resume protocol steps
-- [ ] A4.3 Multi-region tick-sync integration test incl. failure behavior
+- [x] A4.1 Tick authorization + global tick barrier
+- [x] A4.2 Lifecycle state machine + pause/resume protocol steps
+- [x] A4.3 Multi-region tick-sync integration test incl. failure behavior
 
-**Checkpoint A4:** Six regions tick in lockstep; pause halts progression
-correctly; an unavailable region blocks further ticks.
+**Checkpoint A4 (done):** Six regions tick in lockstep; pause halts
+progression correctly; an unavailable region blocks further ticks.
+49 tests across `consensus`/`world-clock`. Human review pending before
+starting A5.
 
 #### A5 — Persistence & Maintenance
 - [ ] A5.1 `Storage` trait + durable filesystem implementation

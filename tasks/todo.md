@@ -316,22 +316,39 @@ itself is A5).
 **Files:** `crates/world-clock/src/lifecycle.rs`, `crates/world-clock/tests/lifecycle.rs`
 **Estimated scope:** M
 
-#### Task A4.3: Multi-region tick-sync integration test
+#### Task A4.3: Multi-region tick-sync integration test — **DONE**
 **Description:** Six regions advance in lockstep; verify failure
 behavior when a region becomes unavailable.
 **Acceptance criteria:**
-- [ ] All six regions reach the same tick number at every barrier
-- [ ] Making one region unavailable halts further tick authorization
+- [x] All six regions reach the same tick number at every barrier
+- [x] Making one region unavailable halts further tick authorization
       cluster-wide, without corrupting state
 **Verification:**
-- [ ] `cargo test -p world-clock -- multi_region_tick_sync`
+- [x] `cargo test -p world-clock -- multi_region_tick_sync` (4 passing:
+      lockstep across 3 cycles, pause/resume, unavailable-region
+      blocking, and gateway-loss independence closing A3.5's open item)
 **Dependencies:** A4.2, A3.4
-**Files:** `tests/integration/tick_sync.rs`
+**Files:** `crates/world-clock/tests/multi_region_tick_sync.rs`,
+`crates/world-clock/tests/support/mod.rs` (deviates from the planned
+`tests/integration/tick_sync.rs` path — see note below)
 **Estimated scope:** M
 
-### Checkpoint A4
-- [ ] Six regions tick in lockstep; pause halts progression correctly;
+**Deviation:** the real tick/lifecycle transition logic lives in
+`crates/consensus/src/type_config.rs::ManagementState` (extended, not a
+new file) rather than in `world-clock/src/tick.rs`/`lifecycle.rs` as the
+Files lists above suggested — it has to live in the single Raft-replicated
+state machine every node applies identically. `world-clock` holds the
+thin async client wrapper over it instead. Also, the integration test
+lives at `crates/world-clock/tests/multi_region_tick_sync.rs`, not
+`tests/integration/tick_sync.rs`, so that `cargo test -p world-clock --
+multi_region_tick_sync` (the literal verification command) actually
+scopes to it. While building its test harness, found and fixed a
+pre-existing flaky race in A3.4's `add_learner` usage (see A4.3 commit).
+
+### Checkpoint A4 (done)
+- [x] Six regions tick in lockstep; pause halts progression correctly;
       an unavailable region blocks further ticks
+- [ ] Review with human before proceeding to A5
 - [ ] Review with human before proceeding to A5
 
 ---
