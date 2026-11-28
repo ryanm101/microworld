@@ -1,4 +1,4 @@
-use crate::{Checkpoint, CheckpointError, GlobalManifest};
+use crate::{Checkpoint, CheckpointError, GlobalManifest, RegionCheckpointRef};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -57,28 +57,49 @@ pub fn restore(
         let bytes = region_checkpoint_bytes
             .get(&region_id)
             .ok_or(RestoreError::MissingCheckpointBytes { region_id })?;
-        let checkpoint = Checkpoint::from_bytes(bytes)
-            .map_err(|source| RestoreError::InvalidCheckpoint { region_id, source })?;
-        if checkpoint.checkpoint_id != checkpoint_ref.checkpoint_id {
-            return Err(RestoreError::CheckpointIdMismatch {
-                region_id,
-                found: checkpoint.checkpoint_id,
-                expected: checkpoint_ref.checkpoint_id,
-            });
-        }
-        if checkpoint.captured_tick != manifest.captured_tick {
-            return Err(RestoreError::TickMismatch {
-                region_id,
-                found: checkpoint.captured_tick,
-                expected: manifest.captured_tick,
-            });
-        }
+        let checkpoint = verify_region_checkpoint(region_id, bytes, checkpoint_ref, manifest)?;
         restored.push(RestoredRegion {
             region_id,
             checkpoint,
         });
     }
     Ok(restored)
+}
+
+/// Verifies a single region's checkpoint bytes against what the global
+/// manifest recorded for that region: decodes (checking the checkpoint's
+/// own internal checksum), confirms it's the exact checkpoint the region
+/// reported completing (not a different, independently-valid one — e.g.
+/// the wrong backup file), and confirms its tick matches the manifest.
+///
+/// This is the building block `restore` uses for each region in a full
+/// multi-region restore. It's also exposed on its own because a single
+/// node verifying *its own* checkpoint on startup (before it necessarily
+/// has every other region's bytes in hand) is a real, valuable operation
+/// in isolation, not just a step inside the all-or-nothing batch case.
+pub fn verify_region_checkpoint(
+    region_id: u64,
+    checkpoint_bytes: &[u8],
+    checkpoint_ref: &RegionCheckpointRef,
+    manifest: &GlobalManifest,
+) -> Result<Checkpoint, RestoreError> {
+    let checkpoint = Checkpoint::from_bytes(checkpoint_bytes)
+        .map_err(|source| RestoreError::InvalidCheckpoint { region_id, source })?;
+    if checkpoint.checkpoint_id != checkpoint_ref.checkpoint_id {
+        return Err(RestoreError::CheckpointIdMismatch {
+            region_id,
+            found: checkpoint.checkpoint_id,
+            expected: checkpoint_ref.checkpoint_id,
+        });
+    }
+    if checkpoint.captured_tick != manifest.captured_tick {
+        return Err(RestoreError::TickMismatch {
+            region_id,
+            found: checkpoint.captured_tick,
+            expected: manifest.captured_tick,
+        });
+    }
+    Ok(checkpoint)
 }
 
 #[cfg(test)]
@@ -211,6 +232,51 @@ mod tests {
                 region_id: 2,
                 found: 11,
                 expected: 10
+            })
+        ));
+    }
+
+    // verify_region_checkpoint is used standalone by a single node
+    // verifying its own checkpoint on startup, not just as restore's
+    // internal batch-loop helper — exercise it directly.
+
+    #[test]
+    fn verify_region_checkpoint_accepts_a_matching_checkpoint_on_its_own() {
+        let checkpoint = checkpoint_for(7, 42);
+        let bytes = checkpoint.to_bytes();
+        let mut manifest = GlobalManifest::new(WorldId::new(1), 42, [7].into_iter().collect());
+        let checkpoint_ref = RegionCheckpointRef {
+            checkpoint_id: checkpoint.checkpoint_id,
+            checksum: 0,
+        };
+        manifest.record(7, checkpoint_ref);
+
+        let verified = verify_region_checkpoint(7, &bytes, &checkpoint_ref, &manifest).unwrap();
+        assert_eq!(verified.captured_tick, 42);
+    }
+
+    #[test]
+    fn verify_region_checkpoint_rejects_a_tick_that_disagrees_with_the_manifest_even_in_isolation()
+    {
+        // A node checking *only its own* checkpoint, with no other
+        // region's bytes in hand, must still catch a tick mismatch —
+        // this is the exact case a node restarting alone (no healthy
+        // peers to cross-check against) relies on.
+        let checkpoint = checkpoint_for(7, 41); // one tick behind
+        let bytes = checkpoint.to_bytes();
+        let checkpoint_ref = RegionCheckpointRef {
+            checkpoint_id: checkpoint.checkpoint_id,
+            checksum: 0,
+        };
+        let manifest = GlobalManifest::new(WorldId::new(1), 42, [7].into_iter().collect());
+
+        let result = verify_region_checkpoint(7, &bytes, &checkpoint_ref, &manifest);
+        assert!(matches!(
+            result,
+            Err(RestoreError::TickMismatch {
+                region_id: 7,
+                found: 41,
+                expected: 42
             })
         ));
     }
