@@ -1,0 +1,6 @@
+[package]
+name = "social"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]

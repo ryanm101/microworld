@@ -1,0 +1,6 @@
+[package]
+name = "brain-linear"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]

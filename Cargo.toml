@@ -21,11 +21,22 @@ members = [
     "crates/reproduction",
     "crates/migration",
     "crates/experiment-api",
+    "crates/brain/linear",
+    "crates/brain/feed_forward",
+    "crates/brain/recurrent",
+    "crates/evolution",
+    "crates/communication",
+    "crates/social",
+    "crates/materials",
+    "crates/exploration",
+    "crates/telemetry",
     "tests/integration",
     "platforms/linux",
     "applications/genesis-cli",
     "applications/region-node",
     "applications/experiment-runner",
+    "applications/collector",
+    "applications/observatory-api",
 ]
 # platforms/esp32 is intentionally excluded: it needs its own toolchain
 # (the `esp` Xtensa channel), target, and linker, pinned via its own
