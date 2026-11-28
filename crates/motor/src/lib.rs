@@ -33,6 +33,13 @@ impl Direction {
 /// `Release`/`Ingest` carry no payload yet — they'll gain inventory/
 /// resource targets once the `motor` crate is wired into a tick loop
 /// with real inventories and ecology, which is beyond B2's scope.
+///
+/// `Vocalise` carries a raw repertoire index (`u8`), not a
+/// `communication::SignalId` — `motor` has no dependency on
+/// `communication` (that crate depends on `motor`, not the other way
+/// around), so the index is interpreted by whatever repertoire the
+/// caller is using. `motor` only knows "produce sound #N," never what,
+/// if anything, that sound means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ActionKind {
     Move(Direction),
@@ -40,6 +47,7 @@ pub enum ActionKind {
     Grasp,
     Release,
     Ingest,
+    Vocalise(u8),
     Rest,
     NoOp,
 }
@@ -136,16 +144,22 @@ pub fn evaluate_action_with(
             }
             Ok(LocalPosition { x: new_x, y: new_y })
         }
-        // Rotation, grasping, releasing, ingesting, resting, and doing
-        // nothing don't change position, and (beyond being alive) have
-        // no further world-side legality constraint at this stage —
-        // deeper legality (is there something to grasp, is there food
-        // present to ingest) depends on inventory/ecology state that
-        // this crate doesn't own.
+        // Rotation, grasping, releasing, ingesting, vocalising, resting,
+        // and doing nothing don't change position, and (beyond being
+        // alive) have no further world-side legality constraint at this
+        // stage — deeper legality (is there something to grasp, is
+        // there food present to ingest, is the repertoire index valid)
+        // depends on inventory/ecology/communication state that this
+        // crate doesn't own. An out-of-range `Vocalise` index is a
+        // malformed intent for the caller's repertoire to reject
+        // (mirrors how `communication::SignalRepertoire::signature_for`
+        // already returns `None` rather than panicking) — `motor` has
+        // no repertoire to check it against.
         ActionKind::Rotate(_)
         | ActionKind::Grasp
         | ActionKind::Release
         | ActionKind::Ingest
+        | ActionKind::Vocalise(_)
         | ActionKind::Rest
         | ActionKind::NoOp => Ok(position),
     }
@@ -237,11 +251,29 @@ mod tests {
             ActionKind::Grasp,
             ActionKind::Release,
             ActionKind::Ingest,
+            ActionKind::Vocalise(0),
             ActionKind::Rest,
             ActionKind::NoOp,
         ] {
             let result = evaluate_action(ActionIntent { kind }, false, position, &region);
             assert_eq!(result, Err(ActionError::IndividualIsDead));
+        }
+    }
+
+    #[test]
+    fn vocalising_is_always_legal_for_a_living_individual_and_never_moves_it() {
+        let region = geography::generate_region(1, RegionId::new(0));
+        let position = LocalPosition { x: 10, y: 10 };
+        for signal_index in [0u8, 7, 255] {
+            let result = evaluate_action(
+                ActionIntent {
+                    kind: ActionKind::Vocalise(signal_index),
+                },
+                true,
+                position,
+                &region,
+            );
+            assert_eq!(result, Ok(position));
         }
     }
 
