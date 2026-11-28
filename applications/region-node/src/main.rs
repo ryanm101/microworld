@@ -9,6 +9,14 @@
 //!     --voters=1,2,3,4,5 --learners=6 --storage-dir=/tmp/region-1 \
 //!     [--bootstrap]
 //!
+//! `--peer` addresses accept either an IP literal (`HOST:PORT`) or a
+//! resolvable hostname (`HOST:PORT`), so the same binary works for
+//! loopback-based process tests and for container deployments where
+//! peers are addressed by service/hostname (e.g. Podman's built-in DNS).
+//! Hostname resolution retries for a few seconds at startup since a
+//! peer container's network alias may not be registered the instant
+//! this process starts.
+//!
 //! `--bootstrap` is passed to exactly one node (by convention, the
 //! lowest voter id) — it calls `Raft::initialize`, adds learners, starts
 //! the world, and configures every node id as a required region. Other
@@ -27,15 +35,43 @@ use openraft::storage::Adaptor;
 use openraft::{BasicNode, Config, Raft};
 use platforms_linux::UdpTransport;
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 use transport::{ReliableChannel, ReliableChannelConfig};
 
+/// Resolves a peer address spec that may be an IP literal or a
+/// hostname (e.g. a container's service name). IP literals resolve
+/// instantly; hostnames are retried for a bounded window to tolerate
+/// a peer container's DNS alias not being registered yet at the
+/// instant this process starts.
+fn resolve_peer_addr(spec: &str) -> SocketAddr {
+    resolve_peer_addr_with_timeout(spec, Duration::from_secs(15))
+}
+
+fn resolve_peer_addr_with_timeout(spec: &str, timeout: Duration) -> SocketAddr {
+    if let Ok(addr) = spec.parse::<SocketAddr>() {
+        return addr;
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(mut addrs) = spec.to_socket_addrs() {
+            if let Some(addr) = addrs.next() {
+                return addr;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("failed to resolve peer address '{spec}' within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 struct Args {
     node_id: u64,
     bind: SocketAddr,
-    peers: Vec<(u64, SocketAddr)>,
+    peers: Vec<(u64, String)>,
     voters: Vec<u64>,
     learners: Vec<u64>,
     storage_dir: String,
@@ -62,10 +98,7 @@ fn parse_args() -> Args {
             storage_dir = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--peer=") {
             let (id, addr) = v.split_once('=').expect("--peer must be ID=HOST:PORT");
-            peers.push((
-                id.parse().expect("peer id must be a u64"),
-                addr.parse().expect("peer addr must be HOST:PORT"),
-            ));
+            peers.push((id.parse().expect("peer id must be a u64"), addr.to_string()));
         } else if let Some(v) = arg.strip_prefix("--voters=") {
             voters = v.split(',').map(|s| s.parse().unwrap()).collect();
         } else if let Some(v) = arg.strip_prefix("--learners=") {
@@ -94,8 +127,8 @@ async fn main() {
     let node_id = NodeId::new(args.node_id);
 
     let mut udp = UdpTransport::bind(args.bind).expect("failed to bind UDP socket");
-    for (peer_id, addr) in &args.peers {
-        udp.register_peer(NodeId::new(*peer_id), *addr);
+    for (peer_id, addr_spec) in &args.peers {
+        udp.register_peer(NodeId::new(*peer_id), resolve_peer_addr(addr_spec));
     }
     println!(
         "region-node {} listening on {}",
@@ -263,4 +296,35 @@ async fn main() {
 
     let _ = shutdown_tx.send(());
     let _ = pump.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_peer_addr, resolve_peer_addr_with_timeout};
+    use std::time::Duration;
+
+    #[test]
+    fn an_ip_literal_resolves_without_touching_dns() {
+        let addr = resolve_peer_addr("127.0.0.1:9001");
+        assert_eq!(addr.to_string(), "127.0.0.1:9001");
+    }
+
+    #[test]
+    fn localhost_hostname_resolves_via_dns() {
+        // Exercises the ToSocketAddrs fallback path (not just the IP
+        // literal fast path) using a hostname every environment can
+        // resolve, without depending on container DNS being present.
+        let addr = resolve_peer_addr("localhost:9001");
+        assert_eq!(addr.port(), 9001);
+        assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to resolve peer address")]
+    fn an_unresolvable_hostname_panics_after_the_retry_window() {
+        resolve_peer_addr_with_timeout(
+            "this-host-does-not-exist.invalid:9001",
+            Duration::from_millis(100),
+        );
+    }
 }
