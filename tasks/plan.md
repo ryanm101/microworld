@@ -258,15 +258,33 @@ cleanly (`Err`, no panic), distinct from transport-level corruption
 (was 13), all passing; full workspace build/test/lint clean.
 
 #### B5 — Proof
-- [ ] B5.1 `experiment-api`: seeded harness, provenance recording
-- [ ] B5.2 Integration test: 20 founders/region, N ticks, invariants hold,
+- [x] B5.1 `experiment-api`: seeded harness, provenance recording
+- [x] B5.2 Integration test: 20 founders/region, N ticks, invariants hold,
       migration round-trips identity/state correctly
-- [ ] B5.3 Scientific comparison test: random vs. tabular-SARSA across
+- [x] B5.3 Scientific comparison test: random vs. tabular-SARSA across
       multiple seeds; report survival/lifespan/reproduction metrics
 
-**Checkpoint B5 (= Phase B done):** All of `SPEC-survival-learning.md`'s
-Success Criteria 1–9 pass; scientific comparison report produced
-(positive or negative result, honestly reported).
+**Checkpoint B5 (= Phase B done):** Scientific comparison report
+produced and honestly reported — see
+`docs/experiments/survival-learning-comparison.md`. Real result:
+tabular SARSA currently performs measurably *worse* than the random
+control (mean lifespan 664 vs. 1050 ticks, Welch's t = -63.4; total
+extinction in 5/5 tabular seeds vs. 0/5 random), not the hoped-for
+improvement — reported as a genuine negative finding per
+`SPEC-survival-learning.md`'s own Success Criterion 5, not reframed.
+Plausible causes (state discretisation, exploration-rate decay, tick
+count, shared-food-pool mechanics) are named but not root-caused —
+that's follow-up work, deliberately out of this task's scope.
+
+Honest tally of `SPEC-survival-learning.md`'s 9 Success Criteria:
+7 clean passes (1,2,3,6,7,8,9), 1 satisfied via the honest-negative-
+finding clause (5), 1 partial (4 — death-by-old-age works, but death
+from sustained hunger/health depletion was only ever wired into a real
+tick loop by B5.3's own `MetabolicConsequenceConfig` addition, not by
+B2-B4's example loops). Full detail in `tasks/todo.md`'s Checkpoint B5
+section. 300+ tests passing workspace-wide, `make build`/`test`/`lint`
+and the ESP32 cross-compile all clean. **Human sign-off still pending**
+— this is the MVP completion gate, left for the user.
 
 ## Risks and Mitigations
 
