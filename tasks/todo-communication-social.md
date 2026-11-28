@@ -249,20 +249,30 @@ Success Criterion 5 asks this comparison to establish.
       (`signal.rs`, `propagation.rs`, `association.rs`, `lib.rs`,
       `recognition.rs`, `interaction.rs`, `history.rs`, `imitation.rs`)
       plus this pass's own `communication_experiment.rs` integration
-      point. **One real finding, not hidden:**
-      `RecognitionMemory::record_encounter` takes the other
-      individual's actual `IndividualId` directly — this assumes the
-      caller already omnisciently knows who they're looking at, since
-      there's no perceivable appearance signature in `senses`/
-      `biology` yet to match against instead (the "shape/colour
-      signature" SPEC-survival-learning.md §19 describes for sensory
-      design was never built for inter-individual recognition
-      specifically). Documented directly in `recognition.rs`'s doc
-      comment rather than silently passed. Properly fixing this needs
-      a visual-appearance concept added to `biology`/`senses` first —
-      out of scope for this crate alone, named here as a real,
-      specific follow-up, not a vague "someday." Everything else
-      reviewed (material transfer, injury, interaction history,
-      imitation, vocal signals, propagation, associative wiring) is
-      clean: physical primitives and bounded memory only, no semantic
-      shortcuts, no god's-eye facts.
+      point. One real finding — **resolved in a follow-up pass, not
+      left as a documented limitation:**
+      `RecognitionMemory::record_encounter` used to take the other
+      individual's actual `IndividualId` directly, assuming the caller
+      already omnisciently knew who they were looking at. Fixed:
+      `biology::AppearanceSignature` + `derive_appearance_signature`
+      (deterministic, derived from an individual's externally-visible
+      traits — strength/endurance/movement_speed/sensory_acuity/
+      curiosity/aggression/sociability/risk_tolerance) now stands in
+      for the "shape/colour signature" SPEC-survival-learning.md §19
+      describes, matched by Euclidean distance via
+      `RecognitionConfig::similarity_threshold` rather than exact
+      equality — so two sufficiently-similar individuals are genuinely
+      confusable, proven by a dedicated test. See
+      `docs/mechanics/social.md` for the full mechanic and tuning
+      knobs. **Still open, named explicitly:** nothing yet wires a real
+      `senses::Observation`'s visual channel into this appearance
+      signature in an actual tick loop — `RecognitionMemory` isn't
+      called from `checkpoint_b3_brain_loop.rs`,
+      `tests/integration/tests/population.rs`, or `experiment-runner`
+      yet. The type-level god's-eye violation is fixed; the sensory
+      *wiring* into a running population is a separate, still-open
+      integration task. Everything else reviewed (material transfer,
+      injury, interaction history, imitation, vocal signals,
+      propagation, associative wiring) is clean: physical primitives
+      and bounded memory only, no semantic shortcuts, no god's-eye
+      facts.
