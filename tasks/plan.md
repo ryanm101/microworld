@@ -266,25 +266,47 @@ cleanly (`Err`, no panic), distinct from transport-level corruption
 
 **Checkpoint B5 (= Phase B done):** Scientific comparison report
 produced and honestly reported — see
-`docs/experiments/survival-learning-comparison.md`. Real result:
-tabular SARSA currently performs measurably *worse* than the random
-control (mean lifespan 664 vs. 1050 ticks, Welch's t = -63.4; total
-extinction in 5/5 tabular seeds vs. 0/5 random), not the hoped-for
-improvement — reported as a genuine negative finding per
-`SPEC-survival-learning.md`'s own Success Criterion 5, not reframed.
-Plausible causes (state discretisation, exploration-rate decay, tick
-count, shared-food-pool mechanics) are named but not root-caused —
-that's follow-up work, deliberately out of this task's scope.
+`docs/experiments/survival-learning-comparison.md`. This is the
+*second* version of this report — the first run (ticks=5,000,
+`MetabolicConsequenceConfig` scoped only to `experiment-runner`) hit a
+floor effect (0% founder survival for both brain types) AND, discovered
+only during the coordinator's own follow-through on hardening this
+properly, a real bug: a mother who died mid-gestation could still
+"give birth" because the birth-processing loop never checked whether
+she was still alive, producing phantom births from dead mothers. Both
+issues are fixed: the metabolic mechanic now lives in `crates/biology`
+itself (`apply_metabolic_consequences`/`MetabolicConfig`), used by
+every tick loop (`checkpoint_b3_brain_loop.rs`, B5.2's `population.rs`,
+`experiment-runner`) — not a one-off local copy; the dead-mother check
+is a `debug_assert!`-backed guard in both tick loops that build
+newborns. A calibration sweep (seeds 100-104, 900-1100 ticks) found a
+real ecological-collapse cliff around tick 1,050 (shared per-region
+food pool permanently crashes once consumption outpaces logistic
+regeneration — a genuine SPEC-§17.2 depletion dynamic, not a bug);
+`DEFAULT_TICKS` is now 1,000, inside the stable plateau before that
+cliff.
+
+**Real, re-verified result:** founder survival rate: random 100.0%
+± 0.0 vs. tabular SARSA 8.2% ± 4.7% (Welch's t = -43.77) — tabular
+SARSA performs measurably *worse* than the random control, a large,
+consistent effect across all 5 seeds. Reported as a genuine negative
+finding per `SPEC-survival-learning.md`'s own Success Criterion 5, not
+reframed. Plausible causes (state discretisation, exploration-rate
+decay, the shared-food-pool mechanic) are named in the report but not
+root-caused — that remains legitimate follow-up work, not required for
+Phase B's own completion gate.
 
 Honest tally of `SPEC-survival-learning.md`'s 9 Success Criteria:
-7 clean passes (1,2,3,6,7,8,9), 1 satisfied via the honest-negative-
-finding clause (5), 1 partial (4 — death-by-old-age works, but death
-from sustained hunger/health depletion was only ever wired into a real
-tick loop by B5.3's own `MetabolicConsequenceConfig` addition, not by
-B2-B4's example loops). Full detail in `tasks/todo.md`'s Checkpoint B5
-section. 300+ tests passing workspace-wide, `make build`/`test`/`lint`
-and the ESP32 cross-compile all clean. **Human sign-off still pending**
-— this is the MVP completion gate, left for the user.
+**all 9 now resolved** — 8 clean passes (1,2,3,4,6,7,8,9) and 1
+satisfied via the honest-negative-finding clause (5). Criterion 4
+(death is possible, survival isn't guaranteed) moved from partial to
+pass once starvation/exhaustion-to-death became a real `crates/biology`
+mechanic exercised by every tick loop, not a one-off addition in a
+single consumer crate. Full detail in `tasks/todo.md`'s Checkpoint B5
+section. 355 tests passing workspace-wide, `make build`/`test`/`lint`
+and the ESP32 cross-compile all clean. **Human sign-off still
+pending** — this is the MVP completion
+gate, left for the user.
 
 ## Risks and Mitigations
 

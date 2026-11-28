@@ -69,21 +69,22 @@ deliberately returns the raw t-statistic, not a p-value: with only
 statistical power than this run actually has. Read it as a rough
 "|t| > ~2 is suggestive" signal, not a significance test.
 
-The runner also introduces `MetabolicConsequenceConfig`
-(`starvation_hunger_threshold`/`starvation_health_damage_per_tick`/
-`exhaustion_energy_threshold`/`exhaustion_health_damage_per_tick`,
-config fields with sensible defaults). This exists because
-`biology::BiologicalState` deliberately only exposes primitive
-adjusters (`adjust_hunger`, `adjust_health`, ...) with no built-in
-coupling between them — without this runner wiring sustained
-hunger/exhaustion to real health damage, nothing can ever die of
-starvation within a 5,000-tick run (lifespan is tens of thousands of
-ticks), which would make a *survival* comparison vacuous. This is
-scoped to `experiment-runner` only; `tests/integration`'s B5.2 capstone
-and `crates/biology/tests/checkpoint_b3_brain_loop.rs` share the same
-drift pattern without this coupling, which is fine for their purpose
-(proving the wiring survives many ticks without panicking), but worth
-knowing if either is ever repurposed for a survival-rate claim.
+The runner calls `biology::apply_metabolic_consequences` (with
+`biology::MetabolicConfig`) once per individual per tick — the real,
+shared mechanic translating sustained starvation/exhaustion into
+health damage and, transitively, death. This used to be a one-off
+copy scoped to this crate alone; it was moved into `crates/biology`
+itself (see `docs/mechanics/biology.md`) once the coordinator's
+hardening pass found that scoping meant the mechanic was never
+genuinely exercised anywhere else, and a related real bug (dead
+mothers producing phantom births) was discovered along the way. Every
+tick loop in the project now calls the same real function —
+`tests/integration`'s B5.2 capstone and
+`crates/biology/tests/checkpoint_b3_brain_loop.rs` included.
+
+`DEFAULT_TICKS` is calibrated to 1,000, not an arbitrary round number
+— see its doc comment in `experiment_runner::lib` for the calibration
+sweep that found a sharp ecological-collapse cliff around tick 1,050.
 
 See `docs/experiments/survival-learning-comparison.md` for what this
 produced: a real, measured, honestly-reported finding that current
