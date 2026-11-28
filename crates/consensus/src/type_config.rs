@@ -56,6 +56,22 @@ pub enum ManagementCommand {
         checkpoint_id: u64,
         checksum: u32,
     },
+    /// Assigns a new incarnation to `node_id` — issued when hardware for
+    /// that node is replaced. Must be strictly greater than any
+    /// previously assigned incarnation for the same node, which is what
+    /// makes the old board's credentials permanently stale.
+    AssignIncarnation {
+        node_id: u64,
+        incarnation: u64,
+    },
+    /// A node presents its incarnation (e.g. on rejoin after a restart).
+    /// Rejected if it doesn't match the most recently assigned
+    /// incarnation for that node — this is the fencing check that keeps
+    /// a replaced board from rejoining with stale credentials.
+    PresentIncarnation {
+        node_id: u64,
+        incarnation: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +129,10 @@ pub struct ManagementState {
     /// from `authorized_tick`, which keeps meaning "the tick currently
     /// being worked on."
     pub last_checkpointed_tick: Option<u64>,
+    /// `node_id -> most recently assigned incarnation`. A node may only
+    /// act under an incarnation that matches this map; anything older
+    /// is fenced out by `PresentIncarnation`.
+    pub incarnations: BTreeMap<u64, u64>,
 }
 
 fn rejected(reason: impl Into<String>) -> ManagementResponse {
@@ -175,6 +195,14 @@ impl ManagementState {
                 checkpoint_id,
                 checksum,
             } => self.apply_report_checkpoint_complete(*region_id, *checkpoint_id, *checksum),
+            ManagementCommand::AssignIncarnation {
+                node_id,
+                incarnation,
+            } => self.apply_assign_incarnation(*node_id, *incarnation),
+            ManagementCommand::PresentIncarnation {
+                node_id,
+                incarnation,
+            } => self.apply_present_incarnation(*node_id, *incarnation),
             ManagementCommand::RequestResume => {
                 if self.lifecycle != LifecycleState::Paused {
                     return rejected(format!(
@@ -265,6 +293,30 @@ impl ManagementState {
             self.last_checkpointed_tick = Some(self.authorized_tick);
         }
         ManagementResponse::Ok
+    }
+
+    fn apply_assign_incarnation(&mut self, node_id: u64, incarnation: u64) -> ManagementResponse {
+        if let Some(&current) = self.incarnations.get(&node_id) {
+            if incarnation <= current {
+                return rejected(format!(
+                    "incarnation {incarnation} for node {node_id} is not strictly greater \
+                     than the current incarnation {current}"
+                ));
+            }
+        }
+        self.incarnations.insert(node_id, incarnation);
+        ManagementResponse::Ok
+    }
+
+    fn apply_present_incarnation(&self, node_id: u64, incarnation: u64) -> ManagementResponse {
+        match self.incarnations.get(&node_id) {
+            Some(&current) if current == incarnation => ManagementResponse::Ok,
+            Some(&current) => rejected(format!(
+                "node {node_id} presented stale incarnation {incarnation}; \
+                 the current valid incarnation is {current}"
+            )),
+            None => rejected(format!("node {node_id} has no assigned incarnation yet")),
+        }
     }
 }
 
@@ -591,5 +643,100 @@ mod tick_and_lifecycle_tests {
             LifecycleState::Paused,
             "a rejected CommitResume must not change the lifecycle"
         );
+    }
+
+    #[test]
+    fn assigning_a_first_incarnation_to_a_node_succeeds() {
+        let mut state = ManagementState::default();
+        let response = state.apply(&ManagementCommand::AssignIncarnation {
+            node_id: 1,
+            incarnation: 1,
+        });
+        assert_eq!(response, ManagementResponse::Ok);
+        assert_eq!(state.incarnations.get(&1), Some(&1));
+    }
+
+    #[test]
+    fn assigning_a_strictly_greater_incarnation_replaces_the_previous_one() {
+        let mut state = ManagementState::default();
+        state.apply(&ManagementCommand::AssignIncarnation {
+            node_id: 1,
+            incarnation: 1,
+        });
+        let response = state.apply(&ManagementCommand::AssignIncarnation {
+            node_id: 1,
+            incarnation: 2,
+        });
+        assert_eq!(response, ManagementResponse::Ok);
+        assert_eq!(state.incarnations.get(&1), Some(&2));
+    }
+
+    #[test]
+    fn assigning_an_incarnation_that_is_not_strictly_greater_is_rejected() {
+        let mut state = ManagementState::default();
+        state.apply(&ManagementCommand::AssignIncarnation {
+            node_id: 1,
+            incarnation: 5,
+        });
+        let same = state.apply(&ManagementCommand::AssignIncarnation {
+            node_id: 1,
+            incarnation: 5,
+        });
+        let lower = state.apply(&ManagementCommand::AssignIncarnation {
+            node_id: 1,
+            incarnation: 3,
+        });
+        assert!(matches!(same, ManagementResponse::Rejected { .. }));
+        assert!(matches!(lower, ManagementResponse::Rejected { .. }));
+        assert_eq!(
+            state.incarnations.get(&1),
+            Some(&5),
+            "a rejected (re)assignment must not change the recorded incarnation"
+        );
+    }
+
+    #[test]
+    fn presenting_the_current_valid_incarnation_succeeds() {
+        let mut state = ManagementState::default();
+        state.apply(&ManagementCommand::AssignIncarnation {
+            node_id: 1,
+            incarnation: 7,
+        });
+        let response = state.apply(&ManagementCommand::PresentIncarnation {
+            node_id: 1,
+            incarnation: 7,
+        });
+        assert_eq!(response, ManagementResponse::Ok);
+    }
+
+    #[test]
+    fn a_node_presenting_a_stale_incarnation_after_hardware_replacement_is_rejected() {
+        let mut state = ManagementState::default();
+        state.apply(&ManagementCommand::AssignIncarnation {
+            node_id: 1,
+            incarnation: 1,
+        });
+        // Hardware for node 1 is replaced; the cluster assigns a new
+        // incarnation.
+        state.apply(&ManagementCommand::AssignIncarnation {
+            node_id: 1,
+            incarnation: 2,
+        });
+        // The old board attempts to rejoin with its stale credentials.
+        let response = state.apply(&ManagementCommand::PresentIncarnation {
+            node_id: 1,
+            incarnation: 1,
+        });
+        assert!(
+            matches!(response, ManagementResponse::Rejected { .. }),
+            "a node presenting an invalidated incarnation must be rejected by the cluster"
+        );
+    }
+
+    #[test]
+    fn presenting_an_incarnation_for_a_node_with_no_assignment_yet_is_rejected_not_a_panic() {
+        let state = ManagementState::default();
+        let response = state.apply_present_incarnation(42, 1);
+        assert!(matches!(response, ManagementResponse::Rejected { .. }));
     }
 }
