@@ -66,17 +66,22 @@ packet loss/duplication/reordering in a deterministic seeded test.
 Human review pending before starting A3.
 
 #### A3 — Consensus
-- [ ] A3.1 openraft storage trait implementation
-- [ ] A3.2 openraft network implementation over reliable transport
-- [ ] A3.3 Management state machine (world identity, membership, region
+- [x] A3.1 openraft storage trait implementation
+- [x] A3.2 openraft network implementation over reliable transport
+- [x] A3.3 Management state machine (world identity, membership, region
       registry, lifecycle state)
-- [ ] A3.4 Multi-node leader election integration test (5 voting + 1
+- [x] A3.4 Multi-node leader election integration test (5 voting + 1
       non-voting)
-- [ ] A3.5 Gateway capability advertisement + dynamic gateway selection
+- [x] A3.5 Gateway capability advertisement + dynamic gateway selection
 
-**Checkpoint A3:** Leader election works; survives leader crash; minority
-partition cannot commit; non-voting member never votes; gateway failure
-doesn't stop the world.
+**Checkpoint A3 (done):** Leader election works; survives leader crash;
+minority partition cannot commit; non-voting member never votes; gateway
+selection is structurally independent of Raft (pure function, touches no
+Raft API) — "gateway failure doesn't stop the world" specifically (tick
+progression continuing through a gateway loss) is deferred to A4, which
+is where tick progression first exists to verify against. 15 tests
+passing. Pinned `openraft` to 0.9.x rather than 0.10.x — see A3
+completion notes. Human review pending before starting A4.
 
 #### A4 — Distributed Clock
 - [ ] A4.1 Tick authorization + global tick barrier

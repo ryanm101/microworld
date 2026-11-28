@@ -183,83 +183,98 @@ queues with backpressure.
 
 ### A3 — Consensus
 
-#### Task A3.1: openraft storage trait implementation
+#### Task A3.1: openraft storage trait implementation — **DONE**
 **Description:** Implement openraft's log storage + state machine
 persistence hooks, backed by the (not-yet-built) `persistence` crate's
 filesystem storage — stub storage acceptable here if A5.1 isn't ready
 yet, but the trait boundary must be real.
 **Acceptance criteria:**
-- [ ] Log entries persist and are retrievable after process restart
+- [x] Log entries persist and are retrievable after process restart
       (using a stub or minimal durable writer)
-- [ ] Term/vote state persists durably
+- [x] Term/vote state persists durably
 **Verification:**
-- [ ] `cargo test -p consensus -- storage`
+- [x] `cargo test -p consensus` (11 unit tests, incl. openraft's own
+      `RaftStorage` conformance suite, a restart-durability test, a
+      corrupted-file negative test, and a rejected-command negative test)
 **Dependencies:** A1.3
-**Files:** `crates/consensus/src/storage.rs`
+**Files:** `crates/consensus/src/storage.rs`, `crates/consensus/src/type_config.rs`
 **Estimated scope:** M
+**Note:** Pinned `openraft` to the 0.9 line (not 0.10) — see
+`Cargo.toml` comment and the A3 completion report for rationale.
 
-#### Task A3.2: openraft network implementation over reliable transport
+#### Task A3.2: openraft network implementation over reliable transport — **DONE**
 **Description:** Wire openraft's RPC calls through A2.5's reliable
 transport layer.
 **Acceptance criteria:**
-- [ ] A single-node Raft cluster can elect itself leader using this
+- [x] A single-node Raft cluster can elect itself leader using this
       network impl
 **Verification:**
-- [ ] `cargo test -p consensus -- network_single_node`
+- [x] `cargo test -p consensus` (incl. a negative test: an RPC to a
+      never-pumped target times out as `RPCError::Unreachable`, not a hang)
 **Dependencies:** A2.5, A3.1
 **Files:** `crates/consensus/src/network.rs`
 **Estimated scope:** M
 
-#### Task A3.3: Management state machine
+#### Task A3.3: Management state machine — **DONE**
 **Description:** World identity, cluster membership, region registry,
 world lifecycle state as the openraft state machine's replicated data.
 **Acceptance criteria:**
-- [ ] Committing a membership-change entry updates the local state
-      machine deterministically
-- [ ] State machine snapshot/restore round-trips correctly
+- [x] Committing a membership-change entry updates the local state
+      machine deterministically (exercised directly in A3.1's conformance
+      suite, and end-to-end in A3.4's `add_learner` test)
+- [x] State machine snapshot/restore round-trips correctly (openraft's
+      conformance suite exercises `build_snapshot`/`install_snapshot`)
 **Verification:**
-- [ ] `cargo test -p consensus -- state_machine`
+- [x] `cargo test -p consensus`
 **Dependencies:** A3.1
-**Files:** `crates/consensus/src/state_machine.rs`
+**Files:** `crates/consensus/src/type_config.rs` (folded in here rather
+than a separate `state_machine.rs` — the replicated data is simple
+enough that a second file would just split one concept in two)
 **Estimated scope:** M
 
-#### Task A3.4: Multi-node leader election integration test
+#### Task A3.4: Multi-node leader election integration test — **DONE**
 **Description:** 5 voting + 1 non-voting node cluster; verify election,
 leader-crash recovery, minority-partition safety, non-voting member
 never votes.
 **Acceptance criteria:**
-- [ ] Exactly one leader exists per term across all 6 nodes
-- [ ] Killing the leader results in a new election within the
+- [x] Exactly one leader exists per term across all 6 nodes
+- [x] Killing the leader results in a new election within the
       configured timeout
-- [ ] A 2-node minority partition cannot commit anything
-- [ ] The non-voting member never becomes leader or casts a vote
+- [x] A 2-node minority partition cannot commit anything
+- [x] The non-voting member never becomes leader or casts a vote
 **Verification:**
-- [ ] `cargo test -p consensus -- multi_node_election` (using A2.3's
-      fault-injecting transport)
+- [x] `cargo test -p consensus --test consensus_election` (4 tests, all
+      passing, using the real `ReliableChannel` + `SimulatedNetwork`
+      stack from A2 — not an in-process shortcut)
 **Dependencies:** A3.2, A3.3
-**Files:** `tests/integration/consensus_election.rs`
+**Files:** `crates/consensus/tests/consensus_election.rs`
 **Estimated scope:** M
 
-#### Task A3.5: Gateway capability advertisement + dynamic selection
+#### Task A3.5: Gateway capability advertisement + dynamic selection — **DONE**
 **Description:** Gateway role is logically separate from Raft
 leadership; leader attempts gateway role first, falls back to another
 eligible node if it can't provide external connectivity.
 **Acceptance criteria:**
-- [ ] Raft leader becomes gateway by default
-- [ ] If the leader is marked gateway-incapable, another eligible node
-      becomes gateway without triggering a Raft election
-- [ ] Gateway loss does not halt tick progression (verified once A4
-      exists; stub/assert for now if A4 isn't built yet)
+- [x] Raft leader becomes gateway by default
+- [x] If the leader is marked gateway-incapable, another eligible node
+      becomes gateway without triggering a Raft election (this module
+      never touches Raft at all — pure selection logic over advertised
+      capability + the leader id as input, so it structurally cannot
+      trigger an election)
+- [ ] Gateway loss does not halt tick progression — **deferred to A4**,
+      since there's no tick progression to halt yet; A4 should add an
+      integration-level assertion of this once the tick clock exists
 **Verification:**
-- [ ] `cargo test -p consensus -- gateway_selection`
+- [x] `cargo test -p consensus --lib gateway` (5 unit tests)
 **Dependencies:** A3.4
 **Files:** `crates/consensus/src/gateway.rs`
 **Estimated scope:** S
 
 ### Checkpoint A3
-- [ ] Leader election works; survives leader crash; minority partition
+- [x] Leader election works; survives leader crash; minority partition
       cannot commit; non-voting member never votes; gateway failure
-      doesn't require a Raft election
+      doesn't require a Raft election. 15 tests passing across
+      `consensus` (11 unit + 4 integration).
 - [ ] Review with human before proceeding to A4
 
 ---
