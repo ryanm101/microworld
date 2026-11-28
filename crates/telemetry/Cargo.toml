@@ -6,6 +6,7 @@ version.workspace = true
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
+rumqttc = "0.25"
 
 [dev-dependencies]
 postcard = { workspace = true }

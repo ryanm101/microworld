@@ -29,6 +29,8 @@ impl Default for SinkConfig {
 pub enum TelemetryError {
     #[error("payload of {actual} bytes exceeds the {limit}-byte sink limit")]
     PayloadTooLarge { actual: usize, limit: usize },
+    #[error("telemetry publish failed: {reason}")]
+    PublishFailed { reason: String },
 }
 
 pub trait TelemetrySink {

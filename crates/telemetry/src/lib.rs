@@ -11,9 +11,11 @@
 //! `consensus` in the other direction.
 
 pub mod message;
+pub mod mqtt_sink;
 pub mod sink;
 pub mod topic;
 
 pub use message::{TelemetryLifecycleState, WorldClock, WorldStatus};
+pub use mqtt_sink::{MqttSink, MqttSinkConfig};
 pub use sink::{InMemorySink, SinkConfig, TelemetryError, TelemetrySink};
 pub use topic::{world_clock_topic, world_status_topic};
