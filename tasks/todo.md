@@ -699,30 +699,36 @@ randomized genomes/traits and zero acquired knowledge, per `FIXED` mode.
 
 ### B3 — Learning
 
-#### Task B3.1: `Brain` trait + random-action control
+#### Task B3.1: `Brain` trait + random-action control — **DONE**
 **Description:** `trait Brain { decide, learn, snapshot }`; a
 random-action implementation as the experimental control.
 **Acceptance criteria:**
-- [ ] Random brain produces only legal `ActionIntent` values (world still
-      enforces legality independently)
+- [x] Random brain produces only legal `ActionIntent` values (world still
+      enforces legality independently) — draws from `ALL_ACTIONS`,
+      `motor` still enforces real legality independently
 **Verification:**
-- [ ] `cargo test -p brain-random`
+- [x] `cargo test -p brain-random` (7 tests), `cargo test -p brain-api`
+      (9 tests, shared trait/types/RNG)
 **Dependencies:** B2.2, B2.3
-**Files:** `crates/brain/random/src/*.rs`
+**Files:** `crates/brain/api/src/lib.rs` (new — shared `Brain` trait,
+`Experience`, `BrainSnapshot`, `ALL_ACTIONS`, `Xorshift64Rng`),
+`crates/brain/random/src/*.rs`, `docs/mechanics/brain.md` (new)
 **Estimated scope:** S
 
-#### Task B3.2: Tabular SARSA
+#### Task B3.2: Tabular SARSA — **DONE**
 **Description:** State discretisation, bounded sparse Q-table, SARSA
 update rule, configurable exploration/learning rate/discount.
 **Acceptance criteria:**
-- [ ] Q-table memory stays bounded under sustained novel-state exposure
-      (deterministic eviction policy, not unbounded growth)
-- [ ] SARSA update matches the formula in the source spec, unit-tested
-      against hand-computed examples
+- [x] Q-table memory stays bounded under sustained novel-state exposure
+      (deterministic least-recently-written eviction, proven exact via
+      a dedicated eviction-order test, not just "doesn't grow forever")
+- [x] SARSA update matches the formula in the source spec, unit-tested
+      against hand-computed examples (incl. the terminal-state rule:
+      future value forced to 0 even when `next_action` is `Some`)
 **Verification:**
-- [ ] `cargo test -p brain-tabular`
+- [x] `cargo test -p brain-tabular` (11 tests)
 **Dependencies:** B3.1
-**Files:** `crates/brain/tabular/src/*.rs`
+**Files:** `crates/brain/tabular/src/*.rs`, `docs/mechanics/brain.md`
 **Estimated scope:** M
 
 #### Task B3.3: Reward calculation — **DONE**
@@ -769,7 +775,13 @@ for both — reasoning recorded in each mechanics doc).
 
 ### Checkpoint B3
 - [ ] Both brain types run against real biology/ecology; reward signal
-      reflects biological consequences only
+      reflects biological consequences only — **unit-level pieces are
+      all done and green (B3.1-B3.4), but nothing yet wires them
+      together**: no integration test feeds real `geography`/`ecology`/
+      `biology`/`senses`/`motor` state through `Brain::decide`,
+      `reward::calculate_reward`, and `Brain::learn` as one real tick
+      loop. That wiring is still open — recommend a dedicated follow-up
+      task before checking this box, not folding it into B4.
 - [ ] Review with human before proceeding to B4
 
 ---
