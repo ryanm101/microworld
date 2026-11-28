@@ -4,3 +4,6 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+brain-api = { path = "../api" }
+motor = { path = "../../motor" }
+senses = { path = "../../senses" }

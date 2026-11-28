@@ -146,6 +146,11 @@ dependencies = [
 [[package]]
 name = "brain-random"
 version = "0.1.0"
+dependencies = [
+ "brain-api",
+ "motor",
+ "senses",
+]
 
 [[package]]
 name = "brain-tabular"
