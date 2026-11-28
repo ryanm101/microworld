@@ -6,8 +6,10 @@
 //! documentation — [`DeadIndividualError`] is returned, and callers that
 //! ignore it will find the state genuinely unchanged.
 
+mod founders;
 mod traits;
 
+pub use founders::{generate_founders, Founder};
 pub use traits::Traits;
 
 /// An individual's biological sex.

@@ -163,18 +163,32 @@ passing:
 Depends on Checkpoint A5.
 
 #### B1 — World Substrate
-- [ ] B1.1 `geography` crate: tiles, global coordinates, seeded terrain
-- [ ] B1.2 `ecology` crate: finite/renewable resources, consumption/
-      regeneration
+- [x] B1.1 `geography` crate: tiles, global coordinates, seeded terrain
+      (boundaries continuous by construction — one shared global noise
+      field, not independently-seeded per region)
+- [x] B1.2 `ecology` crate: finite/renewable resources, consumption/
+      regeneration (logistic growth — a resource driven to exactly zero
+      stays at zero, which is what permanent local depletion means)
 
 #### B2 — Individuals
-- [ ] B2.1 `biology` crate: individual state, traits, death
-- [ ] B2.2 `senses` crate: bounded observation encoding
-- [ ] B2.3 `motor` crate: primitive action set + legality checks
-- [ ] B2.4 Founder generation (randomized genome/traits, zero knowledge)
+- [x] B2.1 `biology` crate: individual state, traits, death (every
+      mutator rejects further updates once dead, verified for all of
+      them, not just one)
+- [x] B2.2 `senses` crate: bounded observation encoding (64 values,
+      versioned, no semantic shortcut fields by construction)
+- [x] B2.3 `motor` crate: primitive action set + legality checks (world
+      decides legality from real generated terrain, not the brain)
+- [x] B2.4 Founder generation (randomized genome/traits, zero knowledge
+      — `Founder` has no field capable of holding any)
 
-**Checkpoint B2:** Twenty founders per region exist, sense, and attempt
-actions the world legality-checks; no panics over N ticks.
+**Checkpoint B2 (done):** Twenty founders per region exist, sense, and
+attempt actions the world legality-checks; no panics over N ticks —
+proven by `crates/biology/tests/checkpoint_b2_population_run.rs` across
+all 6 regions, 20 founders each, 5,000 ticks, real geography/biology/
+senses/motor integration. 54 new tests this round (11 geography + 6
+ecology + 16 biology + 5 senses + 5 motor + 1 cross-crate capstone +
+10 identifiers, counting the new `IndividualId` tests), full workspace
+still green. Human review pending before starting B3.
 
 #### B3 — Learning
 - [ ] B3.1 `Brain` trait + random-action control brain

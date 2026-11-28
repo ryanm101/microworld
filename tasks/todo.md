@@ -642,22 +642,32 @@ INGEST/REST/NO_OP) with world-side legality checks.
 **Files:** `crates/motor/src/lib.rs`
 **Estimated scope:** S
 
-#### Task B2.4: Founder generation
+#### Task B2.4: Founder generation — **DONE**
 **Description:** Generate 20 founders per inhabited region with
 randomized genomes/traits and zero acquired knowledge, per `FIXED` mode.
 **Acceptance criteria:**
-- [ ] Founders have no language, geography knowledge, or survival
-      knowledge of any kind
-- [ ] Founder count/placement matches configured `FIXED` population mode
+- [x] Founders have no language, geography knowledge, or survival
+      knowledge of any kind (`Founder` has no field capable of holding
+      any — only id/region/traits/biology; verified each founder's
+      biology matches the exact zero-knowledge baseline, not just "close
+      to it")
+- [x] Founder count/placement matches configured `FIXED` population mode
+      (exactly `count` founders returned, all tagged with the requested
+      region)
 **Verification:**
-- [ ] `cargo test -p biology -- founder_generation`
+- [x] `cargo test -p biology` (16 passing, incl. 6 founder-generation
+      tests: fixed count/region, id uniqueness within and across
+      regions, determinism, seed-sensitivity, zero-knowledge baseline)
 **Dependencies:** B2.1, B2.2, B2.3
 **Files:** `crates/biology/src/founders.rs`
 **Estimated scope:** S
 
-### Checkpoint B2
-- [ ] Twenty founders per region exist, sense, and attempt actions the
-      world legality-checks; no panics over N ticks
+### Checkpoint B2 — **DONE**
+- [x] Twenty founders per region exist, sense, and attempt actions the
+      world legality-checks; no panics over N ticks (capstone proof:
+      `crates/biology/tests/checkpoint_b2_population_run.rs` — 6 regions
+      × 20 founders × 5,000 ticks each, real geography/biology/senses/
+      motor integration, per-tick invariant assertions, zero panics)
 - [ ] Review with human before proceeding to B3
 
 ---
