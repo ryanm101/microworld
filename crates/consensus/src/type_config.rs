@@ -72,12 +72,74 @@ pub enum ManagementCommand {
         node_id: u64,
         incarnation: u64,
     },
+    /// Starts (or idempotently re-confirms) a migration transaction for
+    /// `individual_id` moving from `source_region` to `destination_region`.
+    /// Only the *ownership decision* for this transaction is replicated
+    /// here — the individual's actual biology/brain/genome/memory bytes
+    /// transfer over the transport layer, never through this log
+    /// (SPEC-infrastructure.md §9.3's explicit boundary).
+    RequestMigration {
+        transaction_id: u64,
+        individual_id: u64,
+        source_region: u64,
+        destination_region: u64,
+    },
+    /// `Requested` -> `SourceFrozen`: the source region stops acting for
+    /// this individual while its state is captured for transfer.
+    FreezeMigrationSource {
+        transaction_id: u64,
+    },
+    /// `SourceFrozen` -> `DestinationPrepared`: the destination region
+    /// has durably staged the transferred payload, not yet activated it.
+    PrepareMigrationDestination {
+        transaction_id: u64,
+    },
+    /// `DestinationPrepared` -> `Committed`: the ownership transfer
+    /// itself is now decided — irrevocable from this point on.
+    CommitMigration {
+        transaction_id: u64,
+    },
+    /// `Committed` -> `DestinationActivated`: the destination region
+    /// begins executing the individual.
+    ActivateMigrationDestination {
+        transaction_id: u64,
+    },
+    /// `DestinationActivated` -> `SourceFinalised`: the source region
+    /// may now drop its local copy. Exactly one region has an active
+    /// copy of the individual at every point in this lifecycle except
+    /// the single instant between activation and finalisation, where
+    /// both briefly hold it — which is why `SourceFinalised` is a
+    /// distinct, explicit step rather than implied by activation.
+    FinalizeMigrationSource {
+        transaction_id: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ManagementResponse {
     Ok,
     Rejected { reason: String },
+}
+
+/// A migration transaction's position in its lifecycle. Strictly
+/// ordered — every transition below moves exactly one step forward;
+/// there is no way to skip a step or move backward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MigrationTransactionState {
+    Requested,
+    SourceFrozen,
+    DestinationPrepared,
+    Committed,
+    DestinationActivated,
+    SourceFinalised,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationTransaction {
+    pub individual_id: u64,
+    pub source_region: u64,
+    pub destination_region: u64,
+    pub state: MigrationTransactionState,
 }
 
 /// Mirrors the full lifecycle enumerated in SPEC-infrastructure.md so the
@@ -133,11 +195,32 @@ pub struct ManagementState {
     /// act under an incarnation that matches this map; anything older
     /// is fenced out by `PresentIncarnation`.
     pub incarnations: BTreeMap<u64, u64>,
+    /// `transaction_id -> migration transaction`. Entries are never
+    /// removed once `SourceFinalised` — a completed migration's record
+    /// stays available so a late/duplicate retry of any step in its
+    /// lifecycle resolves as the idempotent no-op it is, not a panic or
+    /// a "transaction not found" error.
+    pub migrations: BTreeMap<u64, MigrationTransaction>,
 }
 
 fn rejected(reason: impl Into<String>) -> ManagementResponse {
     ManagementResponse::Rejected {
         reason: reason.into(),
+    }
+}
+
+/// Numeric position of a migration state in its strict lifecycle order,
+/// so `advance_migration` can tell "already past this step" (safe
+/// no-op) apart from "hasn't reached the precursor step yet" (reject)
+/// without a long match arm.
+fn migration_state_order(state: MigrationTransactionState) -> u8 {
+    match state {
+        MigrationTransactionState::Requested => 0,
+        MigrationTransactionState::SourceFrozen => 1,
+        MigrationTransactionState::DestinationPrepared => 2,
+        MigrationTransactionState::Committed => 3,
+        MigrationTransactionState::DestinationActivated => 4,
+        MigrationTransactionState::SourceFinalised => 5,
     }
 }
 
@@ -225,7 +308,113 @@ impl ManagementState {
                 self.pending_tick_acks.clear();
                 ManagementResponse::Ok
             }
+            ManagementCommand::RequestMigration {
+                transaction_id,
+                individual_id,
+                source_region,
+                destination_region,
+            } => self.apply_request_migration(
+                *transaction_id,
+                *individual_id,
+                *source_region,
+                *destination_region,
+            ),
+            ManagementCommand::FreezeMigrationSource { transaction_id } => self.advance_migration(
+                *transaction_id,
+                MigrationTransactionState::Requested,
+                MigrationTransactionState::SourceFrozen,
+            ),
+            ManagementCommand::PrepareMigrationDestination { transaction_id } => self
+                .advance_migration(
+                    *transaction_id,
+                    MigrationTransactionState::SourceFrozen,
+                    MigrationTransactionState::DestinationPrepared,
+                ),
+            ManagementCommand::CommitMigration { transaction_id } => self.advance_migration(
+                *transaction_id,
+                MigrationTransactionState::DestinationPrepared,
+                MigrationTransactionState::Committed,
+            ),
+            ManagementCommand::ActivateMigrationDestination { transaction_id } => self
+                .advance_migration(
+                    *transaction_id,
+                    MigrationTransactionState::Committed,
+                    MigrationTransactionState::DestinationActivated,
+                ),
+            ManagementCommand::FinalizeMigrationSource { transaction_id } => self
+                .advance_migration(
+                    *transaction_id,
+                    MigrationTransactionState::DestinationActivated,
+                    MigrationTransactionState::SourceFinalised,
+                ),
         }
+    }
+
+    fn apply_request_migration(
+        &mut self,
+        transaction_id: u64,
+        individual_id: u64,
+        source_region: u64,
+        destination_region: u64,
+    ) -> ManagementResponse {
+        if let Some(existing) = self.migrations.get(&transaction_id) {
+            if existing.individual_id == individual_id
+                && existing.source_region == source_region
+                && existing.destination_region == destination_region
+            {
+                // Identical retry of an already-requested transaction:
+                // safe no-op, not an error.
+                return ManagementResponse::Ok;
+            }
+            return rejected(format!(
+                "transaction {transaction_id} already exists with different parameters \
+                 (requested individual {individual_id} {source_region}->{destination_region}, \
+                 existing individual {} {}->{})",
+                existing.individual_id, existing.source_region, existing.destination_region
+            ));
+        }
+        self.migrations.insert(
+            transaction_id,
+            MigrationTransaction {
+                individual_id,
+                source_region,
+                destination_region,
+                state: MigrationTransactionState::Requested,
+            },
+        );
+        ManagementResponse::Ok
+    }
+
+    /// Moves `transaction_id` from `from` to `to`. Idempotent: if the
+    /// transaction is already at `to` (or anywhere past it), this is a
+    /// safe no-op rather than an error, so a retried command (e.g. its
+    /// first `Ok` response was lost in transit) can be resubmitted
+    /// freely. Rejects if the transaction doesn't exist, or isn't
+    /// currently at `from` and also isn't already past it — i.e. a
+    /// genuinely out-of-order or skipped-step attempt.
+    fn advance_migration(
+        &mut self,
+        transaction_id: u64,
+        from: MigrationTransactionState,
+        to: MigrationTransactionState,
+    ) -> ManagementResponse {
+        let Some(transaction) = self.migrations.get_mut(&transaction_id) else {
+            return rejected(format!("no such migration transaction {transaction_id}"));
+        };
+        if transaction.state == to
+            || migration_state_order(transaction.state) > migration_state_order(to)
+        {
+            return ManagementResponse::Ok;
+        }
+        if transaction.state != from {
+            return rejected(format!(
+                "migration transaction {transaction_id} is at {:?}, cannot advance to {to:?} \
+                 (expected it to be at {from:?} first)",
+                transaction.state
+            ));
+        }
+        transaction.state = to;
+        ManagementResponse::Ok
     }
 
     fn apply_ack_tick(&mut self, region_id: u64, tick: u64) -> ManagementResponse {
@@ -738,5 +927,201 @@ mod tick_and_lifecycle_tests {
         let state = ManagementState::default();
         let response = state.apply_present_incarnation(42, 1);
         assert!(matches!(response, ManagementResponse::Rejected { .. }));
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    fn request(state: &mut ManagementState, transaction_id: u64) {
+        assert_eq!(
+            state.apply(&ManagementCommand::RequestMigration {
+                transaction_id,
+                individual_id: 7,
+                source_region: 1,
+                destination_region: 2,
+            }),
+            ManagementResponse::Ok
+        );
+    }
+
+    #[test]
+    fn a_migration_transaction_advances_through_its_full_lifecycle_in_order() {
+        let mut state = ManagementState::default();
+        request(&mut state, 100);
+        assert_eq!(
+            state.migrations[&100].state,
+            MigrationTransactionState::Requested
+        );
+
+        for (command, expected) in [
+            (
+                ManagementCommand::FreezeMigrationSource {
+                    transaction_id: 100,
+                },
+                MigrationTransactionState::SourceFrozen,
+            ),
+            (
+                ManagementCommand::PrepareMigrationDestination {
+                    transaction_id: 100,
+                },
+                MigrationTransactionState::DestinationPrepared,
+            ),
+            (
+                ManagementCommand::CommitMigration {
+                    transaction_id: 100,
+                },
+                MigrationTransactionState::Committed,
+            ),
+            (
+                ManagementCommand::ActivateMigrationDestination {
+                    transaction_id: 100,
+                },
+                MigrationTransactionState::DestinationActivated,
+            ),
+            (
+                ManagementCommand::FinalizeMigrationSource {
+                    transaction_id: 100,
+                },
+                MigrationTransactionState::SourceFinalised,
+            ),
+        ] {
+            assert_eq!(state.apply(&command), ManagementResponse::Ok);
+            assert_eq!(state.migrations[&100].state, expected);
+        }
+    }
+
+    #[test]
+    fn requesting_the_same_transaction_id_twice_with_identical_parameters_is_an_idempotent_no_op() {
+        let mut state = ManagementState::default();
+        request(&mut state, 200);
+        request(&mut state, 200); // retry of the same request
+        assert_eq!(state.migrations.len(), 1);
+        assert_eq!(
+            state.migrations[&200].state,
+            MigrationTransactionState::Requested
+        );
+    }
+
+    #[test]
+    fn reusing_a_transaction_id_with_different_parameters_is_rejected() {
+        let mut state = ManagementState::default();
+        request(&mut state, 300);
+        let response = state.apply(&ManagementCommand::RequestMigration {
+            transaction_id: 300,
+            individual_id: 999, // different individual, same id reused
+            source_region: 1,
+            destination_region: 2,
+        });
+        assert!(matches!(response, ManagementResponse::Rejected { .. }));
+        assert_eq!(
+            state.migrations[&300].individual_id, 7,
+            "the conflicting retry must not have overwritten the original transaction"
+        );
+    }
+
+    #[test]
+    fn retrying_a_step_that_already_succeeded_is_an_idempotent_no_op_not_a_rejection() {
+        let mut state = ManagementState::default();
+        request(&mut state, 400);
+        state.apply(&ManagementCommand::FreezeMigrationSource {
+            transaction_id: 400,
+        });
+        // The caller's first attempt's response was lost; it retries the
+        // exact same step.
+        let response = state.apply(&ManagementCommand::FreezeMigrationSource {
+            transaction_id: 400,
+        });
+        assert_eq!(response, ManagementResponse::Ok);
+        assert_eq!(
+            state.migrations[&400].state,
+            MigrationTransactionState::SourceFrozen
+        );
+    }
+
+    #[test]
+    fn retrying_a_step_after_the_transaction_has_already_moved_further_is_also_a_no_op() {
+        let mut state = ManagementState::default();
+        request(&mut state, 410);
+        state.apply(&ManagementCommand::FreezeMigrationSource {
+            transaction_id: 410,
+        });
+        state.apply(&ManagementCommand::PrepareMigrationDestination {
+            transaction_id: 410,
+        });
+        // A very late, duplicated retry of the first step arrives after
+        // the transaction has already progressed two steps further.
+        let response = state.apply(&ManagementCommand::FreezeMigrationSource {
+            transaction_id: 410,
+        });
+        assert_eq!(response, ManagementResponse::Ok);
+        assert_eq!(
+            state.migrations[&410].state,
+            MigrationTransactionState::DestinationPrepared,
+            "a stale retry must not move the transaction backward"
+        );
+    }
+
+    #[test]
+    fn skipping_a_step_is_rejected_not_silently_allowed() {
+        let mut state = ManagementState::default();
+        request(&mut state, 500);
+        // Attempt to commit without ever freezing the source or
+        // preparing the destination first.
+        let response = state.apply(&ManagementCommand::CommitMigration {
+            transaction_id: 500,
+        });
+        assert!(matches!(response, ManagementResponse::Rejected { .. }));
+        assert_eq!(
+            state.migrations[&500].state,
+            MigrationTransactionState::Requested,
+            "a rejected skip-ahead must not change the transaction's state"
+        );
+    }
+
+    #[test]
+    fn advancing_a_transaction_that_does_not_exist_is_rejected_not_a_panic() {
+        let mut state = ManagementState::default();
+        let response = state.apply(&ManagementCommand::FreezeMigrationSource {
+            transaction_id: 999_999,
+        });
+        assert!(matches!(response, ManagementResponse::Rejected { .. }));
+    }
+
+    #[test]
+    fn a_fully_finalised_transaction_record_is_retained_so_late_retries_resolve_safely() {
+        let mut state = ManagementState::default();
+        request(&mut state, 600);
+        for command in [
+            ManagementCommand::FreezeMigrationSource {
+                transaction_id: 600,
+            },
+            ManagementCommand::PrepareMigrationDestination {
+                transaction_id: 600,
+            },
+            ManagementCommand::CommitMigration {
+                transaction_id: 600,
+            },
+            ManagementCommand::ActivateMigrationDestination {
+                transaction_id: 600,
+            },
+            ManagementCommand::FinalizeMigrationSource {
+                transaction_id: 600,
+            },
+        ] {
+            state.apply(&command);
+        }
+        // A late-arriving retry of an earlier step, long after
+        // finalisation, must still resolve as a no-op rather than
+        // erroring or mutating the completed transaction.
+        let response = state.apply(&ManagementCommand::CommitMigration {
+            transaction_id: 600,
+        });
+        assert_eq!(response, ManagementResponse::Ok);
+        assert_eq!(
+            state.migrations[&600].state,
+            MigrationTransactionState::SourceFinalised
+        );
     }
 }
