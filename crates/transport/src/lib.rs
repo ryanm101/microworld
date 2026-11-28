@@ -1,1 +1,7 @@
-//! Placeholder crate. Real content lands in Phase A2.
+//! Reliable messaging and fault-injection built on top of `platform-api`'s
+//! `Transport` trait. Real network implementations (UDP, ESP-NOW) live in
+//! `platforms/*`; this crate holds platform-independent transport logic.
+
+mod simulated;
+
+pub use simulated::{SimulatedNetwork, SimulatedNetworkConfig, SimulatedTransport};

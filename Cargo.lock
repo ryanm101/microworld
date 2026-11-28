@@ -251,6 +251,10 @@ dependencies = [
 [[package]]
 name = "transport"
 version = "0.1.0"
+dependencies = [
+ "identifiers",
+ "platform-api",
+]
 
 [[package]]
 name = "unicode-ident"

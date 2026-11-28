@@ -109,16 +109,23 @@ and its error type, per `SPEC-infrastructure.md` §platform-api.
 **Files:** `platforms/linux/src/transport.rs`
 **Estimated scope:** M
 
-#### Task A2.3: Simulated fault-injecting transport
+#### Task A2.3: Simulated fault-injecting transport — **DONE**
 **Description:** In-memory `Transport` impl with configurable packet
 loss/duplication/reordering/latency/partition, deterministic given a
 seed.
 **Acceptance criteria:**
-- [ ] Given a fixed seed and loss rate, observed drop rate over many
+- [x] Given a fixed seed and loss rate, observed drop rate over many
       iterations is within statistical tolerance
-- [ ] Partition mode fully blocks messages between partitioned peers
+- [x] Partition mode fully blocks messages between partitioned peers
 **Verification:**
-- [ ] `cargo test -p transport -- simulated`
+- [x] `cargo test -p transport -- simulated` (7 passing: 0%/100%/50%
+      loss boundary + statistical cases, partition blocks fully
+      regardless of loss probability, healing a partition restores
+      delivery, full duplication delivers exactly twice, latency gates
+      visibility until elapsed — virtual clock via `advance()`, no
+      wall-clock dependence, so none of this is flaky). Used a
+      hand-rolled deterministic xorshift64* PRNG rather than adding the
+      `rand` crate, consistent with `protocol`'s hand-rolled CRC-32.
 **Dependencies:** A2.1
 **Files:** `crates/transport/src/simulated.rs`
 **Estimated scope:** M
