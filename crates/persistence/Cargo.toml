@@ -13,3 +13,9 @@ memory = { path = "../memory" }
 serde.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+brain-tabular = { path = "../brain/tabular" }
+senses = { path = "../senses" }
+motor = { path = "../motor" }
+genome = { path = "../genome" }

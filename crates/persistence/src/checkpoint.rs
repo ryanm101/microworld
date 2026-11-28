@@ -389,4 +389,138 @@ mod tests {
         assert!(payload.population.is_empty());
         assert_eq!(payload.management_state, vec![9, 9, 9]);
     }
+
+    /// The literal B4.4 acceptance criterion: "a full population
+    /// (biology+brain+genome+memory) round-trips through checkpoint/
+    /// restore identically." Unlike the other tests above, this one
+    /// uses a genuinely *trained* `TabularBrain` (not an empty/default
+    /// one) and populated memory, and checks restored *behavior*
+    /// (`q_value` for a trained state), not just that bytes exist.
+    #[test]
+    fn checkpoint_population_round_trip_preserves_a_full_individual_with_a_trained_brain_and_memory(
+    ) {
+        use brain_api::Brain;
+
+        // Train a real brain on a few experiences — not the empty
+        // default every other test in this file uses.
+        let mut brain = brain_tabular::TabularBrain::with_defaults(42);
+        let action = brain_api::ALL_ACTIONS[0];
+        for i in 0..5 {
+            let mut internal = [0.0; senses::INTERNAL_LEN];
+            internal[0] = i as f32 * 0.1;
+            let obs = senses::Observation::new(
+                internal,
+                [0.0; senses::VISUAL_LEN],
+                [0.0; senses::AUDITORY_LEN],
+                [0.0; senses::TACTILE_LEN],
+            );
+            brain.learn(&brain_api::Experience {
+                observation: obs,
+                action: motor::ActionIntent { kind: action },
+                reward: i as f32,
+                next_observation: obs,
+                next_action: None,
+                terminal: true,
+            });
+        }
+        let brain_snapshot = brain.snapshot();
+
+        let mut associative =
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default());
+        associative.observe([1.0; 8], 0.5, 10);
+        let mut spatial = memory::SpatialMemory::new(memory::SpatialMemoryConfig::default());
+        spatial.remember((3, 4), 0.7, 11);
+
+        let individual = IndividualRecord {
+            id: IndividualId::new(7),
+            region: RegionId::new(2),
+            traits: biology::Traits::new(
+                0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 60_000.0, 0.6,
+            ),
+            biology: biology::BiologicalState::founder(biology::Sex::Male),
+            genealogy: Some(reproduction::Genealogy {
+                individual: IndividualId::new(7),
+                parent_a: IndividualId::new(1),
+                parent_b: IndividualId::new(2),
+                generation: 1,
+            }),
+            brain: brain_snapshot,
+            associative_memory: associative,
+            spatial_memory: spatial,
+        };
+
+        let checkpoint = Checkpoint::new_with_population(
+            CheckpointId::new(1),
+            WorldId::new(1),
+            100,
+            vec![42, 42],
+            vec![individual],
+        );
+
+        // The full round trip: to_bytes (checksum included) -> from_bytes
+        // -> decode_population, exactly the path a real restart/restore
+        // would take.
+        let bytes = checkpoint.to_bytes();
+        let decoded_checkpoint = Checkpoint::from_bytes(&bytes).unwrap();
+        let restored = decoded_checkpoint.decode_population().unwrap();
+
+        assert_eq!(restored.population.len(), 1);
+        let restored_individual = &restored.population[0];
+        assert_eq!(restored_individual.id, IndividualId::new(7));
+        assert_eq!(restored_individual.region, RegionId::new(2));
+        assert_eq!(
+            restored_individual.genealogy,
+            Some(reproduction::Genealogy {
+                individual: IndividualId::new(7),
+                parent_a: IndividualId::new(1),
+                parent_b: IndividualId::new(2),
+                generation: 1,
+            })
+        );
+        assert_eq!(restored_individual.biology.health(), 1.0);
+
+        // Behavioral proof, not just byte presence: reconstruct a real
+        // brain from the restored snapshot and confirm it learned the
+        // same thing the original did.
+        let restored_brain = brain_tabular::TabularBrain::from_snapshot(
+            &restored_individual.brain,
+            999,
+            brain_tabular::TabularConfig::default(),
+        )
+        .unwrap();
+        for i in 0..5 {
+            let mut internal = [0.0; senses::INTERNAL_LEN];
+            internal[0] = i as f32 * 0.1;
+            let obs = senses::Observation::new(
+                internal,
+                [0.0; senses::VISUAL_LEN],
+                [0.0; senses::AUDITORY_LEN],
+                [0.0; senses::TACTILE_LEN],
+            );
+            assert_eq!(
+                restored_brain.q_value(&obs, action),
+                brain.q_value(&obs, action),
+                "restored brain's learned Q-value for entry {i} must match the original exactly"
+            );
+        }
+
+        // Memory, too: restored predictions/recall must match.
+        assert_eq!(
+            restored_individual.associative_memory.predict(&[1.0; 8]),
+            Some(0.5)
+        );
+        assert_eq!(restored_individual.spatial_memory.recall((3, 4)), Some(0.7));
+
+        // And the genome is recoverable from the restored phenotype —
+        // the documented reason a separate genome field isn't stored.
+        let recovered_genome = genome::Genome::from_traits(&restored_individual.traits);
+        assert_eq!(
+            recovered_genome,
+            genome::Genome::from_traits(&individual_traits_for_comparison())
+        );
+    }
+
+    fn individual_traits_for_comparison() -> biology::Traits {
+        biology::Traits::new(0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 60_000.0, 0.6)
+    }
 }
