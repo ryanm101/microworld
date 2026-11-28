@@ -224,6 +224,23 @@ async fn run_scenario() {
         assert!(wait_for_lifecycle(node, LifecycleState::Checkpointing, CONVERGE).await);
     }
 
+    // Capture ONE consistent snapshot of the shared replicated state as
+    // it entered `Checkpointing`, before any region reports — per the
+    // source spec's own definition of a checkpoint (§13.5: "capture a
+    // consistent immutable state at a tick boundary"). Every live
+    // region's checkpoint file carries this same payload (there is only
+    // one global `ManagementState` in Phase A; a later phase's regional
+    // simulation state is what will actually differ per region) tagged
+    // with that region's own `CheckpointId`. Taking a fresh snapshot
+    // *inside* the per-region reporting loop was tried first and caught
+    // its own bug: it captured `checkpoint_acks` mid-accumulation,
+    // producing a payload that could never match the final `Paused`
+    // state once restored — exactly the kind of thing this test exists
+    // to catch.
+    let snapshot_node = nodes.iter().find(|n| n.id == live_regions[0]).unwrap();
+    let snapshot_state = snapshot_node.management_state();
+    let snapshot_payload = postcard::to_allocvec(&snapshot_state).expect("state always serializes");
+
     let mut manifest = GlobalManifest::new(
         identifiers::WorldId::new(1),
         4,
@@ -231,14 +248,11 @@ async fn run_scenario() {
     );
     let mut region_checkpoint_bytes: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     for &region in &live_regions {
-        let node = nodes.iter().find(|n| n.id == region).unwrap();
-        let snapshot_payload =
-            postcard::to_allocvec(&node.management_state()).expect("state always serializes");
         let checkpoint = Checkpoint::new(
             identifiers::CheckpointId::new(region),
             identifiers::WorldId::new(1),
             4,
-            snapshot_payload,
+            snapshot_payload.clone(),
         );
         let bytes = checkpoint.to_bytes();
         let checksum = protocol::crc32(&bytes);
@@ -287,6 +301,28 @@ async fn run_scenario() {
     assert_eq!(restored.len(), live_regions.len());
     for region in &restored {
         assert_eq!(region.checkpoint.captured_tick, 4);
+    }
+
+    // Prove the restored payload is genuinely usable for a cold start
+    // with *zero* live Raft peers — not just bytes that happen to decode
+    // without error. Deserialize each restored checkpoint's payload back
+    // into a real `ManagementState` and confirm it's identical to the
+    // exact snapshot that was checkpointed, entirely independent of any
+    // running cluster. This is SC7's core claim at the one layer it's
+    // implemented today; wiring it as live pre-Raft storage seeding for
+    // a node with no surviving peers at all (full-cluster disaster
+    // recovery, as opposed to this scenario's single-node replacement
+    // with five healthy peers) remains open, tracked in tasks/todo.md.
+    for region in &restored {
+        let reconstructed: consensus::ManagementState =
+            postcard::from_bytes(&region.checkpoint.payload)
+                .expect("a checkpoint payload written by this build must deserialize back");
+        assert_eq!(
+            reconstructed, snapshot_state,
+            "region {}: the checkpoint/manifest path alone, with no running cluster at all, \
+             must reconstruct the exact state that was checkpointed",
+            region.region_id
+        );
     }
 
     // --- Step 10-11 (deliberately-wrong-path check, per A5.7's negative

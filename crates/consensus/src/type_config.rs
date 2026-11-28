@@ -106,7 +106,7 @@ pub enum LifecycleState {
 
 /// The replicated application state. `last_applied_log`/`last_membership`
 /// are tracked by the storage layer, not duplicated here.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ManagementState {
     pub world_id: Option<u64>,
     pub regions: BTreeMap<u64, u64>,
