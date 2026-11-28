@@ -10,6 +10,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+postcard.workspace = true
 geography = { path = "../geography" }
 motor = { path = "../motor" }
 senses = { path = "../senses" }

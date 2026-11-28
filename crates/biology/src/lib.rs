@@ -50,6 +50,24 @@ pub struct BiologicalState {
     pain: f32,
     pregnant: bool,
     alive: bool,
+    /// Resources this individual is physically carrying (e.g. a
+    /// gathered quantity awaiting voluntary transfer to another
+    /// individual, per SPEC-communication-social.md §27/C3.1). Unlike
+    /// the vitals above, this is a quantity, not a normalized 0..=1
+    /// value, so it has no upper clamp — only a floor at zero (can't
+    /// carry a negative amount).
+    ///
+    /// Note: unlike the checkpoint-level `schema_version` discriminator
+    /// `persistence` uses for backward compatibility (see B4.4), adding
+    /// a field here changes this struct's `postcard` binary layout with
+    /// no graceful fallback — `#[serde(default)]` does NOT help, since
+    /// postcard is non-self-describing and can't detect/skip a missing
+    /// trailing field (confirmed by test, not assumed). A checkpoint
+    /// containing serialized population data from before this field
+    /// existed would fail to deserialize. No such checkpoints exist yet
+    /// in this project; if that changes, bump `persistence`'s
+    /// `schema_version` the same way B4.4 did for the outer wrapper.
+    carried_resources: f32,
 }
 
 impl BiologicalState {
@@ -67,6 +85,7 @@ impl BiologicalState {
             pain: 0.0,
             pregnant: false,
             alive: true,
+            carried_resources: 0.0,
         }
     }
 
@@ -108,6 +127,10 @@ impl BiologicalState {
 
     pub fn is_pregnant(&self) -> bool {
         self.pregnant
+    }
+
+    pub fn carried_resources(&self) -> f32 {
+        self.carried_resources
     }
 
     fn guard(&self) -> Result<(), DeadIndividualError> {
@@ -160,6 +183,15 @@ impl BiologicalState {
     pub fn set_pregnant(&mut self, pregnant: bool) -> Result<(), DeadIndividualError> {
         self.guard()?;
         self.pregnant = pregnant;
+        Ok(())
+    }
+
+    /// Adjust carried resources by `delta` (positive to gather/receive,
+    /// negative to consume/give). Floored at zero — never negative,
+    /// and uncapped above (a quantity, not a normalized vital).
+    pub fn adjust_carried_resources(&mut self, delta: f32) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        self.carried_resources = (self.carried_resources + delta).max(0.0);
         Ok(())
     }
 
@@ -269,5 +301,84 @@ mod tests {
             assert!((0.0..=1.0).contains(&state.temperature()));
             assert!((0.0..=1.0).contains(&state.pain()));
         }
+    }
+
+    #[test]
+    fn a_founder_starts_with_no_carried_resources() {
+        let state = BiologicalState::founder(Sex::Female);
+        assert_eq!(state.carried_resources(), 0.0);
+    }
+
+    #[test]
+    fn carried_resources_never_goes_negative_even_with_a_huge_negative_delta() {
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_carried_resources(5.0).unwrap();
+        state.adjust_carried_resources(-100.0).unwrap();
+        assert_eq!(state.carried_resources(), 0.0);
+    }
+
+    #[test]
+    fn carried_resources_has_no_upper_clamp_unlike_the_0_to_1_vitals() {
+        // Deliberately different from hunger/thirst/etc.: carried
+        // resources is a quantity, not a normalized vital, so it must
+        // not be clamped to 1.0.
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_carried_resources(50.0).unwrap();
+        assert_eq!(state.carried_resources(), 50.0);
+    }
+
+    #[test]
+    fn a_dead_individual_rejects_carried_resource_updates_too() {
+        let mut state = BiologicalState::founder(Sex::Female);
+        state.adjust_health(-1.0).unwrap();
+        assert!(!state.is_alive());
+        assert_eq!(
+            state.adjust_carried_resources(1.0),
+            Err(DeadIndividualError)
+        );
+    }
+
+    #[test]
+    fn postcards_non_self_describing_format_cannot_default_a_missing_trailing_field() {
+        // Documents a real limitation, not a feature: #[serde(default)]
+        // does NOT give postcard backward compatibility the way it
+        // would for a self-describing format (JSON, etc.) — postcard
+        // has no field names on the wire, so it can't detect "this
+        // struct now has one more field than the bytes contain" and
+        // fall back to a default. It errors instead. This is why
+        // `carried_resources` has no `#[serde(default)]` attribute:
+        // keeping it would be misleading about what it actually does.
+        #[derive(serde::Serialize)]
+        struct OldBiologicalStateShape {
+            age_ticks: f32,
+            sex: Sex,
+            health: f32,
+            hunger: f32,
+            thirst: f32,
+            energy: f32,
+            temperature: f32,
+            pain: f32,
+            pregnant: bool,
+            alive: bool,
+        }
+        let old = OldBiologicalStateShape {
+            age_ticks: 10.0,
+            sex: Sex::Female,
+            health: 1.0,
+            hunger: 0.1,
+            thirst: 0.1,
+            energy: 1.0,
+            temperature: 0.5,
+            pain: 0.0,
+            pregnant: false,
+            alive: true,
+        };
+        let bytes = postcard::to_allocvec(&old).unwrap();
+        let result: Result<BiologicalState, _> = postcard::from_bytes(&bytes);
+        assert!(
+            result.is_err(),
+            "if this starts passing, postcard's behavior changed and the \
+             doc comment on BiologicalState::carried_resources needs updating"
+        );
     }
 }
