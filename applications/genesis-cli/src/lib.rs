@@ -12,6 +12,8 @@
 //! work. `main.rs` drives this logic against an in-process cluster for
 //! now, which is honest about what it demonstrates.
 
+pub mod cluster_health;
+
 use consensus::{LifecycleState, ManagementState, TypeConfig};
 use openraft::Raft;
 use std::time::Duration;
