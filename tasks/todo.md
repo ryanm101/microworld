@@ -774,14 +774,22 @@ rather than hardcoded constants; interface-design audited and declined
 for both — reasoning recorded in each mechanics doc).
 
 ### Checkpoint B3
-- [ ] Both brain types run against real biology/ecology; reward signal
-      reflects biological consequences only — **unit-level pieces are
-      all done and green (B3.1-B3.4), but nothing yet wires them
-      together**: no integration test feeds real `geography`/`ecology`/
-      `biology`/`senses`/`motor` state through `Brain::decide`,
-      `reward::calculate_reward`, and `Brain::learn` as one real tick
-      loop. That wiring is still open — recommend a dedicated follow-up
-      task before checking this box, not folding it into B4.
+- [x] Both brain types run against real biology/ecology; reward signal
+      reflects biological consequences only — closed by
+      `crates/biology/tests/checkpoint_b3_brain_loop.rs`: a real
+      on-policy SARSA tick loop wiring `geography`/`ecology`/`biology`/
+      `senses`/`motor` through `brain_api::Brain::decide`,
+      `biology::calculate_reward`, and `Brain::learn`, for both
+      `TabularBrain` and `RandomBrain` (2 regions × 20 founders × 2,000
+      ticks each, no panics/invariant violations). A direct,
+      non-stochastic test also proves eating with food available scores
+      a measurably higher reward than resting with none, using the real
+      reward module. A brain that always proposes an illegal move is
+      proven rejected by the world every time, never corrupting state.
+      Scope note: this proves wiring + reward fidelity, not that learned
+      behavior outperforms random — that's B5.3. Added a minimal
+      single-pool-per-region `Ingest` mechanic as a placeholder; real
+      spatial resource placement remains a future task.
 - [ ] Review with human before proceeding to B4
 
 ---

@@ -201,13 +201,19 @@ not per-instance-pluggable implementations). 12 more tests added, full
 workspace still green. Human review pending before starting B3.
 
 #### B3 — Learning
-- [ ] B3.1 `Brain` trait + random-action control brain
-- [ ] B3.2 Tabular SARSA: state discretisation + sparse Q-table + update
-- [ ] B3.3 Reward calculation from biological state deltas
-- [ ] B3.4 `memory` crate: working + basic associative + spatial memory
+- [x] B3.1 `Brain` trait (in new shared `brain-api` crate) + random-action
+      control brain
+- [x] B3.2 Tabular SARSA: state discretisation + sparse Q-table + update
+- [x] B3.3 Reward calculation from biological state deltas
+- [x] B3.4 `memory` crate: working + basic associative + spatial memory
 
-**Checkpoint B3:** Both brain types run against real biology/ecology;
-reward signal reflects biological consequences only.
+**Checkpoint B3 (done):** Both brain types run against real biology/
+ecology/motor as one real on-policy SARSA tick loop
+(`crates/biology/tests/checkpoint_b3_brain_loop.rs`); reward signal
+proven to reflect biological consequences only (eating vs. resting
+test); illegal-action rejection proven robust even against a brain that
+only ever proposes illegal moves. 300+ tests passing workspace-wide.
+Human review pending before starting B4.
 
 #### B4 — Generations & Geography
 - [ ] B4.1 `genome` crate: trait genes, recombination, mutation
