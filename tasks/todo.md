@@ -456,6 +456,12 @@ against a real 5-voter+1-learner in-process cluster (intact/degraded/
 quorum-lost cases), 21/21 `genesis-cli` tests passing. Still not invoked
 from `full_demo.rs` itself — that remains a follow-up if the capstone
 scenario should assert on CLI output directly.
+
+Fixed a flaky test: the minority-partition case polled for the
+transient `ServerState::Candidate` state (occupiable for under a
+millisecond with only one other reachable voter) instead of the stable
+`current_leader == None` condition that actually matters. 25/25 clean
+runs after the fix (was ~1-in-3 failures before).
 **Dependencies:** A5.4, A3.5
 **Files:** `applications/genesis-cli/{src,tests}/*`,
 `applications/region-node/src/main.rs` (new), `crates/world-clock/src/checkpoint.rs` (new)
