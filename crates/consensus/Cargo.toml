@@ -14,9 +14,9 @@ openraft = { version = "0.9", features = ["serde"] }
 serde = { workspace = true }
 postcard = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-
-# A3.2 (network layer) will reintroduce identifiers/protocol/transport/
-# platform-api as real dependencies — not added speculatively here.
+identifiers = { path = "../identifiers" }
+transport = { path = "../transport" }
+platform-api = { path = "../platform-api" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
