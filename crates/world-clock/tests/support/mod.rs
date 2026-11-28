@@ -61,6 +61,7 @@ fn channel_config() -> ReliableChannelConfig {
         retry_interval_ticks: 2,
         inbound_queue_capacity: 64,
         dedup_cache_capacity: 512,
+        max_retries: 20,
     }
 }
 

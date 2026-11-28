@@ -10,6 +10,16 @@ pub struct ReliableChannelConfig {
     pub retry_interval_ticks: u64,
     pub inbound_queue_capacity: usize,
     pub dedup_cache_capacity: usize,
+    /// After this many retransmission attempts without an ack, give up
+    /// on the send and remove it rather than retrying forever. Without
+    /// a bound here, every unique `(destination, message_id)` ever sent
+    /// to a peer that never acks (crashed, partitioned, replaced)
+    /// accumulates permanently in `pending_outbound` and gets rescanned
+    /// and retransmitted on every `advance()` — an unbounded resource
+    /// leak whose cost grows with how long the peer stays unreachable,
+    /// not a one-time cost. Message expiry was always a named
+    /// requirement (SPEC-infrastructure.md §8.4) that this closes.
+    pub max_retries: u32,
 }
 
 /// A fully reassembled, not-yet-consumed application message.
@@ -23,6 +33,7 @@ pub struct DeliveredMessage {
 struct PendingSend {
     fragments: Vec<Envelope>,
     next_retry_tick: u64,
+    retries_so_far: u32,
 }
 
 /// Fixed-capacity FIFO membership set: bounds dedup-tracking memory by
@@ -122,6 +133,7 @@ impl<T: Transport> ReliableChannel<T> {
             PendingSend {
                 fragments,
                 next_retry_tick: self.current_tick + self.config.retry_interval_ticks,
+                retries_so_far: 0,
             },
         );
     }
@@ -212,7 +224,11 @@ impl<T: Transport> ReliableChannel<T> {
     }
 
     /// Advances the virtual retry clock, resending any un-acked message
-    /// whose retry interval has elapsed.
+    /// whose retry interval has elapsed — unless it has already been
+    /// retried `max_retries` times, in which case it is given up on and
+    /// removed instead. Without this bound, a permanently unreachable
+    /// peer (crashed, partitioned, replaced) would accumulate one
+    /// never-cleaned entry per send attempt forever.
     pub fn advance(&mut self, ticks: u64) {
         self.current_tick += ticks;
         let due: Vec<(NodeId, u64)> = self
@@ -222,10 +238,16 @@ impl<T: Transport> ReliableChannel<T> {
             .map(|(key, _)| *key)
             .collect();
         for key @ (destination, _) in due {
+            let retries_so_far = self.pending_outbound[&key].retries_so_far;
+            if retries_so_far >= self.config.max_retries {
+                self.pending_outbound.remove(&key);
+                continue;
+            }
             let fragments = self.pending_outbound[&key].fragments.clone();
             self.transmit(destination, &fragments);
             if let Some(pending) = self.pending_outbound.get_mut(&key) {
                 pending.next_retry_tick = self.current_tick + self.config.retry_interval_ticks;
+                pending.retries_so_far += 1;
             }
         }
     }
@@ -278,6 +300,7 @@ mod tests {
             retry_interval_ticks: 3,
             inbound_queue_capacity: 4,
             dedup_cache_capacity: 16,
+            max_retries: 50,
         }
     }
 
@@ -455,6 +478,90 @@ mod tests {
         assert_eq!(
             delivered_count, 20,
             "every message should eventually be delivered once queue space frees up"
+        );
+    }
+
+    /// Root-cause regression test for a real production hazard found
+    /// while investigating a reported slow/hanging convergence after a
+    /// node rejoins a cluster: `pending_outbound` was keyed by
+    /// `(destination, message_id)` with a *fresh, unique* `message_id`
+    /// per call (correlation ids from `consensus::NetworkShared`), and
+    /// nothing ever removed an entry except receiving its ack. Against
+    /// a destination that never acks (crashed, partitioned, or simply
+    /// gone), every single send — e.g. one Raft heartbeat per
+    /// `heartbeat_interval`, sent for as long as that peer remains a
+    /// known cluster member — added a permanent entry that was retried
+    /// forever. Over a long-running cluster with an unreachable peer,
+    /// this grows `pending_outbound` and the per-`advance()` retry scan
+    /// without bound, which is exactly the kind of accumulating cost
+    /// that would make "a node that sat out longer takes longer to
+    /// reconcile" true for the wrong reason — not slow consensus
+    /// convergence, but a transport-layer resource leak silently
+    /// degrading the whole node over time.
+    #[test]
+    fn unacked_sends_to_a_permanently_unreachable_peer_are_eventually_given_up_on() {
+        let net = Arc::new(Mutex::new(SimulatedNetwork::new(
+            SimulatedNetworkConfig {
+                loss_probability: 0.0,
+                duplication_probability: 0.0,
+                latency_min_ticks: 0,
+                latency_max_ticks: 1,
+            },
+            1,
+        )));
+        let node_a = NodeId::new(1);
+        let node_b = NodeId::new(2);
+        let mut a = channel(node_a, net.clone());
+        // `b` is never constructed/polled at all — modeling a peer
+        // that's crashed, not just slow, so no ack will ever arrive no
+        // matter how long we wait.
+
+        a.send(node_b, 9000, b"nobody is listening");
+        assert!(a.has_pending_outbound(node_b, 9000));
+
+        // Advance far past any reasonable number of retries.
+        for _ in 0..1000 {
+            a.poll_transport();
+            a.advance(1);
+        }
+
+        assert!(
+            !a.has_pending_outbound(node_b, 9000),
+            "a send to a peer that never acks must eventually be given up on and removed, \
+             not retried forever"
+        );
+    }
+
+    /// Companion to the above: a destination that *does* ack well within
+    /// the retry budget must not be prematurely given up on — expiry is
+    /// about bounding the cost of a truly dead peer, not shortening the
+    /// patience extended to a merely slow/lossy one.
+    #[test]
+    fn a_destination_that_eventually_acks_within_budget_still_receives_its_message() {
+        let net = Arc::new(Mutex::new(SimulatedNetwork::new(
+            SimulatedNetworkConfig {
+                loss_probability: 0.5,
+                duplication_probability: 0.0,
+                latency_min_ticks: 0,
+                latency_max_ticks: 1,
+            },
+            7,
+        )));
+        let node_a = NodeId::new(1);
+        let node_b = NodeId::new(2);
+        let mut a = channel(node_a, net.clone());
+        let mut b = channel(node_b, net.clone());
+
+        a.send(node_b, 9500, b"slow but alive");
+        run_until_idle(&net, &mut [&mut a, &mut b], 500);
+
+        let delivered = b
+            .try_receive()
+            .expect("a merely lossy peer must still get it");
+        assert_eq!(delivered.payload, b"slow but alive");
+        assert!(
+            !a.has_pending_outbound(node_b, 9500),
+            "once acked, the entry must be cleared just like before this change"
         );
     }
 }

@@ -146,6 +146,7 @@ async fn main() {
             retry_interval_ticks: 50,
             inbound_queue_capacity: 256,
             dedup_cache_capacity: 2048,
+            max_retries: 100,
         },
     );
     let shared = NetworkShared::new(channel);
@@ -234,12 +235,23 @@ async fn main() {
             .expect("configuring required regions should succeed right after StartWorld");
     }
 
+    // Container runtimes (Podman/Docker `stop`) send SIGTERM, not
+    // SIGINT — `ctrl_c()` alone never fires in that case, so the
+    // process would always hit the orchestrator's SIGKILL timeout
+    // instead of shutting down cleanly.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("failed to install SIGTERM handler");
+
     let mut last_acked_tick = None;
     let mut last_logged_tick = None;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                println!("region-node {}: shutting down", args.node_id);
+                println!("region-node {}: shutting down (SIGINT)", args.node_id);
+                break;
+            }
+            _ = sigterm.recv() => {
+                println!("region-node {}: shutting down (SIGTERM)", args.node_id);
                 break;
             }
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}

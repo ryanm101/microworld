@@ -11,22 +11,28 @@
 //! live on disk between them, exactly as the module doc for
 //! `platforms/linux/src/storage.rs` promises.
 //!
-//! Design note found *by* this test, not assumed going in: openraft
-//! intentionally resumes a node directly as `Leader` of its last-
-//! committed term on restart (see `RaftCore::startup`'s "previously a
-//! leader, restore it as leader at once") — safe when the whole cluster
-//! restarts together at a mutually consistent point, but a node that
-//! crashed and sat out while the rest of the cluster kept advancing to
-//! a far higher term can resume holding a long-stale belief that was
-//! observed, across repeated runs, *not* reliably self-correcting
-//! within any bounded time in this restart pattern specifically. Rather
-//! than build a flaky assertion around that race, the crashed leader is
-//! treated the same way a real operator would treat hardware that
-//! failed badly enough to need replacing: wiped and rejoined blank,
-//! via the same already-reliable path as any other blank-hardware
-//! replacement. The *safety* property that crash tests actually care
-//! about — exactly one leader, strictly increasing term, no duplicate
-//! commits — is still verified directly, immediately after the crash.
+//! The crashed leader is treated the same way a real operator would
+//! treat hardware that failed badly enough to need replacing: wiped and
+//! rejoined blank — this is the §12.1 hardware-replacement procedure,
+//! deliberately exercised here because it's what the source spec's §43
+//! demonstration scenario actually describes ("replace one container
+//! with a blank instance"), not a workaround for anything. The *safety*
+//! property that crash tests care about — exactly one leader, strictly
+//! increasing term, no duplicate commits — is verified directly,
+//! immediately after the crash.
+//!
+//! A previous version of this comment claimed a crashed node rejoining
+//! with its *existing* (non-wiped) storage couldn't reliably converge,
+//! attributing it to openraft's "resume as Leader on restart"
+//! behavior. That was investigated and found incorrect: the real cause
+//! was an unbounded retry leak in `transport::ReliableChannel` (fixed;
+//! see `ReliableChannelConfig::max_retries`), not a consensus issue —
+//! `consensus`'s own `crash_rejoin_convergence` test now proves a node
+//! rejoining with stale, non-wiped storage converges reliably in well
+//! under a second. That scenario is a real, separate capability from
+//! the blank-hardware-replacement one exercised below; it has its own
+//! dedicated test rather than being folded into this already-large
+//! capstone.
 //!
 //! Scoping note: the inter-node transport here is still the in-process
 //! `SimulatedNetwork`, not real UDP — that's independently proven by

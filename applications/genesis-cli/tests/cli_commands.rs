@@ -44,6 +44,7 @@ async fn single_node_cluster() -> (
             retry_interval_ticks: 2,
             inbound_queue_capacity: 64,
             dedup_cache_capacity: 512,
+            max_retries: 20,
         },
     );
     let shared = NetworkShared::new(channel);

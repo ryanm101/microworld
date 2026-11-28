@@ -345,6 +345,7 @@ mod tests {
             retry_interval_ticks: 2,
             inbound_queue_capacity: 32,
             dedup_cache_capacity: 256,
+            max_retries: 20,
         }
     }
 

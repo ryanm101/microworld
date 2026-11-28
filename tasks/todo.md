@@ -450,18 +450,19 @@ idempotent where practical.
 `applications/region-node/src/main.rs` (new), `crates/world-clock/src/checkpoint.rs` (new)
 **Estimated scope:** M
 
-#### Task A5.7: Full demo automation + end-to-end test — **DONE, with a known open item**
+#### Task A5.7: Full demo automation + end-to-end test — **DONE**
 **Description:** `make demo` scripts the full §43 scenario: six regions
 elect a leader → tick → kill leader → re-elect → pause → checkpoint →
 stop all → swap one node for blank → restore → resume → verify zero loss.
 **Acceptance criteria:**
-- [x] `make demo` runs and exits 0 on most runs; every step
+- [x] `make demo` runs and exits 0 reliably; every step
       (`SPEC-infrastructure.md` Success Criteria 1–11, scoped per A1-A5)
-      passes when it does — **but see Deviations**: there is a rare,
-      unresolved slow-convergence issue in one specific recovery
-      pattern, documented in the test's own module doc and mitigated
-      with a bounded 120s timeout so a stall fails loudly instead of
-      hanging, but not root-caused or eliminated.
+      passes. A previously-open item (rare slow convergence when a node
+      rejoins with existing, non-wiped storage) was root-caused and
+      fixed: it was an unbounded retry leak in
+      `transport::ReliableChannel`, not a consensus issue. See
+      `ReliableChannelConfig::max_retries` and the permanent regression
+      test `crates/consensus/tests/crash_rejoin_convergence.rs`.
 **Verification:**
 - [x] `make demo` (runs as `cargo test -p world-clock --test full_demo`,
       not a Podman-based demo — see scoping note)
@@ -478,11 +479,9 @@ about; flagged as a follow-up, not silently skipped.
 `crates/world-clock/tests/support/mod.rs` (extended), Makefile
 **Estimated scope:** L
 
-### Checkpoint A5 — Phase A Complete (with one open item — see below)
+### Checkpoint A5 — Phase A Complete
 - [x] All of `SPEC-infrastructure.md`'s Success Criteria 1–11 pass via
-      `make demo` on most runs — do not treat this as unconditionally
-      reliable; see A5.7's deviation and the final report for exactly
-      which recovery pattern is still flaky and why
+      `make demo`, reliably (verified across repeated runs)
 - [ ] Human review and explicit sign-off before starting Phase B
 
 ---

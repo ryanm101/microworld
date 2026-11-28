@@ -104,16 +104,19 @@ starting A5.
       remote client — no admin wire protocol exists yet)
 - [x] A5.7 Full demo automation (`make demo`) + end-to-end test
       (scoped: single-process integration test with real durable
-      storage, not Podman containers — see tasks/todo.md's A5.7 entry
-      for the known open item: rare slow convergence in one narrow
-      node-rejoin recovery pattern, mitigated with a bounded timeout
-      but not root-caused)
+      storage, not Podman containers)
 
-**Checkpoint A5 (= Phase A done, with one open item):** All of
-`SPEC-infrastructure.md`'s Success Criteria 1–11 pass via `make demo` on
-most runs — not unconditionally reliable yet. 135 tests passing across
-the workspace. Human review and explicit sign-off required before
-starting Phase B; read the open item above first.
+**Checkpoint A5 (= Phase A done):** All of `SPEC-infrastructure.md`'s
+Success Criteria 1–11 pass via `make demo`, reliably. The previously
+open item (rare slow convergence after a node rejoins with existing
+storage) was root-caused and fixed: an unbounded retry leak in
+`transport::ReliableChannel` (`pending_outbound` entries for a
+permanently-unreachable peer were retried forever) — not a consensus
+issue. Fixed via `ReliableChannelConfig::max_retries`, with a permanent
+regression test in `crates/consensus/tests/crash_rejoin_convergence.rs`
+proving a node rejoining with stale, non-wiped storage now converges
+reliably in well under a second across multiple seeds. 165+ tests
+passing across the workspace.
 
 ### Phase B: Primitive Survival & Learning (`SPEC-survival-learning.md`)
 

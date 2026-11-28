@@ -162,30 +162,6 @@ impl GenesisStorage {
     pub fn management_state(&self) -> ManagementState {
         self.inner.lock().unwrap().state_machine.clone()
     }
-
-    /// Demotes a persisted "committed leader" vote back to uncommitted,
-    /// without touching `term`/`voted_for` — so Raft's one-vote-per-term
-    /// safety guarantee is unaffected, only the "resume leadership
-    /// immediately on restart" optimization is given up.
-    ///
-    /// Why this exists: openraft intentionally resumes a node directly
-    /// as `Leader` of its last-committed term on startup (see
-    /// `RaftCore::startup`'s "previously a leader, restore it as leader
-    /// at once"). That's safe when the whole cluster restarts together
-    /// at a mutually consistent point, but a node that crashed and sat
-    /// out while the rest of the cluster kept advancing (e.g. elected a
-    /// new leader at a much higher term) can resume believing it's
-    /// *still* the leader of a long-stale term. It's supposed to
-    /// self-correct once its heartbeat gets rejected with the real
-    /// term, but call this first for a node you know is rejoining an
-    /// already-progressed cluster, so it starts as a plain follower and
-    /// discovers the real leader through normal RPC traffic instead.
-    pub fn demote_stale_leadership(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(vote) = inner.vote.as_mut() {
-            vote.committed = false;
-        }
-    }
 }
 
 fn storage_io_error<E: std::fmt::Display>(e: E) -> StorageError<NodeId> {
@@ -460,33 +436,6 @@ mod tests {
             RaftStorage::last_applied_state(&mut s).await.unwrap()
         };
         assert_eq!(last_applied.map(|l| l.index), Some(1));
-    }
-
-    #[tokio::test]
-    async fn demoting_stale_leadership_clears_committed_without_changing_term_or_voted_for() {
-        let mut store = GenesisStorage::new_in_memory();
-        store.save_vote(&Vote::new_committed(5, 1)).await.unwrap();
-        assert!(store.read_vote().await.unwrap().unwrap().is_committed());
-
-        store.demote_stale_leadership();
-
-        let demoted = store.read_vote().await.unwrap().unwrap();
-        assert!(
-            !demoted.is_committed(),
-            "demotion must clear the committed flag"
-        );
-        assert_eq!(
-            demoted.leader_id().get_term(),
-            5,
-            "term must be unchanged — only the leadership belief is demoted"
-        );
-    }
-
-    #[tokio::test]
-    async fn demoting_stale_leadership_with_no_saved_vote_is_a_harmless_no_op() {
-        let mut store = GenesisStorage::new_in_memory();
-        store.demote_stale_leadership(); // must not panic
-        assert!(store.read_vote().await.unwrap().is_none());
     }
 
     #[test]
