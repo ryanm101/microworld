@@ -1,0 +1,14 @@
+# Builds the region-node binary and packages it into a minimal runtime
+# image. Build context is the repository root (see compose.yaml).
+FROM rust:slim AS builder
+WORKDIR /build
+COPY . .
+RUN cargo build --release -p region-node
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /data
+COPY --from=builder /build/target/release/region-node /usr/local/bin/region-node
+ENTRYPOINT ["/usr/local/bin/region-node"]

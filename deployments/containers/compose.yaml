@@ -1,0 +1,122 @@
+version: "3.8"
+
+# Six regional nodes: 5 voters (1-5) + 1 non-voting learner (6), matching
+# SPEC-infrastructure.md's consensus membership. Node 1 bootstraps the
+# cluster. Peers are addressed by Podman service-name DNS (region-node
+# resolves hostnames, not just IP literals — see region-node's hostname
+# resolution support).
+x-region-node: &region-node
+  build:
+    context: ../..
+    dockerfile: deployments/containers/Containerfile
+  networks: [genesis-net]
+
+services:
+  region-1:
+    <<: *region-node
+    hostname: region-1
+    volumes: ["region-1-data:/data"]
+    command:
+      - --node-id=1
+      - --bind=0.0.0.0:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --voters=1,2,3,4,5
+      - --learners=6
+      - --storage-dir=/data
+      - --bootstrap
+
+  region-2:
+    <<: *region-node
+    hostname: region-2
+    volumes: ["region-2-data:/data"]
+    command:
+      - --node-id=2
+      - --bind=0.0.0.0:9001
+      - --peer=1=region-1:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --voters=1,2,3,4,5
+      - --learners=6
+      - --storage-dir=/data
+
+  region-3:
+    <<: *region-node
+    hostname: region-3
+    volumes: ["region-3-data:/data"]
+    command:
+      - --node-id=3
+      - --bind=0.0.0.0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --voters=1,2,3,4,5
+      - --learners=6
+      - --storage-dir=/data
+
+  region-4:
+    <<: *region-node
+    hostname: region-4
+    volumes: ["region-4-data:/data"]
+    command:
+      - --node-id=4
+      - --bind=0.0.0.0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --voters=1,2,3,4,5
+      - --learners=6
+      - --storage-dir=/data
+
+  region-5:
+    <<: *region-node
+    hostname: region-5
+    volumes: ["region-5-data:/data"]
+    command:
+      - --node-id=5
+      - --bind=0.0.0.0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=6=region-6:9001
+      - --voters=1,2,3,4,5
+      - --learners=6
+      - --storage-dir=/data
+
+  region-6:
+    <<: *region-node
+    hostname: region-6
+    volumes: ["region-6-data:/data"]
+    command:
+      - --node-id=6
+      - --bind=0.0.0.0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --voters=1,2,3,4,5
+      - --learners=6
+      - --storage-dir=/data
+
+networks:
+  genesis-net:
+    driver: bridge
+
+volumes:
+  region-1-data: {}
+  region-2-data: {}
+  region-3-data: {}
+  region-4-data: {}
+  region-5-data: {}
+  region-6-data: {}

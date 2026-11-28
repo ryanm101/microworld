@@ -1,0 +1,6 @@
+target/
+platforms/esp32/
+.git/
+.claude/
+tasks/
+*.md
