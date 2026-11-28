@@ -8,7 +8,19 @@ build-linux:
 # ESP32 cross-compile target (build-only, no flashing). Requires the
 # Espressif Rust toolchain + ESP-IDF, see docs/decisions/esp32-toolchain.md
 # for install steps and env files this sources.
+#
+# The esp-idf-sys build script's CMake cache embeds absolute paths from
+# whichever IDF_PATH/IDF_TOOLS_PATH were active on the invocation that
+# generated it. Building this crate from different shells/environments
+# (this target's sourced ~/esp-idf vs. a bare `cargo build` elsewhere,
+# which resolves to the project-local .embuild checkout instead) leaves
+# a stale cache pointing at the other one, and CMake refuses to proceed
+# ("source does not match the source used to generate cache") — not a
+# code regression. Clearing it before every build makes this target
+# self-healing regardless of how/where ESP32 builds have been run
+# before. See docs/decisions/esp32-toolchain.md for the full history.
 build-esp32:
+	rm -rf platforms/esp32/target/xtensa-esp32s3-espidf/*/build
 	. "$$HOME/.cargo/env" && \
 	. "$$HOME/export-esp.sh" && \
 	. "$$HOME/esp-idf/export.sh" && \
