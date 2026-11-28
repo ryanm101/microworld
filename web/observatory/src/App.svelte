@@ -1,83 +1,112 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { renderWorldIndicator } from "./pixi/worldIndicator";
+  import { onMount } from 'svelte';
+  import { fetchClockHistory, fetchWorldStatus } from './lib/api';
+  import type { ApiResult, ClockHistoryEntry, WorldStatus } from './lib/types';
+  import StatusPanel from './components/StatusPanel.svelte';
+  import ClockHistoryPanel from './components/ClockHistoryPanel.svelte';
+  import WorldCanvas from './components/WorldCanvas.svelte';
 
   // Config, not hardcoded: set via .env / VITE_* at build time.
-  const apiBase = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8080";
-  const worldId = import.meta.env.VITE_WORLD_ID ?? "1";
+  const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080';
 
-  type WorldStatus = {
-    world_id: number;
-    lifecycle: string;
-  };
+  const initialWorldId = import.meta.env.VITE_WORLD_ID ?? '1';
+  let worldIdInput = $state(initialWorldId);
+  let activeWorldId = $state(initialWorldId);
 
-  let status = $state<WorldStatus | null>(null);
-  let error = $state<string | null>(null);
-  let canvasEl = $state<HTMLDivElement | null>(null);
+  let statusResult = $state<ApiResult<WorldStatus>>({ status: 'loading' });
+  let clockResult = $state<ApiResult<ClockHistoryEntry[]>>({ status: 'loading' });
 
-  async function loadStatus() {
-    try {
-      const res = await fetch(`${apiBase}/worlds/${worldId}/status`);
-      if (!res.ok) {
-        error = `status request failed: HTTP ${res.status}`;
-        return;
-      }
-      status = await res.json();
-      error = null;
-    } catch (e) {
-      error = `status request failed: ${e}`;
-    }
+  let lifecycle = $derived(statusResult.status === 'ok' ? statusResult.data.lifecycle : null);
+
+  async function refresh() {
+    statusResult = { status: 'loading' };
+    clockResult = { status: 'loading' };
+    const [status, clock] = await Promise.all([
+      fetchWorldStatus(apiBase, activeWorldId),
+      fetchClockHistory(apiBase, activeWorldId),
+    ]);
+    statusResult = status;
+    clockResult = clock;
+  }
+
+  function viewWorld(event: SubmitEvent) {
+    event.preventDefault();
+    activeWorldId = worldIdInput;
+    refresh();
   }
 
   onMount(() => {
-    loadStatus();
-    const interval = setInterval(loadStatus, 2000);
+    refresh();
+    const interval = setInterval(refresh, 2000);
     return () => clearInterval(interval);
-  });
-
-  $effect(() => {
-    if (canvasEl && status) {
-      renderWorldIndicator(canvasEl, status.lifecycle);
-    }
   });
 </script>
 
 <main>
-  <h1>Genesis Observatory</h1>
-  <p class="world-id">World {worldId} — reading from {apiBase}</p>
+  <header>
+    <h1>Genesis Observatory</h1>
+    <form onsubmit={viewWorld}>
+      <label for="world-id-input">World ID</label>
+      <input id="world-id-input" type="text" bind:value={worldIdInput} inputmode="numeric" />
+      <button type="submit">View</button>
+      <button type="button" onclick={refresh}>Refresh now</button>
+    </form>
+    <p class="source">Reading world <strong>{activeWorldId}</strong> from {apiBase}</p>
+  </header>
 
-  {#if error}
-    <p class="error" data-testid="status-error">{error}</p>
-  {:else if status}
-    <p class="lifecycle" data-testid="status-lifecycle">
-      Lifecycle: <strong>{status.lifecycle}</strong>
-    </p>
-  {:else}
-    <p>Loading…</p>
-  {/if}
-
-  <div bind:this={canvasEl} class="world-canvas" data-testid="world-canvas"></div>
+  <div class="panels">
+    <StatusPanel result={statusResult} />
+    <WorldCanvas {lifecycle} />
+    <ClockHistoryPanel result={clockResult} />
+  </div>
 </main>
 
 <style>
   main {
-    font-family: system-ui, sans-serif;
-    max-width: 640px;
-    margin: 2rem auto;
-    text-align: center;
+    max-width: 960px;
+    margin: 0 auto;
+    padding: var(--space-6) var(--space-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
   }
-  .world-id {
-    color: #888;
-    font-size: 0.9rem;
+
+  header {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
   }
-  .error {
-    color: #c0392b;
+
+  form {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
   }
-  .lifecycle {
-    font-size: 1.2rem;
+
+  form label {
+    color: var(--color-text-muted);
+    font-size: 0.85rem;
   }
-  .world-canvas {
-    margin-top: 1rem;
-    display: inline-block;
+
+  #world-id-input {
+    width: 6rem;
+  }
+
+  .source {
+    color: var(--color-text-muted);
+    font-size: 0.85rem;
+  }
+
+  .panels {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: var(--space-4);
+  }
+
+  @media (max-width: 480px) {
+    .panels {
+      grid-template-columns: 1fr;
+    }
   }
 </style>

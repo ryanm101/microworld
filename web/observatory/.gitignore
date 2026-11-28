@@ -12,6 +12,7 @@ dist
 dist-ssr
 *.local
 scripts/*.png
+/smoke-test-screenshot.png
 .env
 
 # Editor directories and files
