@@ -17,14 +17,23 @@ Six bounded `0.0..=1.0` fields (`health`, `hunger`, `thirst`, `energy`,
   `Err(DeadIndividualError)` and changes nothing — there's a single
   `guard()` check at the top of every mutator, not a per-field special
   case, so this can't be forgotten for a new field later.
-- Death triggers automatically in exactly two places:
+- Death triggers automatically in two direct places:
   `adjust_health` sets `alive = false` once `health` reaches `0.0`;
   `advance_age(delta, lifespan_ticks)` sets `alive = false` once
-  `age_ticks >= lifespan_ticks`. Hunger/thirst/pain reaching their
-  extremes do **not** directly kill — only health does. Something
-  further up the stack (not yet built) is expected to translate
-  prolonged starvation/thirst/pain into health damage; this crate
-  doesn't do that translation itself.
+  `age_ticks >= lifespan_ticks`. Hunger/energy reaching their extremes
+  do **not** directly kill — only health does.
+- `metabolism::apply_metabolic_consequences(&mut state, &MetabolicConfig)`
+  is the explicit translation from sustained starvation/exhaustion into
+  health damage (and, transitively, death via `adjust_health`'s
+  existing trigger). It's a separate function the tick-loop caller
+  must invoke once per individual per tick — not something
+  `BiologicalState` does automatically on every mutation — so that
+  "how harsh is starvation" stays a tick-loop-level configuration
+  choice, not baked into the vitals struct itself. Without calling it,
+  an individual can only ever die of old age — this was a real,
+  previously-shipped gap (B5.3 discovered that no 5,000-tick
+  comparison run could produce a starvation death at all) until this
+  function existed.
 - `BiologicalState::founder(sex)` is the zero-knowledge baseline: full
   health/energy, zero hunger/thirst/pain, age zero, not pregnant, alive.
 
@@ -67,6 +76,33 @@ To make a population shorter- or longer-lived, construct a custom
 or `generate_founders_with(seed, region, count, &range)`. The plain
 `Traits::new(...)` / `generate_founders(...)` functions always use
 `LifespanRange::default()`.
+
+### `MetabolicConfig` — how harsh starvation/exhaustion are
+
+```rust
+pub struct MetabolicConfig {
+    pub starvation_hunger_threshold: f32,       // default 0.95
+    pub starvation_health_damage_per_tick: f32, // default 0.01
+    pub exhaustion_energy_threshold: f32,       // default 0.05
+    pub exhaustion_health_damage_per_tick: f32, // default 0.01
+}
+```
+
+At the defaults, an individual whose hunger sits at or above `0.95`
+loses `0.01` health per tick — fatal in 100 consecutive ticks of
+unrelieved starvation (health starts at `1.0`), independent of how it
+got to that hunger level. Exhaustion (energy at or below `0.05`) works
+identically and independently — both can apply in the same tick.
+
+To make starvation/exhaustion more or less forgiving: raise/lower the
+threshold (how close to the extreme you must be before any damage
+starts) or the damage-per-tick (how fast death follows once it does).
+To make a *comparison run* less saturated (everyone dying well before
+the run ends, or nobody ever reaching the threshold at all), the more
+effective lever is usually the tick-loop's own hunger/energy drift
+rate and tick count, not this config — see
+`applications/experiment-runner`'s calibration notes in
+`docs/experiments/survival-learning-comparison.md`.
 
 ### Not configurable (hardcoded, on purpose, for now)
 

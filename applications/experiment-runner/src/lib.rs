@@ -11,8 +11,8 @@
 //! directly, per this project's TDD standard.
 
 use biology::{
-    calculate_reward, generate_founders, BiologicalDelta, BiologicalState, LifespanRange,
-    RewardWeights, Sex, Traits,
+    apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,
+    BiologicalState, LifespanRange, MetabolicConfig, RewardWeights, Sex, Traits,
 };
 use brain_api::{Brain, Experience};
 use ecology::{ResourceKind, ResourcePool};
@@ -45,62 +45,15 @@ pub const DEFAULT_SEED_COUNT: u64 = 5;
 /// side by side, not a correctness requirement.
 pub const DEFAULT_SEED_BASE: u64 = 100;
 
+/// How fast hunger/energy drift per tick absent any action — a
+/// tick-loop-level choice (how demanding the environment is), distinct
+/// from `biology::MetabolicConfig` (what happens once hunger/energy
+/// cross a threshold, a biology-level choice). See the calibration
+/// notes in `docs/experiments/survival-learning-comparison.md` for why
+/// these specific values were chosen to avoid a floor/ceiling effect
+/// over `DEFAULT_TICKS`.
 const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
-
-/// `biology::BiologicalState` deliberately exposes only primitive
-/// adjusters (`adjust_hunger`, `adjust_health`, ...) — it does not
-/// itself couple sustained hunger/energy depletion to health damage;
-/// that composition is left to the consumer (confirmed by reading
-/// `crates/biology/src/lib.rs`: `adjust_hunger`/`adjust_energy` only
-/// clamp to `[0, 1]`, nothing in that crate ever calls
-/// `adjust_health` from them). `tests/integration`'s B5.2 capstone
-/// and `crates/biology/tests/checkpoint_b3_brain_loop.rs` both reuse
-/// this same metabolic-drift pattern without adding that coupling —
-/// meaning in all of those, death is only ever possible via old age
-/// (lifespan is tens of thousands of ticks, far beyond their 5,000-tick
-/// runs) or an explicit `adjust_health` call elsewhere. That's harmless
-/// for proving "the wiring doesn't panic," but makes a *survival*
-/// comparison between brains meaningless without it: nothing can ever
-/// die of starvation for either brain type, so there is no survival
-/// signal to compare. Adding this coupling here, scoped to this crate
-/// only, is this task's responsibility, not a retroactive change to
-/// already-closed, already-verified B2-B4 test files.
-#[derive(Debug, Clone, Copy)]
-pub struct MetabolicConsequenceConfig {
-    /// Hunger at or above this level starts damaging health each tick.
-    pub starvation_hunger_threshold: f32,
-    pub starvation_health_damage_per_tick: f32,
-    /// Energy at or below this level starts damaging health each tick.
-    pub exhaustion_energy_threshold: f32,
-    pub exhaustion_health_damage_per_tick: f32,
-}
-
-impl Default for MetabolicConsequenceConfig {
-    fn default() -> Self {
-        Self {
-            starvation_hunger_threshold: 0.95,
-            starvation_health_damage_per_tick: 0.01,
-            exhaustion_energy_threshold: 0.05,
-            exhaustion_health_damage_per_tick: 0.01,
-        }
-    }
-}
-
-fn apply_metabolic_consequences(
-    biology: &mut BiologicalState,
-    config: &MetabolicConsequenceConfig,
-) {
-    if !biology.is_alive() {
-        return;
-    }
-    if biology.hunger() >= config.starvation_hunger_threshold {
-        let _ = biology.adjust_health(-config.starvation_health_damage_per_tick);
-    }
-    if biology.is_alive() && biology.energy() <= config.exhaustion_energy_threshold {
-        let _ = biology.adjust_health(-config.exhaustion_health_damage_per_tick);
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrainKind {
@@ -233,7 +186,7 @@ fn apply_tick_biology(
     lifespan_ticks: f32,
     action: motor::ActionIntent,
     food: &mut ResourcePool,
-    metabolic_config: &MetabolicConsequenceConfig,
+    metabolic_config: &MetabolicConfig,
 ) {
     if !biology.is_alive() {
         return;
@@ -282,7 +235,7 @@ pub fn run_and_measure(
     let fertility_config = FertilityConfig::default();
     let mutation_config = MutationConfig::default();
     let lifespan_range = LifespanRange::default();
-    let metabolic_config = MetabolicConsequenceConfig::default();
+    let metabolic_config = MetabolicConfig::default();
 
     let mut regions: HashMap<RegionId, RegionRuntime> = HashMap::new();
     let mut individuals: Vec<Individual> = Vec::new();
@@ -687,58 +640,20 @@ mod tests {
     }
 
     #[test]
-    fn sustained_starvation_eventually_kills_even_with_zero_other_damage() {
-        let mut state = BiologicalState::founder(Sex::Male);
-        let config = MetabolicConsequenceConfig::default();
-        state.adjust_hunger(1.0).unwrap(); // force to the starvation threshold
-        for _ in 0..200 {
-            if !state.is_alive() {
-                break;
-            }
-            apply_metabolic_consequences(&mut state, &config);
-        }
+    fn a_full_run_with_metabolic_consequences_active_actually_produces_starvation_deaths() {
+        // The mechanic itself is unit-tested at its source
+        // (crates/biology/src/metabolism.rs). What this crate needs to
+        // confirm is that its own tick loop actually calls it: a full
+        // DEFAULT_TICKS run should produce at least one death before
+        // reaching old age (lifespan is tens of thousands of ticks, far
+        // beyond DEFAULT_TICKS), proving starvation/exhaustion — not
+        // just aging — is a real cause of death in this wiring.
+        let metrics = run_and_measure(DEFAULT_SEED_BASE, BrainKind::Random, DEFAULT_TICKS, 2, 10);
         assert!(
-            !state.is_alive(),
-            "sustained hunger at the starvation threshold must eventually be fatal, \
-             otherwise 'survival' is unmeasurable regardless of brain quality"
+            metrics.deaths > 0,
+            "expected at least one death from starvation/exhaustion within {} ticks \
+             (old age alone would take tens of thousands of ticks)",
+            DEFAULT_TICKS
         );
-    }
-
-    #[test]
-    fn hunger_below_the_starvation_threshold_never_damages_health() {
-        let mut state = BiologicalState::founder(Sex::Male);
-        let config = MetabolicConsequenceConfig::default();
-        state
-            .adjust_hunger(config.starvation_hunger_threshold - 0.1)
-            .unwrap();
-        for _ in 0..1000 {
-            apply_metabolic_consequences(&mut state, &config);
-        }
-        assert_eq!(
-            state.health(),
-            1.0,
-            "health must be untouched below the threshold"
-        );
-        assert!(state.is_alive());
-    }
-
-    #[test]
-    fn regularly_fed_individuals_do_not_starve_over_a_full_run() {
-        // A brain that always eats should keep hunger low enough that
-        // starvation damage never triggers — proving the coupling is
-        // conditional on actually being hungry, not an unconditional
-        // health drain that would kill everyone regardless of behavior.
-        let mut state = BiologicalState::founder(Sex::Male);
-        let config = MetabolicConsequenceConfig::default();
-        for _ in 0..5_000 {
-            state.adjust_hunger(METABOLIC_HUNGER_PER_TICK).unwrap();
-            state.adjust_hunger(-0.3).unwrap(); // simulates a successful Ingest every tick
-            apply_metabolic_consequences(&mut state, &config);
-        }
-        assert!(
-            state.is_alive(),
-            "an individual that reliably eats should not starve"
-        );
-        assert_eq!(state.health(), 1.0);
     }
 }

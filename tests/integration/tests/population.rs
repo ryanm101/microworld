@@ -12,8 +12,8 @@
 //! many more seeds and a proper report.
 
 use biology::{
-    calculate_reward, generate_founders, BiologicalDelta, BiologicalState, LifespanRange,
-    RewardWeights, Sex, Traits,
+    apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,
+    BiologicalState, LifespanRange, MetabolicConfig, RewardWeights, Sex, Traits,
 };
 use brain_api::{Brain, BrainSnapshot, Experience};
 use ecology::{ResourceKind, ResourcePool};
@@ -113,6 +113,7 @@ fn apply_tick_biology(
             let _ = biology.adjust_hunger(-consumed);
         }
     }
+    apply_metabolic_consequences(biology, &MetabolicConfig::default());
     if biology.is_alive() {
         let _ = biology.advance_age(1.0, lifespan_ticks);
     }
@@ -428,9 +429,21 @@ fn tabular_sarsa_population_runs_at_full_scale_across_all_six_regions_without_pa
     let report = run_population(10, |seed| {
         Box::new(brain_tabular::TabularBrain::with_defaults(seed))
     });
+    // NOT asserting `final_population > 0`: SPEC-survival-learning.md
+    // explicitly permits populations to "stagnate, regress, migrate,
+    // collapse or become extinct" — and B5.3's scientific comparison
+    // found tabular SARSA at this scale/tick-count genuinely does drive
+    // the population to extinction in most seeds (a real, documented
+    // finding, not a wiring bug; see
+    // docs/experiments/survival-learning-comparison.md). This test's
+    // job is proving the wiring survives to completion without
+    // panicking or corrupting invariants, which `run_population`
+    // already checks every tick — extinction is a valid value for
+    // `final_population` to take, not a failure of this test.
     assert!(
-        report.final_population > 0,
-        "the entire population should not have gone extinct in this seeded run"
+        report.deaths > 0,
+        "over {TICKS} ticks, at least one death should occur (old age alone would take tens of \
+         thousands of ticks, so this also confirms starvation/exhaustion consequences are wired)"
     );
     assert!(
         report.migrations > 0,

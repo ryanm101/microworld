@@ -12,7 +12,8 @@
 //! statistical reporting across seeds).
 
 use biology::{
-    calculate_reward, generate_founders, BiologicalDelta, BiologicalState, RewardWeights,
+    apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,
+    BiologicalState, MetabolicConfig, RewardWeights,
 };
 use brain_api::{Brain, Experience};
 use ecology::ResourcePool;
@@ -53,6 +54,8 @@ fn apply_tick(
         }
     }
     food.regenerate();
+
+    apply_metabolic_consequences(biology, &MetabolicConfig::default());
 
     if biology.is_alive() {
         let _ = biology.advance_age(1.0, lifespan_ticks);
