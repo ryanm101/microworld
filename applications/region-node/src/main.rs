@@ -76,6 +76,8 @@ struct Args {
     learners: Vec<u64>,
     storage_dir: String,
     bootstrap: bool,
+    checkpoint_path: Option<String>,
+    manifest_path: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -86,6 +88,8 @@ fn parse_args() -> Args {
     let mut learners = Vec::new();
     let mut storage_dir = None;
     let mut bootstrap = false;
+    let mut checkpoint_path = None;
+    let mut manifest_path = None;
 
     for arg in std::env::args().skip(1) {
         if arg == "--bootstrap" {
@@ -96,6 +100,10 @@ fn parse_args() -> Args {
             bind = Some(v.parse().expect("--bind must be HOST:PORT"));
         } else if let Some(v) = arg.strip_prefix("--storage-dir=") {
             storage_dir = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--checkpoint=") {
+            checkpoint_path = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--manifest=") {
+            manifest_path = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--peer=") {
             let (id, addr) = v.split_once('=').expect("--peer must be ID=HOST:PORT");
             peers.push((id.parse().expect("peer id must be a u64"), addr.to_string()));
@@ -118,6 +126,59 @@ fn parse_args() -> Args {
         learners,
         storage_dir: storage_dir.expect("--storage-dir is required"),
         bootstrap,
+        checkpoint_path,
+        manifest_path,
+    }
+}
+
+/// Real Success Criterion 8 ("nodes verify tick against the manifest on
+/// restart"): if a checkpoint file is present at `--checkpoint=`, verify
+/// it against the manifest at `--manifest=` (if that's also available)
+/// before this node is allowed to proceed. A positive disagreement
+/// (wrong tick, wrong checkpoint, corrupt bytes) is fatal — this
+/// deliberately panics rather than silently continuing, matching every
+/// other fail-loudly startup check in this binary. A missing checkpoint
+/// (fresh node) or missing manifest (not co-located) are both legitimate
+/// and simply logged.
+fn verify_local_checkpoint_or_die(
+    node_id: u64,
+    checkpoint_path: &Option<String>,
+    manifest_path: &Option<String>,
+) {
+    let checkpoint_bytes = checkpoint_path.as_ref().map(|p| {
+        std::fs::read(p).unwrap_or_else(|e| panic!("failed to read checkpoint at {p}: {e}"))
+    });
+    let manifest = manifest_path.as_ref().map(|p| {
+        let bytes =
+            std::fs::read(p).unwrap_or_else(|e| panic!("failed to read manifest at {p}: {e}"));
+        postcard::from_bytes::<persistence::GlobalManifest>(&bytes)
+            .unwrap_or_else(|e| panic!("failed to decode manifest at {p}: {e}"))
+    });
+
+    match world_clock::checkpoint::verify_local_checkpoint_on_startup(
+        node_id,
+        checkpoint_bytes.as_deref(),
+        manifest.as_ref(),
+    ) {
+        Ok(world_clock::checkpoint::StartupCheckpointVerification::Fresh) => {
+            println!("region-node {node_id}: no local checkpoint found, starting fresh");
+        }
+        Ok(world_clock::checkpoint::StartupCheckpointVerification::Verified { tick }) => {
+            println!(
+                "region-node {node_id}: local checkpoint verified against manifest at tick {tick}"
+            );
+        }
+        Ok(world_clock::checkpoint::StartupCheckpointVerification::Unverifiable) => {
+            println!(
+                "region-node {node_id}: local checkpoint present but no manifest available to verify it against — proceeding unverified"
+            );
+        }
+        Err(e) => {
+            panic!(
+                "region-node {node_id}: local checkpoint disagrees with the manifest, refusing \
+                 to start: {e}"
+            );
+        }
     }
 }
 
@@ -125,6 +186,8 @@ fn parse_args() -> Args {
 async fn main() {
     let args = parse_args();
     let node_id = NodeId::new(args.node_id);
+
+    verify_local_checkpoint_or_die(args.node_id, &args.checkpoint_path, &args.manifest_path);
 
     let mut udp = UdpTransport::bind(args.bind).expect("failed to bind UDP socket");
     for (peer_id, addr_spec) in &args.peers {
@@ -338,5 +401,79 @@ mod tests {
             "this-host-does-not-exist.invalid:9001",
             Duration::from_millis(100),
         );
+    }
+
+    // verify_local_checkpoint_or_die, exercised against real files on
+    // disk — this is the actual production startup path, not a mock.
+
+    use super::verify_local_checkpoint_or_die;
+    use persistence::{Checkpoint, GlobalManifest, RegionCheckpointRef};
+
+    fn write_checkpoint_and_manifest(
+        dir: &tempfile::TempDir,
+        name_suffix: &str,
+        region_id: u64,
+        tick: u64,
+    ) -> (String, String) {
+        let checkpoint = Checkpoint::new(
+            identifiers::CheckpointId::new(region_id),
+            identifiers::WorldId::new(1),
+            tick,
+            vec![4, 5, 6],
+        );
+        let checkpoint_path = dir.path().join(format!("checkpoint-{name_suffix}.bin"));
+        std::fs::write(&checkpoint_path, checkpoint.to_bytes()).unwrap();
+
+        let mut manifest = GlobalManifest::new(
+            identifiers::WorldId::new(1),
+            tick,
+            [region_id].into_iter().collect(),
+        );
+        manifest.record(
+            region_id,
+            RegionCheckpointRef {
+                checkpoint_id: checkpoint.checkpoint_id,
+                checksum: 0,
+            },
+        );
+        let manifest_path = dir.path().join(format!("manifest-{name_suffix}.bin"));
+        std::fs::write(&manifest_path, postcard::to_allocvec(&manifest).unwrap()).unwrap();
+
+        (
+            checkpoint_path.to_str().unwrap().to_string(),
+            manifest_path.to_str().unwrap().to_string(),
+        )
+    }
+
+    #[test]
+    fn a_node_with_no_checkpoint_or_manifest_paths_starts_fine() {
+        // Neither flag was passed — a genuinely fresh node. Must not panic.
+        verify_local_checkpoint_or_die(1, &None, &None);
+    }
+
+    #[test]
+    fn a_matching_checkpoint_and_manifest_on_real_disk_files_verifies_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (checkpoint_path, manifest_path) = write_checkpoint_and_manifest(&dir, "a", 3, 9);
+        verify_local_checkpoint_or_die(3, &Some(checkpoint_path), &Some(manifest_path));
+    }
+
+    #[test]
+    #[should_panic(expected = "disagrees with the manifest")]
+    fn a_checkpoint_disagreeing_with_the_manifest_panics_instead_of_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        // Checkpoint recorded at tick 5, but pair it with a manifest for
+        // a *different* tick (10) for the same region — simulating a
+        // node that loaded a stale backup relative to the cluster's
+        // manifest.
+        let (checkpoint_path, _) = write_checkpoint_and_manifest(&dir, "stale", 3, 5);
+        let (_, manifest_path) = write_checkpoint_and_manifest(&dir, "current", 3, 10);
+        verify_local_checkpoint_or_die(3, &Some(checkpoint_path), &Some(manifest_path));
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to read checkpoint")]
+    fn a_checkpoint_path_that_does_not_exist_panics_rather_than_silently_starting_fresh() {
+        verify_local_checkpoint_or_die(1, &Some("/nonexistent/checkpoint.bin".to_string()), &None);
     }
 }
