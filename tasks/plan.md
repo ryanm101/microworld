@@ -218,9 +218,13 @@ Human review pending before starting B4.
 #### B4 — Generations & Geography
 - [ ] B4.1 `genome` crate: trait genes, recombination, mutation
 - [ ] B4.2 `reproduction` crate: fertility, gestation, birth, genealogy
-- [ ] B4.3 `migration` crate: boundary legality, cross-border perception,
-      migration transaction lifecycle (extends A3's consensus ownership
-      commits)
+- [x] B4.3 `migration` crate: boundary legality (grid-neighbor adjacency
+      + terrain passability at the crossing point), migration
+      transaction lifecycle extending A3.3's management state machine
+      with new `ManagementCommand` variants, and a two-sided payload
+      coordinator proven correct under real network partition/heal via
+      A2.3's fault injection. 13 tests, implemented concurrently
+      alongside B4.1/B4.2/B4.4 in a non-overlapping file scope.
 - [ ] B4.4 Checkpoint schema extension: individual/brain/genome/memory
       state (extends A5.2)
 

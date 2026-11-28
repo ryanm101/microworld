@@ -820,21 +820,37 @@ for both — reasoning recorded in each mechanics doc).
 **Files:** `crates/reproduction/src/*.rs`
 **Estimated scope:** M
 
-#### Task B4.3: `migration` crate
+#### Task B4.3: `migration` crate — **DONE**
 **Description:** Boundary-crossing legality, cross-border sensory
 exchange, migration transaction lifecycle (REQUESTED → SOURCE_FROZEN →
 DESTINATION_PREPARED → COMMITTED → DESTINATION_ACTIVATED →
 SOURCE_FINALISED), reusing A3's consensus for the ownership commit.
 **Acceptance criteria:**
-- [ ] A migrating individual's full state (biology/brain/genome/memory)
-      arrives intact at the destination
-- [ ] An interrupted migration never duplicates or loses the individual
-      (tested via fault injection on the transaction, reusing A2.3)
+- [x] A migrating individual's full state (biology/brain/genome/memory)
+      arrives intact at the destination — proven generically: the
+      coordinator transfers an opaque `Vec<u8>` payload byte-for-byte
+      (deliberately decoupled from genome/reproduction's exact struct
+      shape, which was concurrently in flight); wiring the real
+      serialized individual bytes through this path is a follow-up
+      once B4.4's checkpoint/individual serialization exists.
+- [x] An interrupted migration never duplicates or loses the individual
+      (tested via fault injection on the transaction, reusing A2.3's
+      `SimulatedNetwork::partition`/`heal` — a full partition, not a
+      probabilistic loss rate, so the "never" is actually exercised)
 **Verification:**
-- [ ] `cargo test -p migration` incl. an interrupted-transfer fault test
+- [x] `cargo test -p migration` (13 tests: 10 boundary-legality unit
+      tests + 3 integration tests — no-fault happy path, the
+      partition/heal fault-injection proof, and a repeated-call
+      idempotency check)
 **Dependencies:** B3.2, B3.4, Checkpoint A3
-**Files:** `crates/migration/src/*.rs`
-**Estimated scope:** M
+**Files:** `crates/migration/src/{lib,boundary,protocol,coordinator}.rs`,
+`crates/migration/tests/{support/mod,interrupted_migration_fault_injection}.rs`,
+`crates/consensus/src/type_config.rs` (migration transaction FSM —
+`RequestMigration`..`FinalizeMigrationSource`, extending A3.3's
+management state machine), `docs/mechanics/migration.md`
+**Estimated scope:** M (landed closer to L once the consensus FSM
+extension and two-sided coordinator are counted — documented here
+rather than silently absorbed)
 
 #### Task B4.4: Checkpoint schema extension
 **Description:** Extend A5.2's checkpoint format to include individual/

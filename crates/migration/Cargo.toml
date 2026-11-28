@@ -4,3 +4,17 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+consensus = { path = "../consensus" }
+identifiers = { path = "../identifiers" }
+geography = { path = "../geography" }
+motor = { path = "../motor" }
+transport = { path = "../transport" }
+platform-api = { path = "../platform-api" }
+openraft = { version = "0.9", features = ["serde"] }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+protocol = { path = "../protocol" }
+postcard.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
