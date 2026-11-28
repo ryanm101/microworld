@@ -89,16 +89,33 @@ malformed payloads are rejected before publish, not silently sent;
 **Checkpoint W3 (done):** 10 unit + 5 real-container-backed integration
 tests passing. Human review pending before starting W4.
 
-### W4 — Frontend (Svelte/PixiJS)
-- [ ] W4.1 World/regional/individual/cognitive views
-- [ ] W4.2 Historical replay UI
+### W4 — Frontend (Svelte 5 + TS + Vite + PixiJS)
+- [x] W4.1 First real slice (done): one page, real fetch, real PixiJS
+      render, verified in a real headless browser against a real
+      running stack — not just "it builds". Found and fixed a real
+      CORS gap in `observatory-api` along the way.
+- [ ] W4.2 World/regional/individual/cognitive views (full set)
+- [ ] W4.3 Historical replay UI (consumes W5's endpoint)
 
-### W5 — Historical replay correctness
-- [ ] W5.1 Reconstruct observational state from daily full + hourly
-      incremental snapshots without mutating the live world
+### W5 — Historical replay correctness — done
+- [x] W5.1 Read-only checkpoint replay: `persistence::load_checkpoint_readonly`
+      (read-only by construction, non-mutation proven under both
+      repeated-read and concurrent-live-progression scenarios) + a new
+      `GET /worlds/:id/replay/:region_id/:tick` endpoint on
+      `observatory-api`, path-traversal-safe by parsing ids as `u64`
+      before any path is built. Scope limit, documented: reads from an
+      operator-configured local directory — no archive-upload pipeline
+      exists yet to get *historical* (as opposed to just-produced)
+      checkpoints into it.
 
-**Checkpoint W5 (= spec done):** SPEC-web-observatory.md's 5 Success
-Criteria all pass.
+**Checkpoint W5 (= historical replay done, not spec done):**
+SPEC-web-observatory.md's 5 Success Criteria: 3 pass outright (replay
+non-mutation, observatory failure doesn't stop simulation, admin auth
+separation), 1 partial (live telemetry rendering — one data point, not
+the full view set), 1 conditionally addressed (dead individuals
+inspectable via replay — true once historical checkpoints reach the
+configured directory, which requires a not-yet-built archival step).
+Full spec completion needs W4.2/W4.3.
 
 ## Risks
 

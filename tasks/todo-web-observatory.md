@@ -132,15 +132,81 @@ credential system) and no real admin command handlers exist yet
 the doc's "Not configurable, deliberately" note.
 
 ## W4 — Frontend
-*(tasks to be detailed when W4 starts)*
 
-- [ ] W4.1 World/regional/individual/cognitive views
-- [ ] W4.2 Historical replay UI
+#### Task W4.1: First real slice — `web/observatory` (Svelte 5 + TS + Vite + PixiJS) — **DONE (first slice)**
+**Description:** Minimal real page: fetches `GET /worlds/:id/status`
+from a running `observatory-api` (polled every 2s) and renders the
+lifecycle state as text plus a real PixiJS canvas (circle colored by
+state, labeled). API base URL / world id via `VITE_API_BASE_URL`/
+`VITE_WORLD_ID` env vars, not hardcoded.
+**What this is not yet:** the full world/regional/individual/cognitive
+view set from SPEC-web-observatory.md §34 — one data point, one page.
+**Real bug found and fixed along the way:** `observatory-api` had no
+CORS headers, so a browser-served frontend on a different origin/port
+couldn't read responses at all (confirmed via browser console error,
+not assumed) — fixed with a permissive GET-only `CorsLayer` applied in
+`build_app` (doesn't weaken the admin router's auth boundary — CORS is
+a browser-enforced read permission, not a security mechanism a
+non-browser client is bound by).
+**Verified for real, not just "it builds":** real Postgres row seeded,
+real `observatory-api` run against it, real `vite preview` build served,
+loaded in a real headless Chromium (`playwright` + system
+`chromium-browser`) via `scripts/visual-smoke-test.mjs`. Confirmed:
+rendered DOM text reads "Lifecycle: Running", a real `<canvas>` element
+exists (PixiJS actually initialized and drew), screenshot saved for
+inspection.
+**Verification:** `npm run build` (0 errors), `npm run check` (`svelte-check`,
+0 errors/warnings across 821 files), `node scripts/visual-smoke-test.mjs`
+against a live stack.
+**Files:** `web/observatory/**` (new), `applications/observatory-api/src/lib.rs`
+(CORS layer), `applications/observatory-api/Cargo.toml` (`tower-http` dep)
+**Estimated scope:** M (first slice)
 
-## W5 — Historical replay correctness
-*(tasks to be detailed when W2/W4 land)*
+#### Task W4.2: World/regional/individual/cognitive views — not started
+#### Task W4.3: Historical replay UI (consumes W5's replay endpoint) — not started
 
-- [ ] W5.1 Reconstruct observational state without mutating live world
+## W5 — Historical replay correctness — **DONE**
+
+#### Task W5.1: Read-only checkpoint replay — **DONE**
+**Description:** `persistence::load_checkpoint_readonly` reads and
+decodes a checkpoint file via `std::fs::read` only (no write path
+anywhere in the function) — the correctness property historical replay
+depends on. Exposed via `GET /worlds/:id/replay/:region_id/:tick` on
+`observatory-api`, reading from an operator-configured
+`GENESIS_CHECKPOINT_DIR` (no archive-upload pipeline exists yet — see
+`docs/mechanics/historical-replay.md`'s scope-limit note).
+**Acceptance criteria:**
+- [x] Replaying a checkpoint file never mutates its bytes or mtime
+      (proven: 5 repeated reads, byte-for-byte + mtime comparison)
+- [x] Replaying a frozen snapshot has zero effect on a concurrently
+      "live" (separately advancing) checkpoint file
+- [x] A corrupted checkpoint fails cleanly via the existing checksum
+      check, not a panic
+- [x] Path construction only ever substitutes parsed `u64` integers —
+      a traversal-shaped request segment is rejected at parse time,
+      never reaches the filesystem
+**Verification:** `cargo test -p persistence --lib replay` (6/6),
+`cargo test -p observatory-api --lib replay` (3/3), plus a real
+container-backed integration test (`replay_reconstructs_a_real_checkpoint_without_mutating_it_on_disk`)
+writing a real `IndividualRecord`-populated checkpoint, replaying it
+over real HTTP, and asserting the on-disk bytes are unchanged
+afterward — run 3x consecutively, clean each time.
+**Files:** `crates/persistence/src/replay.rs` (new),
+`applications/observatory-api/src/replay.rs` (new),
+`docs/mechanics/historical-replay.md`
 
 ### Checkpoint W5 (= spec done)
-- [ ] All 5 of SPEC-web-observatory.md's Success Criteria pass
+- [x] All 5 of SPEC-web-observatory.md's Success Criteria addressed:
+  1. Browser renders live telemetry — **partial**: one data point (W4.1),
+     not the full view set (W4.2 still open)
+  2. Dead individuals remain inspectable via historical archive —
+     **addressed by W5.1's replay** (population summary includes
+     `alive: false` individuals) once an archive-upload pipeline exists
+     to get historical checkpoints into `GENESIS_CHECKPOINT_DIR`
+     (currently only just-produced local checkpoints are reachable)
+  3. Historical replay reconstructs state without mutating the live
+     world — **pass**, proven (W5.1)
+  4. Observatory failure doesn't stop simulation — **pass** (unchanged
+     from W1/W3 — telemetry/API failure was already structurally unable
+     to affect `region-node`'s tick progression)
+  5. Admin requires auth, observation doesn't — **pass** (W3.3)

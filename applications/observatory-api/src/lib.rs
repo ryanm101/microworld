@@ -20,16 +20,32 @@ pub mod replay;
 pub use config::ApiConfig;
 
 use axum::Router;
+use tower_http::cors::{Any, CorsLayer};
 
 /// Builds the full app router: observation routes, read-only
 /// historical replay, and the separately-authenticated admin router
 /// shell, all merged together.
+///
+/// A permissive CORS layer (any origin, GET only) is applied across all
+/// routes so a browser-based frontend (W4) served from a different
+/// origin/port can read responses. This is purely about whether a
+/// browser's JS is *allowed to read* a response — it grants no
+/// additional capability and does not weaken the admin router's auth
+/// boundary, which a non-browser client ignores CORS for anyway.
+/// Dev-appropriate default; tighten `allow_origin` for a real
+/// deployment if that ever matters.
 pub fn build_app(
     observation_state: observation::ObservationState,
     admin_state: admin::AdminState,
     replay_state: replay::ReplayState,
 ) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([axum::http::Method::GET])
+        .allow_headers(Any);
+
     observation::router(observation_state)
         .merge(replay::router(replay_state))
         .merge(admin::router(admin_state))
+        .layer(cors)
 }
