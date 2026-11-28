@@ -25,7 +25,7 @@ impl Default for SpatialMemoryConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Place {
     location: Location,
     salience: f32,
@@ -34,7 +34,7 @@ struct Place {
 
 /// Bounded set of remembered locations. Same deterministic
 /// weakest-first eviction policy as `AssociativeMemory`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SpatialMemory {
     config: SpatialMemoryConfig,
     entries: Vec<Place>,
@@ -185,5 +185,17 @@ mod tests {
     fn recalling_an_unknown_location_returns_none() {
         let mem = SpatialMemory::new(SpatialMemoryConfig::default());
         assert_eq!(mem.recall((42, 42)), None);
+    }
+
+    #[test]
+    fn a_populated_memory_round_trips_through_serialization_with_recall_intact() {
+        let mut mem = SpatialMemory::new(SpatialMemoryConfig::default());
+        mem.remember((1, 1), 0.5, 0);
+        mem.remember((2, 2), 0.3, 1);
+        let bytes = postcard::to_allocvec(&mem).unwrap();
+        let decoded: SpatialMemory = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert!(decoded.recall((1, 1)).is_some());
+        assert!(decoded.recall((2, 2)).is_some());
     }
 }

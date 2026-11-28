@@ -33,7 +33,7 @@ impl Default for AssociativeMemoryConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Association {
     signature: SensorySignature,
     outcome: f32,
@@ -45,7 +45,7 @@ struct Association {
 /// `capacity`; beyond that, the weakest existing association is
 /// evicted to make room — deterministically (lowest `strength`, ties
 /// broken by oldest `last_used_tick`, then lowest insertion index).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AssociativeMemory {
     config: AssociativeMemoryConfig,
     entries: Vec<Association>,
@@ -240,5 +240,17 @@ mod tests {
     fn predicting_an_unlearned_signature_returns_none() {
         let mem = AssociativeMemory::new(AssociativeMemoryConfig::default());
         assert_eq!(mem.predict(&signature(99.0)), None);
+    }
+
+    #[test]
+    fn a_populated_memory_round_trips_through_serialization_with_predictions_intact() {
+        let mut mem = AssociativeMemory::new(AssociativeMemoryConfig::default());
+        mem.observe(signature(1.0), 0.5, 0);
+        mem.observe(signature(2.0), 0.9, 1);
+        let bytes = postcard::to_allocvec(&mem).unwrap();
+        let decoded: AssociativeMemory = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded.predict(&signature(1.0)), Some(0.5));
+        assert_eq!(decoded.predict(&signature(2.0)), Some(0.9));
     }
 }

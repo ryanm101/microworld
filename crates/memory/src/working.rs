@@ -18,7 +18,7 @@ impl Default for WorkingMemoryConfig {
 
 /// Bounded FIFO buffer. Pushing past capacity evicts the oldest entry —
 /// deterministic, not a random or LRU policy.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkingMemory<T> {
     capacity: usize,
     entries: VecDeque<T>,
@@ -103,5 +103,16 @@ mod tests {
     #[should_panic(expected = "capacity must be positive")]
     fn zero_capacity_is_rejected_rather_than_silently_discarding_everything() {
         let _ = WorkingMemory::<i32>::new(WorkingMemoryConfig { capacity: 0 });
+    }
+
+    #[test]
+    fn a_populated_memory_round_trips_through_serialization_in_order() {
+        let mut mem = WorkingMemory::new(WorkingMemoryConfig { capacity: 3 });
+        mem.push(1);
+        mem.push(2);
+        mem.push(3);
+        let bytes = postcard::to_allocvec(&mem).unwrap();
+        let decoded: WorkingMemory<i32> = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
     }
 }
