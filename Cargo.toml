@@ -8,6 +8,7 @@ members = [
     "crates/world-clock",
     "crates/persistence",
     "crates/platform-api",
+    "platforms/linux",
 ]
 # platforms/esp32 is intentionally excluded: it needs its own toolchain
 # (the `esp` Xtensa channel), target, and linker, pinned via its own

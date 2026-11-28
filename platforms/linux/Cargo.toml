@@ -1,0 +1,12 @@
+[package]
+name = "platforms-linux"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+identifiers = { path = "../../crates/identifiers" }
+platform-api = { path = "../../crates/platform-api" }
+
+[dev-dependencies]
+protocol = { path = "../../crates/protocol" }
+postcard.workspace = true

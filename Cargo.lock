@@ -101,6 +101,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "platforms-linux"
+version = "0.1.0"
+dependencies = [
+ "identifiers",
+ "platform-api",
+ "postcard",
+ "protocol",
+]
+
+[[package]]
 name = "postcard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

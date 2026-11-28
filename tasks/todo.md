@@ -95,12 +95,16 @@ and its error type, per `SPEC-infrastructure.md` §platform-api.
 **Files:** `crates/platform-api/src/transport.rs`
 **Estimated scope:** S
 
-#### Task A2.2: Linux UDP transport
+#### Task A2.2: Linux UDP transport — **DONE**
 **Description:** `Transport` impl over UDP sockets for `platforms/linux`.
 **Acceptance criteria:**
-- [ ] Two UDP transports on localhost exchange an `Envelope` round-trip
+- [x] Two UDP transports on localhost exchange an `Envelope` round-trip
 **Verification:**
-- [ ] `cargo test -p platforms-linux -- transport`
+- [x] `cargo test -p platforms-linux -- transport` (5 passing: raw
+      round-trip, real `Envelope` round-trip, and 3 negative cases —
+      unregistered destination rejected, oversized packet rejected,
+      datagram from an unregistered sender dropped without corrupting
+      subsequent receives)
 **Dependencies:** A2.1, A1.3
 **Files:** `platforms/linux/src/transport.rs`
 **Estimated scope:** M
