@@ -1,5 +1,6 @@
 /target
 platforms/esp32/target
+platforms/esp32/.embuild
 **/*.rs.bk
 .vscode/
 .claude/
