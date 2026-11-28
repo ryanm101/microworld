@@ -5,4 +5,6 @@ version.workspace = true
 
 [dependencies]
 identifiers = { path = "../identifiers" }
+biology = { path = "../biology" }
 serde = { workspace = true }
+thiserror = { workspace = true }
