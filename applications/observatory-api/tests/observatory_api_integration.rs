@@ -426,3 +426,93 @@ async fn replay_reconstructs_a_real_checkpoint_without_mutating_it_on_disk() {
         .unwrap();
     assert_eq!(missing.status(), 404);
 }
+
+#[tokio::test]
+async fn individual_detail_returns_real_data_and_404s_for_an_unknown_individual_without_mutating_the_checkpoint(
+) {
+    if std::env::var("GENESIS_OBSERVABILITY_INTEGRATION").as_deref() != Ok("1") {
+        eprintln!(
+            "skipping: set GENESIS_OBSERVABILITY_INTEGRATION=1 after `make observability-up`"
+        );
+        return;
+    }
+    use brain_api::Brain;
+    use identifiers::{CheckpointId, IndividualId, RegionId, WorldId};
+
+    let (base_url, _config, world_id, checkpoint_dir) = start_test_server().await;
+
+    let region_id = 4u64;
+    let tick = 88u64;
+    let region_dir = checkpoint_dir
+        .path()
+        .join(format!("world-{world_id}"))
+        .join(format!("region-{region_id}"));
+    std::fs::create_dir_all(&region_dir).unwrap();
+    let checkpoint_path = region_dir.join(format!("tick-{tick}.bin"));
+
+    let mut with_genealogy = persistence::IndividualRecord {
+        id: IndividualId::new(42),
+        region: RegionId::new(region_id),
+        traits: biology::Traits::new(0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 12_000.0, 0.6),
+        biology: biology::BiologicalState::founder(biology::Sex::Male),
+        genealogy: None,
+        brain: brain_tabular::TabularBrain::new(0, Default::default()).snapshot(),
+        associative_memory: memory::AssociativeMemory::new(Default::default()),
+        spatial_memory: memory::SpatialMemory::new(Default::default()),
+    };
+    with_genealogy.genealogy = Some(reproduction::Genealogy {
+        individual: IndividualId::new(42),
+        parent_a: IndividualId::new(1),
+        parent_b: IndividualId::new(2),
+        generation: 1,
+    });
+    let checkpoint = persistence::Checkpoint::new_with_population(
+        CheckpointId::new(43),
+        WorldId::new(world_id),
+        tick,
+        vec![4, 5, 6],
+        vec![with_genealogy],
+    );
+    let bytes_before = checkpoint.to_bytes();
+    std::fs::write(&checkpoint_path, &bytes_before).unwrap();
+
+    let http = reqwest::Client::new();
+
+    // Real match: full detail comes back, including the genealogy this
+    // individual actually has.
+    let resp = http
+        .get(format!(
+            "{base_url}/worlds/{world_id}/replay/{region_id}/{tick}/individuals/42"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["id"], 42);
+    assert_eq!(body["region"], region_id);
+    assert_eq!(body["sex"], "male");
+    assert_eq!(body["generation"], 1);
+    assert_eq!(body["parent_a"], 1);
+    assert_eq!(body["parent_b"], 2);
+    assert!(body["brain_architecture"].is_string());
+
+    // Negative case: an individual id that doesn't exist at this
+    // tick/region is a clean 404 in the established error shape, not a
+    // panic or an empty 200.
+    let missing = http
+        .get(format!(
+            "{base_url}/worlds/{world_id}/replay/{region_id}/{tick}/individuals/999"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    let missing_body: serde_json::Value = missing.json().await.unwrap();
+    assert_eq!(missing_body["error"]["code"], "NOT_FOUND");
+
+    // The whole point of replay: reading individual detail over HTTP
+    // must not have touched the checkpoint file on disk at all.
+    let bytes_after = std::fs::read(&checkpoint_path).unwrap();
+    assert_eq!(bytes_before, bytes_after);
+}

@@ -50,6 +50,92 @@ pub struct ReplaySnapshot {
     pub population: Option<Vec<IndividualSummary>>,
 }
 
+/// Full detail for one individual at a replayed tick — everything a
+/// checkpoint actually captures, reshaped for display. Memory contents
+/// are deliberately omitted (not useful to render as-is; a future pass
+/// can add a summarized view if that's ever wanted).
+#[derive(Debug, Serialize)]
+pub struct IndividualDetail {
+    pub id: u64,
+    pub region: u64,
+    pub alive: bool,
+    pub sex: &'static str,
+    pub age_ticks: f32,
+    pub health: f32,
+    pub hunger: f32,
+    pub thirst: f32,
+    pub energy: f32,
+    pub temperature: f32,
+    pub pain: f32,
+    pub carried_resources: f32,
+    pub traits: TraitSummary,
+    pub brain_architecture: String,
+    pub generation: u32,
+    pub parent_a: Option<u64>,
+    pub parent_b: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TraitSummary {
+    pub strength: f32,
+    pub endurance: f32,
+    pub movement_speed: f32,
+    pub sensory_acuity: f32,
+    pub curiosity: f32,
+    pub aggression: f32,
+    pub sociability: f32,
+    pub risk_tolerance: f32,
+    pub metabolic_efficiency: f32,
+    pub lifespan_ticks: f32,
+    pub fertility: f32,
+}
+
+/// Pure lookup, unit-testable without any HTTP/filesystem scaffolding:
+/// finds the individual with the given id in a decoded population, or
+/// `None` if the tick/region has no such individual.
+fn find_individual(
+    population: &[persistence::IndividualRecord],
+    individual_id: u64,
+) -> Option<IndividualDetail> {
+    population
+        .iter()
+        .find(|record| record.id.value() == individual_id)
+        .map(|record| IndividualDetail {
+            id: record.id.value(),
+            region: record.region.value(),
+            alive: record.biology.is_alive(),
+            sex: match record.biology.sex() {
+                biology::Sex::Male => "male",
+                biology::Sex::Female => "female",
+            },
+            age_ticks: record.biology.age_ticks(),
+            health: record.biology.health(),
+            hunger: record.biology.hunger(),
+            thirst: record.biology.thirst(),
+            energy: record.biology.energy(),
+            temperature: record.biology.temperature(),
+            pain: record.biology.pain(),
+            carried_resources: record.biology.carried_resources(),
+            traits: TraitSummary {
+                strength: record.traits.strength,
+                endurance: record.traits.endurance,
+                movement_speed: record.traits.movement_speed,
+                sensory_acuity: record.traits.sensory_acuity,
+                curiosity: record.traits.curiosity,
+                aggression: record.traits.aggression,
+                sociability: record.traits.sociability,
+                risk_tolerance: record.traits.risk_tolerance,
+                metabolic_efficiency: record.traits.metabolic_efficiency,
+                lifespan_ticks: record.traits.lifespan_ticks,
+                fertility: record.traits.fertility,
+            },
+            brain_architecture: format!("{:?}", record.brain.architecture),
+            generation: record.genealogy.as_ref().map(|g| g.generation).unwrap_or(0),
+            parent_a: record.genealogy.as_ref().map(|g| g.parent_a.value()),
+            parent_b: record.genealogy.as_ref().map(|g| g.parent_b.value()),
+        })
+}
+
 fn checkpoint_path(
     checkpoint_dir: &std::path::Path,
     world_id: u64,
@@ -104,11 +190,47 @@ async fn get_replay_snapshot(
     }))
 }
 
+async fn get_individual_detail(
+    Path((world_id_raw, region_id_raw, tick_raw, individual_id_raw)): Path<(
+        String,
+        String,
+        String,
+        String,
+    )>,
+    State(state): State<ReplayState>,
+) -> Result<Json<IndividualDetail>, ApiError> {
+    let world_id = parse_u64(&world_id_raw, "world_id")?;
+    let region_id = parse_u64(&region_id_raw, "region_id")?;
+    let tick = parse_u64(&tick_raw, "tick")?;
+    let individual_id = parse_u64(&individual_id_raw, "individual_id")?;
+
+    let path = checkpoint_path(&state.checkpoint_dir, world_id, region_id, tick);
+    let checkpoint =
+        persistence::load_checkpoint_readonly(&path).map_err(|_| ApiError::NotFound {
+            resource: "checkpoint",
+        })?;
+    let payload = checkpoint
+        .decode_population()
+        .map_err(|_| ApiError::NotFound {
+            resource: "individual",
+        })?;
+
+    find_individual(&payload.population, individual_id)
+        .map(Json)
+        .ok_or(ApiError::NotFound {
+            resource: "individual",
+        })
+}
+
 pub fn router(state: ReplayState) -> Router {
     Router::new()
         .route(
             "/worlds/:world_id/replay/:region_id/:tick",
             get(get_replay_snapshot),
+        )
+        .route(
+            "/worlds/:world_id/replay/:region_id/:tick/individuals/:individual_id",
+            get(get_individual_detail),
         )
         .with_state(state)
 }
@@ -139,5 +261,63 @@ mod tests {
     #[test]
     fn parse_u64_accepts_a_valid_integer() {
         assert_eq!(parse_u64("42", "tick").unwrap(), 42);
+    }
+
+    fn sample_individual(id: u64) -> persistence::IndividualRecord {
+        use brain_api::Brain;
+        persistence::IndividualRecord {
+            id: identifiers::IndividualId::new(id),
+            region: identifiers::RegionId::new(7),
+            traits: biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 9_000.0, 0.5),
+            biology: biology::BiologicalState::founder(biology::Sex::Female),
+            genealogy: None,
+            brain: brain_tabular::TabularBrain::new(0, Default::default()).snapshot(),
+            associative_memory: memory::AssociativeMemory::new(Default::default()),
+            spatial_memory: memory::SpatialMemory::new(Default::default()),
+        }
+    }
+
+    #[test]
+    fn find_individual_returns_detail_for_a_real_match() {
+        let population = vec![sample_individual(1), sample_individual(2)];
+        let detail = find_individual(&population, 2).expect("individual 2 must be found");
+        assert_eq!(detail.id, 2);
+        assert_eq!(detail.region, 7);
+        assert_eq!(detail.sex, "female");
+        assert!(detail.alive);
+    }
+
+    #[test]
+    fn find_individual_returns_none_for_an_id_not_present_at_this_tick() {
+        // The negative case: an individual that doesn't exist in this
+        // population must be a clean `None`, not a panic or a wrong
+        // match — this is what the handler turns into a 404.
+        let population = vec![sample_individual(1), sample_individual(2)];
+        assert!(find_individual(&population, 999).is_none());
+    }
+
+    #[test]
+    fn find_individual_reports_genealogy_when_present() {
+        let mut individual = sample_individual(5);
+        individual.genealogy = Some(reproduction::Genealogy {
+            individual: identifiers::IndividualId::new(5),
+            parent_a: identifiers::IndividualId::new(10),
+            parent_b: identifiers::IndividualId::new(11),
+            generation: 3,
+        });
+        let population = vec![individual];
+        let detail = find_individual(&population, 5).unwrap();
+        assert_eq!(detail.generation, 3);
+        assert_eq!(detail.parent_a, Some(10));
+        assert_eq!(detail.parent_b, Some(11));
+    }
+
+    #[test]
+    fn find_individual_reports_zero_generation_and_no_parents_for_a_founder() {
+        let population = vec![sample_individual(1)];
+        let detail = find_individual(&population, 1).unwrap();
+        assert_eq!(detail.generation, 0);
+        assert_eq!(detail.parent_a, None);
+        assert_eq!(detail.parent_b, None);
     }
 }

@@ -53,6 +53,30 @@ deployment would need a separate archival step before replay against
 historical (as opposed to just-produced) checkpoints is useful; that
 step doesn't exist yet.
 
+### `GET /worlds/:world_id/replay/:region_id/:tick/individuals/:individual_id`
+
+Added for the individual-level view (W4.2/W4.3). Loads the same
+checkpoint as the endpoint above (same path-safety rule applies to the
+extra `individual_id` segment), decodes the population, and returns
+full detail for one individual — vitals (health/hunger/thirst/energy/
+temperature/pain/carried_resources), the full `Traits` set, brain
+architecture (`Debug`-formatted, e.g. `"Tabular"`), and genealogy
+(`generation`/`parent_a`/`parent_b`, all `null`/`0` for a founder). The
+lookup itself (`replay::find_individual`) is a pure function over the
+already-decoded population — unit-tested directly without any HTTP or
+filesystem scaffolding, including the "id not present at this tick"
+case, which returns `None` → the handler's `ApiError::NotFound` → a
+clean 404 in the standard error shape, not a panic or an empty 200.
+
+Memory contents (`associative_memory`/`spatial_memory`) are
+deliberately **not** included — raw Q-table/memory-entry dumps aren't
+meaningful to render as-is. A future pass could add a summarized view
+(e.g. entry counts, strongest associations) if that's ever wanted.
+
+Same non-mutation proof as the snapshot endpoint: an integration test
+reads the checkpoint file's bytes before and after the HTTP request
+and asserts they're identical.
+
 ## How to tweak this
 
 | Behavior | Where |

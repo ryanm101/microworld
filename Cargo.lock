@@ -1629,6 +1629,7 @@ dependencies = [
  "identifiers",
  "memory",
  "persistence",
+ "reproduction",
  "reqwest",
  "rumqttc",
  "serde",
