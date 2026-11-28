@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare observability-up observability-down observability-integration-test
+.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication observability-up observability-down observability-integration-test
 
 build: build-linux build-esp32
 
@@ -57,6 +57,14 @@ demo-containers:
 # to stdout only, doesn't touch the report file.
 experiment-compare:
 	cargo run -p experiment-runner --release $(if $(SEED),-- --seed $(SEED))
+
+# C4.3 communication falsifiability comparison. `make
+# experiment-communication` (no SEED): full 5-seed on-vs-randomized
+# comparison, writes docs/experiments/communication-falsifiability.md.
+# `make experiment-communication SEED=<n>`: quick single-seed spot
+# check printed to stdout only, doesn't touch the report file.
+experiment-communication:
+	cargo run -p experiment-runner --release -- --communication $(if $(SEED),--seed $(SEED))
 
 # Web-observatory (SPEC-web-observatory.md) support infra: real Mosquitto
 # + Postgres via Podman, independent of the simulation cluster (cluster-up/

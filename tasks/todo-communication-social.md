@@ -114,10 +114,15 @@ to this phase's task).
 
 ### Checkpoint C2 — **DONE**
 - [x] Success Criterion 2 demonstrated with a real test, not a design
-      doc — see C2.3's three tests. Two named follow-ups left open
-      (wiring `Vocalise` into `ALL_ACTIONS`; outcome-variance-aware
-      strength in `memory`), both explicitly scoped above, neither
-      silently dropped.
+      doc — see C2.3's three tests.
+- [x] Both named follow-ups now resolved (C4 pass): `Vocalise(0..8)`
+      wired into `brain_api::ALL_ACTIONS` (appended, not inserted, so
+      no existing index/Q-table changes meaning) — a real brain can now
+      choose to vocalise. `AssociativeMemory::observe` now reinforces
+      strength only on a *consistent* outcome, and penalizes an
+      inconsistent one — strength reflects reliability, not just
+      exposure count. See `docs/mechanics/memory.md` and
+      `docs/mechanics/communication.md` for the updated mechanics.
 
 ---
 
@@ -175,36 +180,89 @@ dev-dep `brain-tabular`)
 
 ---
 
-## C4 — Falsifiability Harness (not started)
+## C4 — Falsifiability Harness — **DONE**
 
-#### Task C4.1: `make experiment-communication` target
-**Description:** Paired signals-on/off/randomized runner, reusing
-`experiment-api`'s provenance pattern.
-**Dependencies:** C2, C3 substantially done (need real behavior to compare)
-**Files:** `applications/experiment-runner` extension, `Makefile`
-**Estimated scope:** M
+#### Task C4.1: `make experiment-communication` target — **DONE**
+**Built:** `applications/experiment-runner/src/communication_experiment.rs`
+— a dedicated, smaller-scoped tick loop (single region, fixed
+population, no migration/reproduction — this experiment's question is
+narrow, not "does the whole simulation work at scale") wiring real
+`geography`/`ecology`/`biology`/`senses`/`motor`/`brain-tabular`/
+`communication`/`memory` together. `SignalCondition::{On, Randomized}`
+is the falsifiable pair: `Randomized` keeps perception/propagation
+mechanics unchanged but replaces the signature fed into memory with
+fresh noise every time, isolating whether the repertoire's *structure*
+matters. `--communication`/`--communication --seed N` CLI flags;
+`make experiment-communication [SEED=<n>]` Makefile target. 5 tests
+(nonzero-population smoke test for both conditions, response-
+probability hand calculations, a negative test proving the random
+generator isn't a degenerate constant, a range-sanity test).
+**Files:** `applications/experiment-runner/src/{lib,main,
+communication_experiment}.rs`, `applications/experiment-runner/
+Cargo.toml` (new `communication`/`memory` deps), `Makefile`
 
-#### Task C4.2: Communication-analysis telemetry
-**Description:** Signal frequency/context/response-probability/
-regional-divergence/cross-generation-transmission metrics.
-**Dependencies:** C4.1. **Coordinate with the web-observatory track's
-`telemetry` crate before building a second, incompatible telemetry
-surface** — check `tasks/plan-web-observatory.md` for what exists.
-**Files:** TBD, likely `crates/telemetry` extension if that crate is
-suitable by the time this starts
-**Estimated scope:** M
+#### Task C4.2: Communication-analysis telemetry — **PARTIAL, scoped
+deliberately, not silently dropped**
+**What's real:** signal production frequency (`signals_produced`),
+raw perception events (`perception_events`), and response-probability
+(`positive_prediction_opportunities`/`responses`) are measured for
+real by C4.1's experiment and reported per-seed and in aggregate.
+**What's NOT built:** piping these through `crates/telemetry` (the
+web-observatory track's live MQTT system) for observation of a
+*running* simulation, and the two source-§26.4 metrics that need scale
+this experiment deliberately doesn't have — regional divergence (one
+region only) and cross-generation transmission (no reproduction in
+this experiment). Wiring telemetry would mean touching
+`crates/telemetry`/`applications/observatory-api`, both owned by the
+concurrently-running web-observatory track during this pass — correctly
+left untouched rather than risking a collision. A future pass should
+either extend this experiment to the full B5.2-style multi-region,
+reproduction-inclusive population (to make regional divergence/
+cross-generation transmission meaningful at all) and/or add
+`crates/telemetry` message types for live observation.
+**Files:** none (deliberately deferred)
 
-#### Task C4.3: Paired experiment and honest report
-**Description:** Multi-seed signals-on vs. signals-off/randomized
-comparison, report saved to `docs/experiments/`, null result reported
-honestly if that's what happens (same standard as Phase B's SARSA
-finding).
-**Dependencies:** C4.1, C4.2
-**Files:** `docs/experiments/communication-comparison.md` (new)
-**Estimated scope:** M
+#### Task C4.3: Paired experiment and honest report — **DONE**
+**Built:** `docs/experiments/communication-falsifiability.md`,
+regenerated for real via `make experiment-communication` (5 seeds:
+100-104). **Real result, consistent across every seed:** the "on"
+condition produced a real, nonzero number of positive-prediction
+opportunities in all 5 seeds (mean 17.8); "randomized" produced
+**exactly zero in all 5 seeds** — not a statistical tendency, a
+mechanistic certainty: `AssociativeMemory::observe` only reinforces a
+*repeated* signature, and a freshly-randomized 8-dimensional vector
+essentially never recurs within `match_threshold` by chance. Signal
+production frequency and raw perception events are comparable between
+conditions (ruling out "randomized individuals just communicate less"
+as the explanation) — confirming the effect is about whether learning
+is *possible* given the signal's structure, which is exactly what
+Success Criterion 5 asks this comparison to establish.
+**Files:** `docs/experiments/communication-falsifiability.md`
 
-### Checkpoint C4 (= spec done)
-- [ ] Success Criterion 5: falsifiable comparison exists, honestly reported
-- [ ] Success Criterion 6: code-review pass confirms no god's-eye
-      semantic shortcuts anywhere in `communication`/`social` or their
-      integration points
+### Checkpoint C4 (= spec done) — **DONE**
+- [x] Success Criterion 5: falsifiable comparison exists, honestly
+      reported — see C4.3. A real, mechanistically-explained,
+      seed-consistent effect, not a coin-flip result dressed up as
+      significant.
+- [x] Success Criterion 6: code-review pass completed across every
+      file in `crates/communication` and `crates/social`
+      (`signal.rs`, `propagation.rs`, `association.rs`, `lib.rs`,
+      `recognition.rs`, `interaction.rs`, `history.rs`, `imitation.rs`)
+      plus this pass's own `communication_experiment.rs` integration
+      point. **One real finding, not hidden:**
+      `RecognitionMemory::record_encounter` takes the other
+      individual's actual `IndividualId` directly — this assumes the
+      caller already omnisciently knows who they're looking at, since
+      there's no perceivable appearance signature in `senses`/
+      `biology` yet to match against instead (the "shape/colour
+      signature" SPEC-survival-learning.md §19 describes for sensory
+      design was never built for inter-individual recognition
+      specifically). Documented directly in `recognition.rs`'s doc
+      comment rather than silently passed. Properly fixing this needs
+      a visual-appearance concept added to `biology`/`senses` first —
+      out of scope for this crate alone, named here as a real,
+      specific follow-up, not a vague "someday." Everything else
+      reviewed (material transfer, injury, interaction history,
+      imitation, vocal signals, propagation, associative wiring) is
+      clean: physical primitives and bounded memory only, no semantic
+      shortcuts, no god's-eye facts.

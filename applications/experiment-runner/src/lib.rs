@@ -10,6 +10,8 @@
 //! of this task with real, hand-verifiable logic) can be unit tested
 //! directly, per this project's TDD standard.
 
+pub mod communication_experiment;
+
 use biology::{
     apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,
     BiologicalState, LifespanRange, MetabolicConfig, RewardWeights, Sex, Traits,

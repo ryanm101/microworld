@@ -17,3 +17,5 @@ brain-api = { path = "../../crates/brain/api" }
 brain-random = { path = "../../crates/brain/random" }
 brain-tabular = { path = "../../crates/brain/tabular" }
 experiment-api = { path = "../../crates/experiment-api" }
+communication = { path = "../../crates/communication" }
+memory = { path = "../../crates/memory" }

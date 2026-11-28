@@ -69,6 +69,21 @@ impl RecognitionMemory {
     /// (increments the count, bumps last-seen) if already known;
     /// otherwise remembers it as new, evicting the least-recently-seen
     /// entry first if at capacity.
+    ///
+    /// **Known scope simplification, found during the C4 semantic-
+    /// shortcut review, not yet fixed:** this takes the other
+    /// individual's real `IndividualId` directly, which assumes the
+    /// caller already knows who they're looking at — there is
+    /// currently no perceivable, physically-grounded appearance
+    /// signature in `senses`/`biology` that a caller could instead
+    /// match against (the kind of "shape/colour signature" named in
+    /// SPEC-survival-learning.md §19's sensory design). Recognition by
+    /// omniscient ID rather than by appearance is a real simplification
+    /// relative to "no omniscient inhabitants," not something this
+    /// module can fix on its own — it would need a visual-appearance
+    /// concept added to `biology`/`senses` first. Flagged here rather
+    /// than silently assumed; tracked in
+    /// `tasks/todo-communication-social.md`.
     pub fn record_encounter(&mut self, individual: IndividualId, tick: u64) {
         if let Some(entry) = self
             .encounters

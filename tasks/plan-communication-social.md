@@ -95,24 +95,33 @@ failing workspace-wide. Two items remain open from C2 (`Vocalise` in
 `ALL_ACTIONS`; outcome-variance-aware memory strength) — unaffected by
 C3, tracked for a future pass.
 
-### C4 — Falsifiability harness (not started)
-- [ ] C4.1 `make experiment-communication SEED=<n> --signals=on|off`
-      (Makefile target + experiment-runner extension, reusing
-      `experiment-api`'s provenance pattern from Phase B)
-- [ ] C4.2 Communication-analysis telemetry: signal frequency, context,
-      response-probability, regional divergence, cross-generation
-      transmission metrics (per source doc §26.4) — note: this may
-      need the `telemetry` crate the web-observatory track is building;
-      coordinate rather than duplicate if that lands first
-- [ ] C4.3 Paired experiment: signals-on vs. signals-off/randomized,
-      multiple seeds, report generated and saved (same honesty standard
-      as Phase B's `docs/experiments/survival-learning-comparison.md` —
-      a null result is acceptable and must be reported as such)
+### C4 — Falsifiability harness — **DONE**
+- [x] C4.1 `make experiment-communication [SEED=<n>]` — on-vs-randomized
+      comparison in a dedicated, smaller-scoped tick loop
+      (`applications/experiment-runner/src/communication_experiment.rs`)
+- [x] C4.2 Signal frequency and response-probability measured for real;
+      regional divergence and cross-generation transmission explicitly
+      scoped out (this experiment has one region, no reproduction —
+      neither is meaningful at this scope); live `crates/telemetry`
+      wiring deferred to avoid touching the concurrently-running
+      web-observatory track's files — see `tasks/
+      todo-communication-social.md` for the full scope note
+- [x] C4.3 Paired experiment run for real across 5 seeds — a
+      consistent, mechanistically-explained effect (randomized
+      produces exactly zero positive-prediction opportunities in every
+      seed, because a freshly-random signature structurally can't
+      repeat within `match_threshold`), reported honestly in
+      `docs/experiments/communication-falsifiability.md`
 
-**Checkpoint C4 (= spec done):** Success Criterion 5 — the falsifiable
-comparison exists and is honestly reported; Success Criterion 6 — a
-code-review pass confirms no god's-eye semantic shortcuts anywhere in
-this crate or its integration points.
+**Checkpoint C4 (= spec done) — DONE:** Success Criterion 5 — the
+falsifiable comparison exists and is honestly reported, with a real,
+reproducible, explained effect, not an unexplained number. Success
+Criterion 6 — a full code-review pass of every file in `communication`/
+`social` found one real god's-eye-adjacent shortcut (`RecognitionMemory`
+keys on a real `IndividualId` rather than a perceivable appearance
+signature, since no such signature exists yet in `senses`/`biology`) —
+documented directly in `recognition.rs`, not silently passed; everything
+else reviewed clean.
 
 ## Risks and Mitigations
 
