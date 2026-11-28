@@ -254,6 +254,8 @@ version = "0.1.0"
 dependencies = [
  "identifiers",
  "platform-api",
+ "postcard",
+ "protocol",
 ]
 
 [[package]]

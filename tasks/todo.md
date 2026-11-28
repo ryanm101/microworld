@@ -130,15 +130,20 @@ seed.
 **Files:** `crates/transport/src/simulated.rs`
 **Estimated scope:** M
 
-#### Task A2.4: Fragmentation & reassembly
+#### Task A2.4: Fragmentation & reassembly — **DONE**
 **Description:** Split oversized payloads into fragments per the
 envelope's `fragment_index`/`fragment_count`; reassemble on receipt.
 **Acceptance criteria:**
-- [ ] A payload larger than the configured max packet size fragments and
+- [x] A payload larger than the configured max packet size fragments and
       reassembles correctly over the simulated transport
-- [ ] Reassembly handles out-of-order fragment arrival
+- [x] Reassembly handles out-of-order fragment arrival
 **Verification:**
-- [ ] `cargo test -p transport -- fragment`
+- [x] `cargo test -p transport -- fragment` (8 passing: metadata
+      consistency, in-order and fully-reversed-order reassembly, a real
+      send/receive round trip through `SimulatedTransport`, empty-payload
+      edge case, and 3 negative cases — incomplete set never partially
+      completes, a fragment_count mismatch is ignored without corrupting
+      the real reassembly, and an out-of-range fragment_index is ignored)
 **Dependencies:** A2.3, A1.3
 **Files:** `crates/transport/src/fragment.rs`
 **Estimated scope:** M

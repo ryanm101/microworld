@@ -2,6 +2,8 @@
 //! `Transport` trait. Real network implementations (UDP, ESP-NOW) live in
 //! `platforms/*`; this crate holds platform-independent transport logic.
 
+mod fragment;
 mod simulated;
 
+pub use fragment::{fragment_message, FragmentReassembler};
 pub use simulated::{SimulatedNetwork, SimulatedNetworkConfig, SimulatedTransport};

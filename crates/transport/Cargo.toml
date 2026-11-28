@@ -6,4 +6,8 @@ version.workspace = true
 [dependencies]
 identifiers = { path = "../identifiers" }
 platform-api = { path = "../platform-api" }
+protocol = { path = "../protocol" }
+
+[dev-dependencies]
+postcard.workspace = true
 
