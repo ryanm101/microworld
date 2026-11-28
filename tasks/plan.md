@@ -116,22 +116,35 @@ permanently-unreachable peer were retried forever) — not a consensus
 issue. Fixed via `ReliableChannelConfig::max_retries`, with a permanent
 regression test in `crates/consensus/tests/crash_rejoin_convergence.rs`.
 A flaky test (polling a transient Raft state instead of the stable
-condition that mattered) was also found and fixed. 166 tests passing,
-`make demo` and `make demo-containers` both pass repeatably.
+condition that mattered) was also found and fixed. 162 tests passing
+(0 failing), `make demo` and `make demo-containers` both pass
+repeatably.
 
-Honest Success Criteria tally, 8–9 of 11 solidly passing:
+Honest Success Criteria tally, final hardening pass, 10 of 11 solidly
+passing:
 - **Pass:** 2 (leader election), 3 (lockstep ticks), 4 (crash/re-elect),
   5 (checkpoint manifest), 9 (zero-loss resume), 11 (ESP32 cross-compile)
-- **Pass (closed during hardening):** 1 & 6 (six-container discovery and
-  clean shutdown — proven on real Podman containers via
+- **Pass (closed during hardening, round 1):** 1 & 6 (six-container
+  discovery and clean shutdown — proven on real Podman containers via
   `make demo-containers`, not just in-process simulation)
+- **Pass (closed during hardening, round 2):** 8 (`region-node` now
+  verifies its local checkpoint against the global manifest at startup
+  — `verify_local_checkpoint_on_startup`, fatal on mismatch — wired into
+  both the real binary's production startup path and the capstone
+  test's node-restart step with real on-disk files, not a mock)
 - **Mostly pass:** 10 (`cluster-health`/`status` exist and are real/
   tested; not yet invoked from the capstone demo script itself)
-- **Still partial (architectural, not correctness bugs):** 7 (node
-  recovery goes through Raft log replication rather than literally
-  through `persistence::restore()`'s code path, which remains tested in
-  isolation, not as the live mechanism) and 8 (no explicit node-side
-  manifest-verification step on restart, though consistency holds)
+- **Still partial, narrowly scoped (architectural, not a correctness
+  bug):** 7 — a replaced node with **zero surviving peers** (true
+  full-cluster disaster recovery) would need its storage pre-seeded
+  from a checkpoint *before* joining Raft, which isn't built; the
+  scenario this phase actually exercises (single-node replacement with
+  5 healthy peers) is correctly handled by Raft log replication, and
+  the checkpoint/manifest restore path is now proven, independently of
+  any running cluster, to reconstruct the exact checkpointed state
+  (`full_demo.rs`'s cold-start reconstruction test). Revisit the
+  zero-peer case once Phase B gives nodes real per-region state to make
+  the distinction load-bearing.
 
 ### Phase B: Primitive Survival & Learning (`SPEC-survival-learning.md`)
 

@@ -399,20 +399,46 @@ power off" reporting.
 **Files:** `crates/persistence/src/manifest.rs`
 **Estimated scope:** M
 
-#### Task A5.4: Restore protocol
+#### Task A5.4: Restore protocol — **DONE**
 **Description:** Verify manifest, verify each regional checkpoint,
 validate protocol/schema compatibility, resolve pending transactions,
 commit resume, authorize next tick.
 **Acceptance criteria:**
-- [ ] Restoring from a valid manifest brings all regions back to the
+- [x] Restoring from a valid manifest brings all regions back to the
       exact pre-pause tick
-- [ ] Restoring from a manifest with a missing/corrupt region checkpoint
+- [x] Restoring from a manifest with a missing/corrupt region checkpoint
       fails loudly, never silently
 **Verification:**
-- [ ] `cargo test -p persistence -- restore`
+- [x] `cargo test -p persistence -- restore` (17 passing, incl. the
+      extracted `verify_region_checkpoint` single-region helper used by
+      both the batch `restore()` path and a node's own startup check)
 **Dependencies:** A5.3
 **Files:** `crates/persistence/src/restore.rs`
 **Estimated scope:** M
+
+**Hardening follow-up (SC7, "regional checkpoint is restored onto it"):**
+Extracted `verify_region_checkpoint` so a single node can verify *its
+own* checkpoint without needing every other region's bytes in hand, and
+added a real cold-start proof: `full_demo.rs` now deserializes a
+restored checkpoint's payload back into `ManagementState` and asserts
+it's bit-for-bit identical to the exact snapshot that was checkpointed
+— entirely independent of any running Raft cluster. This found and
+fixed a real bug: the capstone's checkpoint snapshot was previously
+captured *inside* the per-region reporting loop, so it caught
+`checkpoint_acks` mid-accumulation and could never match the final
+`Paused` state once restored. Fixed by capturing one consistent
+snapshot before any region reports (per source doc §13.5's own
+definition of a checkpoint).
+
+Still genuinely open: wiring `verify_region_checkpoint`'s output as
+*live pre-Raft storage seeding* for a node with **zero surviving
+peers** (true full-cluster disaster recovery) rather than relying on
+Raft log replication from healthy peers (this scenario's single-node
+replacement, which has 5 healthy peers and is correctly handled by
+Raft catch-up — SC7's "restore" language doesn't strictly require
+bypassing that when peers exist). Phase A has no real per-region
+simulation state yet to make that distinction load-bearing; revisit
+once Phase B adds actual regional content.
 
 #### Task A5.5: Hardware/incarnation fencing
 **Description:** New incarnation assigned on node replacement; stale
@@ -482,18 +508,34 @@ stop all → swap one node for blank → restore → resume → verify zero loss
       test `crates/consensus/tests/crash_rejoin_convergence.rs`.
 **Verification:**
 - [x] `make demo` (runs as `cargo test -p world-clock --test full_demo`,
-      not a Podman-based demo — see scoping note)
-**Scoping note:** container-based deployment (`deployments/containers/*`,
-real `make cluster-up`) was not built; the demo is a comprehensive
-single-process integration test exercising the exact consensus/clock/
-persistence/fencing code paths that would run in each container, backed
-by real `GenesisStorage::open_durable` files (genuine stop/restart, not
-simulated). Podman is available on this machine but containerizing was
-judged orthogonal to the distributed-systems correctness this phase is
-about; flagged as a follow-up, not silently skipped.
+      single-process integration test backed by real
+      `GenesisStorage::open_durable` files — genuine stop/restart, not
+      simulated)
+- [x] `make demo-containers` (real 6-container Podman deployment — see
+      hardening follow-up below)
+**Hardening follow-ups, all closed:**
+- **SC1/SC6 (container discovery/shutdown):** built the real Podman
+  deployment (`deployments/containers/{Containerfile,compose.yaml}`,
+  `deployments/containers/demo.sh`, `make demo-containers`) that was
+  previously skipped. Verified for real: 6 containers discover each
+  other over actual UDP (region-node's hostname/DNS peer resolution),
+  elect a leader, advance ticks, and stop cleanly. Two real bugs only
+  reproducible on actual containers (missing `/data` dir; SIGTERM not
+  handled, only SIGINT) were found and fixed.
+- **SC7/SC8 (restore + manifest verification on restart):** see A5.4's
+  hardening follow-up and `crates/world-clock/src/checkpoint.rs`'s
+  `verify_local_checkpoint_on_startup` — wired into `region-node`'s real
+  startup path (fatal on mismatch, not just unit-tested in isolation)
+  and into this capstone test's node-restart step with real on-disk
+  files. Found and fixed a real bug in the process: the checkpoint
+  snapshot was captured mid-report-loop, before `checkpoint_acks` had
+  fully accumulated, so a restored payload could never match the final
+  `Paused` state — see `ManagementState` snapshot timing fix.
 **Dependencies:** A5.6, A1.4
 **Files:** `crates/world-clock/tests/full_demo.rs`,
-`crates/world-clock/tests/support/mod.rs` (extended), Makefile
+`crates/world-clock/tests/support/mod.rs` (extended), Makefile,
+`deployments/containers/*` (new), `applications/region-node/src/main.rs`
+(hostname resolution, SIGTERM, checkpoint verification)
 **Estimated scope:** L
 
 ### Checkpoint A5 — Phase A Complete
