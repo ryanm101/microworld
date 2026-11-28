@@ -56,7 +56,13 @@ pub struct FertilityConfig {
   and deciding *when* to attempt conception is the caller's job (likely
   a future brain-driven action or spawning-layer concern), not this
   crate's. This crate only answers "given these two, right now, can
-  they conceive / is this pregnancy ready to give birth."
+  they conceive / is this pregnancy ready to give birth." The B5.2
+  population integration test (`tests/integration/tests/population.rs`)
+  exercises one deliberately simple placeholder policy — each eligible
+  unpregnant female pairs with the first eligible male found in the
+  same region that tick — purely to prove the wiring; it is not a
+  claimed mechanic and should not be read as the intended long-term
+  mate-selection behavior.
 - No energy/resource cost charged for pregnancy or birth yet — the
   source spec (§25) says "reproduction must consume biological
   resources"; wiring that cost into `ecology`/`biology` is a follow-up,

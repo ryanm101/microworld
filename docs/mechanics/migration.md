@@ -105,6 +105,13 @@ hypothetical).
 - There is currently no config for *how often* `drive_source`/
   `drive_destination` get called — that's the caller's tick loop, not
   something this crate schedules itself.
+- **Trigger condition, as actually wired** (`tests/integration/tests/
+  population.rs`, B5.2): a tick loop calls `attempt_boundary_crossing`
+  when `motor::evaluate_action` rejects a `Move` with
+  `ActionError::OutOfBounds` — i.e. the individual tried to step past
+  its current region's edge. This crate doesn't define that trigger
+  itself (it only judges legality once asked), so it's worth stating
+  explicitly here rather than leaving it implicit in one test file.
 
 ## Interface-driven design: audited, no new trait introduced
 

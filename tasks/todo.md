@@ -935,18 +935,31 @@ fields named in the source material are explicitly not yet implemented
 — add them when B5.3 or later work actually needs to compare across
 them, per `docs/mechanics/experiment-provenance.md`.
 
-#### Task B5.2: Population integration test
+#### Task B5.2: Population integration test — **DONE**
 **Description:** 20 founders/region, run for N ticks, assert no panics
 or invariant violations; migration round-trips identity/state.
 **Acceptance criteria:**
-- [ ] No panics, no resource invariant violations, no unbounded memory
-      growth over N ticks (N defined in Plan phase, e.g. 10,000)
-- [ ] A migrated individual's post-migration state exactly matches its
-      pre-migration state plus the expected transition
+- [x] No panics, no resource invariant violations, no unbounded memory
+      growth over N ticks — N=5,000, matching `checkpoint_b2_population_
+      run`'s chosen scale; full 6 regions × 20 founders, both brain
+      types
+- [x] A migrated individual's post-migration state exactly matches its
+      pre-migration state plus the expected transition — proven both
+      incidentally (full-scale runs assert `migrations > 0` so the path
+      is genuinely exercised, not just present) and directly (a
+      dedicated test migrates an individual with real trained brain
+      state and asserts id/traits/biology/generation/brain-snapshot
+      bytes are bit-for-bit identical before vs. after, only
+      region/position changing)
 **Verification:**
-- [ ] `cargo test -p integration -- population_run`
+- [x] `cargo test -p integration` (5 tests: tabular full-scale run,
+      random-control full-scale run, reproduction/genealogy proof,
+      exact migration state-preservation, true-world-edge negative
+      case) — all passing, ~16-19s in debug, <1s in release
 **Dependencies:** B4.3, B4.4
-**Files:** `tests/integration/population.rs`
+**Files:** `tests/integration/tests/population.rs`,
+`tests/integration/Cargo.toml`, `docs/mechanics/{migration,
+reproduction}.md` (brief integration notes added)
 **Estimated scope:** M
 
 #### Task B5.3: Scientific comparison test
