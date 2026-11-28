@@ -5,7 +5,9 @@
 //! serves. Routing/auth logic lives in `lib.rs` and is unit-tested
 //! there; this file is wiring.
 
-use observatory_api::{admin::AdminState, build_app, observation::ObservationState, ApiConfig};
+use observatory_api::{
+    admin::AdminState, build_app, observation::ObservationState, replay::ReplayState, ApiConfig,
+};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -36,6 +38,9 @@ async fn main() {
     let admin_state = AdminState {
         expected_token: config.admin_token.clone(),
     };
+    let replay_state = ReplayState {
+        checkpoint_dir: std::path::PathBuf::from(&config.checkpoint_dir),
+    };
 
     tokio::spawn(observatory_api::mqtt_relay::run(
         config.mqtt_host.clone(),
@@ -43,7 +48,7 @@ async fn main() {
         tx,
     ));
 
-    let app = build_app(observation_state, admin_state);
+    let app = build_app(observation_state, admin_state, replay_state);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr)
         .await
         .expect("failed to bind");

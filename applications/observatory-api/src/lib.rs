@@ -15,16 +15,21 @@ pub mod admin;
 pub mod config;
 pub mod mqtt_relay;
 pub mod observation;
+pub mod replay;
 
 pub use config::ApiConfig;
 
 use axum::Router;
 
-/// Builds the full app router: observation routes merged with the
-/// separately-authenticated admin router shell.
+/// Builds the full app router: observation routes, read-only
+/// historical replay, and the separately-authenticated admin router
+/// shell, all merged together.
 pub fn build_app(
     observation_state: observation::ObservationState,
     admin_state: admin::AdminState,
+    replay_state: replay::ReplayState,
 ) -> Router {
-    observation::router(observation_state).merge(admin::router(admin_state))
+    observation::router(observation_state)
+        .merge(replay::router(replay_state))
+        .merge(admin::router(admin_state))
 }

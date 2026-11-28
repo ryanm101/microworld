@@ -744,7 +744,15 @@ name = "evolution"
 version = "0.1.0"
 dependencies = [
  "brain-api",
+ "brain-feed-forward",
  "brain-genome",
+ "brain-linear",
+ "brain-random",
+ "brain-recurrent",
+ "brain-tabular",
+ "motor",
+ "senses",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1612,12 +1620,19 @@ name = "observatory-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "biology",
+ "brain-api",
+ "brain-tabular",
  "futures-util",
+ "identifiers",
+ "memory",
+ "persistence",
  "reqwest",
  "rumqttc",
  "serde",
  "serde_json",
  "telemetry",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",

@@ -12,6 +12,13 @@ pub struct ApiConfig {
     /// This is intentionally minimal — a real credential/session system
     /// is out of scope for this phase; see docs/mechanics/observatory-api.md.
     pub admin_token: String,
+    /// Where regional checkpoint files live for historical replay (W5):
+    /// `{checkpoint_dir}/world-{id}/region-{id}/tick-{tick}.bin`. No
+    /// archive-upload pipeline exists yet (checkpoints are produced by
+    /// `region-node`/`genesis-cli` locally per Phase A/B, not shipped
+    /// anywhere centrally) — this points at wherever an operator has
+    /// made them available, e.g. a mounted volume or a manual copy.
+    pub checkpoint_dir: String,
 }
 
 impl ApiConfig {
@@ -29,6 +36,8 @@ impl ApiConfig {
                 .unwrap_or(1883),
             admin_token: std::env::var("GENESIS_ADMIN_TOKEN")
                 .unwrap_or_else(|_| "genesis-dev-admin-token".to_string()),
+            checkpoint_dir: std::env::var("GENESIS_CHECKPOINT_DIR")
+                .unwrap_or_else(|_| "./checkpoints".to_string()),
         }
     }
 }

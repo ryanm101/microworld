@@ -6,7 +6,9 @@
 //! `make observability-up` first — same pattern as
 //! `applications/collector/tests/collector_integration.rs`.
 
-use observatory_api::{admin::AdminState, build_app, observation::ObservationState, ApiConfig};
+use observatory_api::{
+    admin::AdminState, build_app, observation::ObservationState, replay::ReplayState, ApiConfig,
+};
 use rumqttc::{AsyncClient, MqttOptions, QoS};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,8 +23,9 @@ fn unique_world_id() -> u64 {
             % 100_000) as u64
 }
 
-async fn start_test_server() -> (String, ApiConfig, u64) {
+async fn start_test_server() -> (String, ApiConfig, u64, tempfile::TempDir) {
     let config = ApiConfig::from_env();
+    let checkpoint_dir = tempfile::tempdir().unwrap();
     let (db_client, connection) =
         tokio_postgres::connect(&config.database_url, tokio_postgres::NoTls)
             .await
@@ -39,13 +42,16 @@ async fn start_test_server() -> (String, ApiConfig, u64) {
     let admin_state = AdminState {
         expected_token: config.admin_token.clone(),
     };
+    let replay_state = ReplayState {
+        checkpoint_dir: checkpoint_dir.path().to_path_buf(),
+    };
     tokio::spawn(observatory_api::mqtt_relay::run(
         config.mqtt_host.clone(),
         config.mqtt_port,
         tx,
     ));
 
-    let app = build_app(observation_state, admin_state);
+    let app = build_app(observation_state, admin_state, replay_state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -54,7 +60,12 @@ async fn start_test_server() -> (String, ApiConfig, u64) {
     // Give the MQTT relay a moment to connect/subscribe.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    (format!("http://{addr}"), config, unique_world_id())
+    (
+        format!("http://{addr}"),
+        config,
+        unique_world_id(),
+        checkpoint_dir,
+    )
 }
 
 #[tokio::test]
@@ -66,7 +77,7 @@ async fn rest_endpoints_return_real_rows_from_postgres() {
         return;
     }
 
-    let (base_url, config, world_id) = start_test_server().await;
+    let (base_url, config, world_id, _checkpoint_dir) = start_test_server().await;
 
     // Seed rows directly, exactly as the real collector would after
     // decoding a telemetry message -- this test is about the API's
@@ -123,7 +134,7 @@ async fn an_unknown_world_id_returns_404_not_a_crash() {
         );
         return;
     }
-    let (base_url, _config, _world_id) = start_test_server().await;
+    let (base_url, _config, _world_id, _checkpoint_dir) = start_test_server().await;
     let http = reqwest::Client::new();
     let resp = http
         .get(format!("{base_url}/worlds/999999999/status"))
@@ -141,7 +152,7 @@ async fn a_malformed_world_id_returns_400_not_a_crash() {
         );
         return;
     }
-    let (base_url, _config, _world_id) = start_test_server().await;
+    let (base_url, _config, _world_id, _checkpoint_dir) = start_test_server().await;
     let http = reqwest::Client::new();
     let resp = http
         .get(format!("{base_url}/worlds/not-a-number/status"))
@@ -161,7 +172,7 @@ async fn websocket_relay_delivers_a_message_actually_published_to_real_mosquitto
     }
     use futures_util::StreamExt;
 
-    let (base_url, config, world_id) = start_test_server().await;
+    let (base_url, config, world_id, _checkpoint_dir) = start_test_server().await;
     let ws_url = base_url.replacen("http://", "ws://", 1) + &format!("/worlds/{world_id}/ws");
 
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_url).await.unwrap();
@@ -214,7 +225,7 @@ async fn admin_route_requires_auth_while_observation_route_does_not() {
         );
         return;
     }
-    let (base_url, config, world_id) = start_test_server().await;
+    let (base_url, config, world_id, _checkpoint_dir) = start_test_server().await;
     let http = reqwest::Client::new();
 
     // Observation route: reachable with zero auth (a 404 is a reachable,
@@ -243,4 +254,88 @@ async fn admin_route_requires_auth_while_observation_route_does_not() {
         .await
         .unwrap();
     assert_eq!(admin_resp_auth.status(), 200);
+}
+
+#[tokio::test]
+async fn replay_reconstructs_a_real_checkpoint_without_mutating_it_on_disk() {
+    if std::env::var("GENESIS_OBSERVABILITY_INTEGRATION").as_deref() != Ok("1") {
+        eprintln!(
+            "skipping: set GENESIS_OBSERVABILITY_INTEGRATION=1 after `make observability-up`"
+        );
+        return;
+    }
+    use brain_api::Brain;
+    use identifiers::{CheckpointId, IndividualId, RegionId, WorldId};
+
+    let (base_url, _config, world_id, checkpoint_dir) = start_test_server().await;
+
+    // Lay out a real checkpoint file exactly where ReplayState expects
+    // it: {dir}/world-{id}/region-{id}/tick-{tick}.bin.
+    let region_id = 3u64;
+    let tick = 77u64;
+    let region_dir = checkpoint_dir
+        .path()
+        .join(format!("world-{world_id}"))
+        .join(format!("region-{region_id}"));
+    std::fs::create_dir_all(&region_dir).unwrap();
+    let checkpoint_path = region_dir.join(format!("tick-{tick}.bin"));
+
+    let individual = persistence::IndividualRecord {
+        id: IndividualId::new(1),
+        region: RegionId::new(region_id),
+        traits: biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 10_000.0, 0.5),
+        biology: biology::BiologicalState::founder(biology::Sex::Female),
+        genealogy: None,
+        brain: brain_tabular::TabularBrain::new(0, Default::default()).snapshot(),
+        associative_memory: memory::AssociativeMemory::new(Default::default()),
+        spatial_memory: memory::SpatialMemory::new(Default::default()),
+    };
+    let checkpoint = persistence::Checkpoint::new_with_population(
+        CheckpointId::new(42),
+        WorldId::new(world_id),
+        tick,
+        vec![1, 2, 3],
+        vec![individual],
+    );
+    let bytes_before = checkpoint.to_bytes();
+    std::fs::write(&checkpoint_path, &bytes_before).unwrap();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!(
+            "{base_url}/worlds/{world_id}/replay/{region_id}/{tick}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["world_id"], world_id);
+    assert_eq!(body["region_id"], region_id);
+    assert_eq!(body["captured_tick"], tick);
+    assert_eq!(body["population"][0]["region"], region_id);
+
+    // The whole point of replay: reading it over HTTP must not have
+    // touched the file on disk at all.
+    let bytes_after = std::fs::read(&checkpoint_path).unwrap();
+    assert_eq!(bytes_before, bytes_after);
+
+    // A traversal-shaped or non-numeric segment is rejected (400), not
+    // able to reach the filesystem as anything other than a decimal id.
+    let bad = http
+        .get(format!("{base_url}/worlds/{world_id}/replay/../../etc/1"))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(bad.status(), 200);
+
+    // A well-formed but nonexistent tick is a clean 404, not a panic.
+    let missing = http
+        .get(format!(
+            "{base_url}/worlds/{world_id}/replay/{region_id}/999999"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
 }

@@ -5,6 +5,7 @@ version.workspace = true
 
 [dependencies]
 telemetry = { path = "../../crates/telemetry" }
+persistence = { path = "../../crates/persistence" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 axum = { version = "0.7", features = ["ws"] }
@@ -19,3 +20,9 @@ reqwest = { version = "0.12", features = ["json"] }
 tokio-tungstenite = "0.24"
 tower = "0.5"
 serde_json = "1"
+tempfile = "3"
+identifiers = { path = "../../crates/identifiers" }
+biology = { path = "../../crates/biology" }
+brain-api = { path = "../../crates/brain/api" }
+brain-tabular = { path = "../../crates/brain/tabular" }
+memory = { path = "../../crates/memory" }
