@@ -15,11 +15,11 @@ Index in `tasks/plan.md`. Specs: `SPEC-infrastructure.md` (Phase A),
 `persistence`, `platform-api`, and the `Makefile` with `build`/`test`/
 `lint` targets. Initialize git.
 **Acceptance criteria:**
-- [ ] `cargo build --workspace` succeeds with empty placeholder crates
-- [ ] `git log` shows an initial commit; `.gitignore` excludes `target/`
+- [x] `cargo build --workspace` succeeds with empty placeholder crates
+- [x] `git log` shows an initial commit; `.gitignore` excludes `target/`
 **Verification:**
-- [ ] `make build`
-- [ ] `git status` clean after commit
+- [x] `make build`
+- [x] `git status` clean after commit
 **Dependencies:** None
 **Files:** `Cargo.toml`, `Makefile`, `crates/*/Cargo.toml`,
 `crates/*/src/lib.rs`, `.gitignore`
