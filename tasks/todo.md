@@ -50,7 +50,13 @@ Style section; `postcard` serialization; checksum compute/verify.
 **Files:** `crates/protocol/src/envelope.rs`, `crates/protocol/src/lib.rs`
 **Estimated scope:** S
 
-#### Task A1.4: ESP32 build-only cross-compilation target
+#### Task A1.4: ESP32 build-only cross-compilation target — **BLOCKED**
+**Blocked:** the Espressif Rust toolchain (`espup`), ESP-IDF SDK, and
+`ldproxy` are not installed on this machine, and installing them is a
+system-level change requiring explicit user approval. See
+`docs/decisions/esp32-toolchain.md` for exact steps and what's missing.
+`make build-esp32` currently no-ops with a message pointing at that doc.
+Does not block Checkpoint A1 for A1.1–A1.3.
 **Description:** Minimal `platforms/esp32` crate compiling for the
 ESP-IDF `std` target; wire into `make build`.
 **Acceptance criteria:**
@@ -64,8 +70,10 @@ ESP-IDF `std` target; wire into `make build`.
 **Estimated scope:** M
 
 ### Checkpoint A1
-- [ ] `make build && make test && make lint` pass on Linux
-- [ ] ESP32 target cross-compiles cleanly
+- [x] `make build && make test && make lint` pass on Linux (15 tests
+      passing: 6 in `identifiers`, 9 in `protocol`)
+- [ ] ESP32 target cross-compiles cleanly — **blocked**, see A1.4 and
+      `docs/decisions/esp32-toolchain.md`
 - [ ] Review with human before proceeding to A2
 
 ---

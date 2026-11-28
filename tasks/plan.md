@@ -46,10 +46,11 @@ Tasks are recorded with full detail in `tasks/todo.md`. Index below.
 - [x] A1.1 Initialize Cargo workspace, Makefile, repo skeleton
 - [x] A1.2 Implement `identifiers` crate
 - [x] A1.3 Implement `protocol` crate (message envelope + versioning)
-- [ ] A1.4 Set up ESP32 build-only cross-compilation target
+- [ ] A1.4 Set up ESP32 build-only cross-compilation target — **blocked**
+      on toolchain install approval, see `docs/decisions/esp32-toolchain.md`
 
-**Checkpoint A1:** `make build && make test && make lint` pass on Linux;
-ESP32 target cross-compiles.
+**Checkpoint A1:** `make build && make test && make lint` pass on Linux
+(done); ESP32 target cross-compiles (blocked, pending A1.4).
 
 #### A2 — Transport
 - [ ] A2.1 Define `Transport` trait in `platform-api`
