@@ -38,8 +38,21 @@ const REGION_COUNT: u64 = 6;
 const FOUNDERS_PER_REGION: u32 = 20;
 const TICKS: u32 = 5_000;
 
-const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
-const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
+/// Recalibrated after real starvation/exhaustion consequences
+/// (`biology::apply_metabolic_consequences`) were wired in: at the
+/// drift rate `applications/experiment-runner` uses for its shorter,
+/// starvation-focused comparison (0.002/0.001 per tick), this test's
+/// scale collapses to total extinction via a food-pool crash well
+/// before the 2,000-tick gestation period completes, making the
+/// births/genealogy assertions this test exists to prove impossible to
+/// satisfy — not because the wiring is broken, but because this test's
+/// *purpose* (prove migration AND reproduction wiring over 5,000 ticks)
+/// needs individuals to survive much longer than that purpose needs.
+/// 1/5th the drift rate keeps starvation real (tabular SARSA still
+/// reliably produces deaths) while giving the ecosystem enough margin
+/// to sustain a population through at least one gestation cycle.
+const METABOLIC_HUNGER_PER_TICK: f32 = 0.0004;
+const METABOLIC_ENERGY_PER_TICK: f32 = 0.0002;
 
 struct RegionRuntime {
     map: RegionMap,
@@ -364,12 +377,22 @@ fn run_population(seed: u64, brain_factory: impl Fn(u64) -> Box<dyn Brain>) -> P
             let Some(pregnancy) = &ind.pregnancy else {
                 continue;
             };
+            if !ind.biology.is_alive() {
+                // A mother who died (e.g. of starvation) mid-gestation
+                // does not give birth when her timer elapses — nothing
+                // else clears a dead individual's `pregnancy` field.
+                continue;
+            }
             if !pregnancy.is_ready_to_give_birth(tick, &fertility_config) {
                 continue;
             }
             let Some(father) = individuals.iter().find(|i| i.id == pregnancy.father) else {
                 continue; // father died or migrated away mid-gestation; birth simply doesn't occur
             };
+            debug_assert!(
+                ind.biology.is_alive(),
+                "a dead mother must never reach birth construction"
+            );
             let child_id = IndividualId::new(next_individual_id);
             next_individual_id += 1;
             let mut birth_seed = seed ^ child_id.value();

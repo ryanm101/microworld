@@ -30,10 +30,24 @@ use std::collections::HashMap;
 /// (6 regions, same as the 6-container infrastructure layout).
 pub const DEFAULT_REGION_COUNT: u64 = 6;
 pub const DEFAULT_FOUNDERS_PER_REGION: u32 = 20;
-/// Matches B5.2's chosen scale: long enough for a full gestation cycle
-/// (2,000 ticks) and repeated migration attempts, short enough to run
-/// 10 times (5 seeds x 2 brain types) in a few seconds in release mode.
-pub const DEFAULT_TICKS: u32 = 5_000;
+/// Calibrated, not copied from B5.2's scale. With real starvation
+/// consequences wired in (see `biology::metabolism`), a calibration
+/// sweep (seeds 100-104, 900-1100 ticks) found: founder survival holds
+/// at a stable plateau through ~1040 ticks (random: 100%; tabular:
+/// 2-14% — already a real, non-saturated signal), then the shared
+/// per-region food pool permanently collapses to zero between tick
+/// 1040 and 1060 (logistic regeneration can't recover once consumption
+/// has driven quantity low enough — a genuine ecological-collapse
+/// dynamic per SPEC-survival-learning.md §17.2, not a bug), after which
+/// *every* individual of both brain types starves within ~20 ticks —
+/// a floor effect (0% for both) for any window past ~1060. 1,000 was
+/// chosen as a round number comfortably inside the stable plateau,
+/// not at its edge. This is NOT long enough for any pregnancy to reach
+/// `FertilityConfig::default().gestation_ticks` (2,000) — reproductive
+/// success is expected to read 0 for both brains at this tick count;
+/// that's an honest limitation of this window, reported as such, not
+/// hidden.
+pub const DEFAULT_TICKS: u32 = 1_000;
 /// How many distinct world seeds to run per brain type by default.
 /// Five is deliberately modest — see `docs/experiments/
 /// survival-learning-comparison.md` for why this run doesn't claim
@@ -425,12 +439,28 @@ pub fn run_and_measure(
             let Some(pregnancy) = &ind.pregnancy else {
                 continue;
             };
+            if !ind.biology.is_alive() {
+                // A mother who died (e.g. of starvation) mid-gestation
+                // does not give birth when her timer elapses — nothing
+                // else clears a dead individual's `pregnancy` field, so
+                // without this check a dead mother would still appear
+                // to give birth, which makes no biological sense.
+                continue;
+            }
             if !pregnancy.is_ready_to_give_birth(tick, &fertility_config) {
                 continue;
             }
+            // The father's *traits* are needed for the newborn's genome
+            // regardless of whether he's still alive at birth time —
+            // conception already happened; only the mother being alive
+            // through gestation is required for birth to occur.
             let Some(father) = individuals.iter().find(|i| i.id == pregnancy.father) else {
                 continue;
             };
+            debug_assert!(
+                ind.biology.is_alive(),
+                "a dead mother must never reach birth construction"
+            );
             let child_id = IndividualId::new(next_individual_id);
             next_individual_id += 1;
             let mut birth_seed = seed ^ child_id.value();
@@ -647,8 +677,13 @@ mod tests {
         // DEFAULT_TICKS run should produce at least one death before
         // reaching old age (lifespan is tens of thousands of ticks, far
         // beyond DEFAULT_TICKS), proving starvation/exhaustion — not
-        // just aging — is a real cause of death in this wiring.
-        let metrics = run_and_measure(DEFAULT_SEED_BASE, BrainKind::Random, DEFAULT_TICKS, 2, 10);
+        // just aging — is a real cause of death in this wiring. Uses
+        // Tabular, not Random: at the calibrated DEFAULT_TICKS, random
+        // control founders reliably survive at or near 100% (see
+        // DEFAULT_TICKS's doc comment) — that's the real, intended
+        // behavior, not a reason to use a longer window here. Tabular
+        // reliably produces deaths well within this window instead.
+        let metrics = run_and_measure(DEFAULT_SEED_BASE, BrainKind::Tabular, DEFAULT_TICKS, 2, 10);
         assert!(
             metrics.deaths > 0,
             "expected at least one death from starvation/exhaustion within {} ticks \

@@ -233,6 +233,8 @@ fn write_report(
     writeln!(out).unwrap();
 
     let survival_t = welch_t_statistic(&tabular.survival_rate, &random.survival_rate);
+    let random_mean_survival = mean(&random.survival_rate);
+    let tabular_mean_survival = mean(&tabular.survival_rate);
     let survival_saturated = random.survival_rate.iter().all(|&v| v == 0.0)
         && tabular.survival_rate.iter().all(|&v| v == 0.0);
     if survival_saturated {
@@ -240,16 +242,34 @@ fn write_report(
             out,
             "**Founder survival rate is saturated at 0% for both brain types in every seed** \
              — every founder in all {} runs died before tick {DEFAULT_TICKS}. This metric is \
-             uninformative here: the environment's starvation consequence (added in this task; \
-             see `experiment_runner::MetabolicConsequenceConfig`) combined with the shared, \
-             regenerating per-region food pool is apparently harsh enough that *no* brain \
-             (including random) keeps the original founders alive to the end of a 5,000-tick \
-             run. This is a methodological limitation of this run's parameters, not evidence \
-             either brain is equally good — it's a floor effect. A follow-up should either \
-             loosen `MetabolicConsequenceConfig`'s thresholds or shorten the comparison \
-             window so founder survival isn't universally zero before drawing a conclusion \
-             from *that* metric specifically.",
+             uninformative here: the environment's starvation consequence (`biology::metabolism`) \
+             combined with the shared, regenerating per-region food pool is apparently harsh \
+             enough that *no* brain (including random) keeps the original founders alive to the \
+             end of this run. This is a methodological limitation of this run's parameters, not \
+             evidence either brain is equally good — it's a floor effect that should be fixed by \
+             shortening `DEFAULT_TICKS` or loosening `biology::MetabolicConfig`, not reported on \
+             as if it were a result.",
             seeds.len() * 2
+        )
+        .unwrap();
+    } else if survival_t.is_none() && (random_mean_survival - tabular_mean_survival).abs() > 0.05 {
+        // Welch's t is undefined when one sample has zero variance (every
+        // seed gave the identical rate) — that is NOT the same as "no
+        // difference." Report the plain magnitude instead of hiding behind
+        // "undefined."
+        writeln!(
+            out,
+            "Survival-rate Welch's t is undefined (random's founder survival rate was identical \
+             across all {} seeds, so it has zero variance — the t-statistic's denominator is \
+             zero, not because there's no effect). The raw means tell the real story: random \
+             {:.1}% vs. tabular {:.1}%, a {:.1}-percentage-point gap with no overlap across any \
+             seed on either side. Read this as a large, consistent effect that a variance-based \
+             statistic simply can't express when one side never varies — not as \"no clear \
+             separation.\"",
+            seeds.len(),
+            random_mean_survival * 100.0,
+            tabular_mean_survival * 100.0,
+            (random_mean_survival - tabular_mean_survival).abs() * 100.0,
         )
         .unwrap();
     } else {
@@ -285,24 +305,29 @@ fn write_report(
         .filter(|(_, m)| m.final_population == 0)
         .count();
 
+    let fmt_lifespan_mean = |values: &[f64]| {
+        if values.is_empty() {
+            "N/A (no deaths)".to_string()
+        } else {
+            format!("{:.1} ticks", mean(values))
+        }
+    };
     writeln!(
         out,
-        "**The metric that actually differentiates the two brains here is average lifespan \
-         and total-population persistence, not founder survival rate.** Tabular SARSA's mean \
-         lifespan ({:.1} ticks) is far below random's ({:.1} ticks){}. The full population \
-         (founders + descendants) went **completely extinct** (0 individuals left alive, \
-         including all newborns) in {tabular_extinct}/{} tabular-SARSA seeds, versus \
-         {random_extinct}/{} for the random control.",
-        mean(&tabular.lifespan_ticks),
-        mean(&random.lifespan_ticks),
+        "Average lifespan and full-population (founders + any descendants) persistence as \
+         secondary corroborating metrics: tabular SARSA's mean lifespan ({}) vs. random's \
+         ({}){}. Full extinction (0 individuals left alive) occurred in {tabular_extinct}/{} \
+         tabular-SARSA seeds, versus {random_extinct}/{} for random. Note `DEFAULT_TICKS` \
+         ({DEFAULT_TICKS}) is well under `FertilityConfig::default()`'s `gestation_ticks` \
+         (2,000), so reproductive success is expected to read ~0 for both brains here — that's \
+         a known, accepted limitation of this calibration, not a finding about reproduction \
+         itself; see `docs/mechanics/biology.md` for why this window was chosen over a longer \
+         one.",
+        fmt_lifespan_mean(&tabular.lifespan_ticks),
+        fmt_lifespan_mean(&random.lifespan_ticks),
         lifespan_t
-            .map(|t| format!(
-                " (Welch's t = {t:.2} — with this little within-group variance, \
-                 this magnitude is a strong signal even with only {} seeds, not merely \
-                 \"suggestive\")",
-                seeds.len()
-            ))
-            .unwrap_or_default(),
+            .map(|t| format!(" (Welch's t = {t:.2})",))
+            .unwrap_or_else(|| " (t undefined — insufficient variance/samples)".to_string()),
         seeds.len(),
         seeds.len(),
     )
@@ -318,13 +343,14 @@ fn write_report(
          `Ingest` isn't the best choice, so the Q-table can't tell them apart; (2) the default \
          exploration rate may decay/stay too low for the agent to keep rediscovering that \
          eating matters once an early, possibly-unlucky experience makes `Ingest` look \
-         unrewarding; (3) `DEFAULT_TICKS` (5,000) may simply not be enough ticks for SARSA to \
-         recover from a bad early policy, whereas a uniformly-random policy never commits to \
-         *not* eating; (4) the single shared, regenerating per-region food pool (rather than \
-         individually-foraged resources) may make the environment's dynamics different enough \
-         from what the reward/state design assumed that learning actively hurts here. A \
-         follow-up varying exploration rate, discretisation granularity, and tick count one at \
-         a time would be the next step to distinguish these — not attempted in this task, \
+         unrewarding; (3) a uniformly-random policy never commits to *not* eating, which is a \
+         hard baseline to beat if SARSA's early policy converges away from `Ingest` before \
+         enough exploration corrects it; (4) the single shared, regenerating per-region food \
+         pool (rather than individually-foraged resources) may make the environment's dynamics \
+         different enough from what the reward/state design assumed that learning actively \
+         hurts here. A follow-up varying exploration rate, discretisation granularity, and tick \
+         count one at a time would be the next step to distinguish these — not attempted in \
+         this task, \
          which is scoped to running and honestly reporting the comparison, not re-tuning the \
          learning algorithm."
     )

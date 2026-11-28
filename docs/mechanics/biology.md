@@ -100,9 +100,13 @@ starts) or the damage-per-tick (how fast death follows once it does).
 To make a *comparison run* less saturated (everyone dying well before
 the run ends, or nobody ever reaching the threshold at all), the more
 effective lever is usually the tick-loop's own hunger/energy drift
-rate and tick count, not this config — see
-`applications/experiment-runner`'s calibration notes in
-`docs/experiments/survival-learning-comparison.md`.
+rate and tick count, not this config — see the calibration reasoning
+in `applications/experiment-runner/src/lib.rs`'s `DEFAULT_TICKS` doc
+comment (a real calibration sweep found a sharp ecological-collapse
+cliff around tick 1,050 at the default drift rate — the chosen value
+sits well inside the stable plateau before it, not at its edge).
+`docs/experiments/survival-learning-comparison.md` reports the *result*
+of running at that calibration, not the calibration reasoning itself.
 
 ### Not configurable (hardcoded, on purpose, for now)
 

@@ -5,7 +5,7 @@ Comparison required by `SPEC-survival-learning.md` Success Criterion 5. Generate
 ## Setup
 
 - World seeds: [100, 101, 102, 103, 104] (5 seeds)
-- Ticks per run: 5000, Regions: 6, Founders/region: 20
+- Ticks per run: 1000, Regions: 6, Founders/region: 20
 - Provenance (random): `ExperimentProvenance { provenance_version: 1, world_seed: 100, region_seeds: [100, 101, 102, 103, 96, 97], brain_architecture: Random, reward_model_version: 1, founders_per_region: 20 }`
 - Provenance (tabular): `ExperimentProvenance { provenance_version: 1, world_seed: 100, region_seeds: [100, 101, 102, 103, 96, 97], brain_architecture: Tabular, reward_model_version: 1, founders_per_region: 20 }`
 
@@ -13,29 +13,29 @@ Comparison required by `SPEC-survival-learning.md` Success Criterion 5. Generate
 
 | Metric | Random (control) | Tabular SARSA | Welch's t (tabular vs. random) |
 |---|---|---|---|
-| Survival rate | 0.0000 ± 0.0000 | 0.0000 ± 0.0000 | N/A (insufficient variance/samples) |
-| Reproductive success (births/founder) | 0.4817 ± 0.0518 | 0.4817 ± 0.0518 | 0.00 |
-| Average lifespan (ticks, deaths only) | 1050.2505 ± 0.0195 | 663.9667 ± 13.6176 | -63.43 |
+| Survival rate | 1.0000 ± 0.0000 | 0.0817 ± 0.0469 | -43.77 |
+| Reproductive success (births/founder) | 0.0000 ± 0.0000 | 0.0000 ± 0.0000 | N/A (insufficient variance/samples) |
+| Average lifespan (ticks, deaths only) | insufficient data (0 random seeds, 5 tabular seeds had any deaths) | — | — |
 
 ## Per-seed results
 
 | Seed | Brain | Survival rate | Final pop | Deaths | Births | Avg lifespan | Migrations |
 |---|---|---|---|---|---|---|---|
-| 100 | random | 0.000 | 18 | 161 | 59 | 1050.3 | 1063 |
-| 101 | random | 0.000 | 15 | 155 | 50 | 1050.2 | 1665 |
-| 102 | random | 0.000 | 16 | 157 | 53 | 1050.2 | 1409 |
-| 103 | random | 0.000 | 20 | 165 | 65 | 1050.3 | 1198 |
-| 104 | random | 0.000 | 19 | 163 | 62 | 1050.3 | 1604 |
-| 100 | tabular-sarsa | 0.000 | 0 | 179 | 59 | 670.8 | 1446 |
-| 101 | tabular-sarsa | 0.000 | 0 | 170 | 50 | 656.1 | 1973 |
-| 102 | tabular-sarsa | 0.000 | 0 | 173 | 53 | 675.9 | 1721 |
-| 103 | tabular-sarsa | 0.000 | 0 | 185 | 65 | 673.3 | 1611 |
-| 104 | tabular-sarsa | 0.000 | 0 | 182 | 62 | 643.8 | 2500 |
+| 100 | random | 1.000 | 120 | 0 | 0 | N/A | 833 |
+| 101 | random | 1.000 | 120 | 0 | 0 | N/A | 1280 |
+| 102 | random | 1.000 | 120 | 0 | 0 | N/A | 1162 |
+| 103 | random | 1.000 | 120 | 0 | 0 | N/A | 913 |
+| 104 | random | 1.000 | 120 | 0 | 0 | N/A | 1153 |
+| 100 | tabular-sarsa | 0.142 | 17 | 103 | 0 | 663.1 | 1126 |
+| 101 | tabular-sarsa | 0.067 | 8 | 112 | 0 | 659.8 | 1416 |
+| 102 | tabular-sarsa | 0.108 | 13 | 107 | 0 | 676.6 | 1328 |
+| 103 | tabular-sarsa | 0.075 | 9 | 111 | 0 | 682.9 | 1161 |
+| 104 | tabular-sarsa | 0.017 | 2 | 118 | 0 | 671.8 | 1994 |
 
 ## Verdict
 
-**Founder survival rate is saturated at 0% for both brain types in every seed** — every founder in all 10 runs died before tick 5000. This metric is uninformative here: the environment's starvation consequence (added in this task; see `experiment_runner::MetabolicConsequenceConfig`) combined with the shared, regenerating per-region food pool is apparently harsh enough that *no* brain (including random) keeps the original founders alive to the end of a 5,000-tick run. This is a methodological limitation of this run's parameters, not evidence either brain is equally good — it's a floor effect. A follow-up should either loosen `MetabolicConsequenceConfig`'s thresholds or shorten the comparison window so founder survival isn't universally zero before drawing a conclusion from *that* metric specifically.
+Survival-rate Welch's t = -43.77. This leans toward a real difference, but with only a handful of seeds, treat it as a hypothesis to confirm with more seeds, not a settled result.
 
-**The metric that actually differentiates the two brains here is average lifespan and total-population persistence, not founder survival rate.** Tabular SARSA's mean lifespan (664.0 ticks) is far below random's (1050.3 ticks) (Welch's t = -63.43 — with this little within-group variance, this magnitude is a strong signal even with only 5 seeds, not merely "suggestive"). The full population (founders + descendants) went **completely extinct** (0 individuals left alive, including all newborns) in 5/5 tabular-SARSA seeds, versus 0/5 for the random control.
+Average lifespan and full-population (founders + any descendants) persistence as secondary corroborating metrics: tabular SARSA's mean lifespan (670.9 ticks) vs. random's (N/A (no deaths)) (t undefined — insufficient variance/samples). Full extinction (0 individuals left alive) occurred in 0/5 tabular-SARSA seeds, versus 0/5 for random. Note `DEFAULT_TICKS` (1000) is well under `FertilityConfig::default()`'s `gestation_ticks` (2,000), so reproductive success is expected to read ~0 for both brains here — that's a known, accepted limitation of this calibration, not a finding about reproduction itself; see `docs/mechanics/biology.md` for why this window was chosen over a longer one.
 
-**Honest reading: tabular SARSA is currently performing measurably *worse* than the random-action control, not better.** Per SPEC-survival-learning.md Success Criterion 5, this is reported as a genuine, negative outcome rather than reframed as a positive one. Plausible causes, not individually ruled out by this run: (1) the state-discretisation scheme may collapse hunger-relevant states together with states where `Ingest` isn't the best choice, so the Q-table can't tell them apart; (2) the default exploration rate may decay/stay too low for the agent to keep rediscovering that eating matters once an early, possibly-unlucky experience makes `Ingest` look unrewarding; (3) `DEFAULT_TICKS` (5,000) may simply not be enough ticks for SARSA to recover from a bad early policy, whereas a uniformly-random policy never commits to *not* eating; (4) the single shared, regenerating per-region food pool (rather than individually-foraged resources) may make the environment's dynamics different enough from what the reward/state design assumed that learning actively hurts here. A follow-up varying exploration rate, discretisation granularity, and tick count one at a time would be the next step to distinguish these — not attempted in this task, which is scoped to running and honestly reporting the comparison, not re-tuning the learning algorithm.
+**Honest reading: tabular SARSA is currently performing measurably *worse* than the random-action control, not better.** Per SPEC-survival-learning.md Success Criterion 5, this is reported as a genuine, negative outcome rather than reframed as a positive one. Plausible causes, not individually ruled out by this run: (1) the state-discretisation scheme may collapse hunger-relevant states together with states where `Ingest` isn't the best choice, so the Q-table can't tell them apart; (2) the default exploration rate may decay/stay too low for the agent to keep rediscovering that eating matters once an early, possibly-unlucky experience makes `Ingest` look unrewarding; (3) a uniformly-random policy never commits to *not* eating, which is a hard baseline to beat if SARSA's early policy converges away from `Ingest` before enough exploration corrects it; (4) the single shared, regenerating per-region food pool (rather than individually-foraged resources) may make the environment's dynamics different enough from what the reward/state design assumed that learning actively hurts here. A follow-up varying exploration rate, discretisation granularity, and tick count one at a time would be the next step to distinguish these — not attempted in this task, which is scoped to running and honestly reporting the comparison, not re-tuning the learning algorithm.
