@@ -145,6 +145,21 @@ impl AssociativeMemory {
         self.find_matching_index(signature)
             .map(|idx| self.entries[idx].outcome)
     }
+
+    /// Returns the current reinforcement strength (0.0..=1.0) for the
+    /// closest-matching signature, if any association is within
+    /// `match_threshold`. Strength reflects how many times an
+    /// association has been reinforced (and how recently, relative to
+    /// decay) — it is *not* a measure of how consistent the associated
+    /// outcome has been. Two signatures observed the same number of
+    /// times have equal strength even if one was always followed by
+    /// the same outcome and the other by a different one each time;
+    /// [`predict`](Self::predict) only ever reflects the most recent
+    /// observation, by design (see `docs/mechanics/memory.md`).
+    pub fn strength_for(&self, signature: &SensorySignature) -> Option<f32> {
+        self.find_matching_index(signature)
+            .map(|idx| self.entries[idx].strength)
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +191,32 @@ mod tests {
         mem.observe(signature(1.0), 0.9, 1); // same signature, updated outcome
         assert_eq!(mem.len(), 1);
         assert_eq!(mem.predict(&signature(1.0)), Some(0.9));
+    }
+
+    #[test]
+    fn strength_for_increases_with_reinforcement_regardless_of_outcome_consistency() {
+        let mut mem = AssociativeMemory::new(AssociativeMemoryConfig::default());
+        mem.observe(signature(1.0), 0.5, 0);
+        let after_one = mem.strength_for(&signature(1.0)).unwrap();
+        // Reinforced three more times with a DIFFERENT outcome each
+        // time — strength still climbs; it tracks exposure count, not
+        // whether the outcome was consistent.
+        mem.observe(signature(1.0), -0.9, 1);
+        mem.observe(signature(1.0), 3.3, 2);
+        mem.observe(signature(1.0), 0.0, 3);
+        let after_four = mem.strength_for(&signature(1.0)).unwrap();
+        assert!(
+            after_four > after_one,
+            "strength should climb with repeated exposure: {after_one} -> {after_four}"
+        );
+        // predict() only ever reflects the most recent outcome.
+        assert_eq!(mem.predict(&signature(1.0)), Some(0.0));
+    }
+
+    #[test]
+    fn strength_for_is_none_for_a_signature_never_observed() {
+        let mem = AssociativeMemory::new(AssociativeMemoryConfig::default());
+        assert_eq!(mem.strength_for(&signature(1.0)), None);
     }
 
     #[test]
