@@ -23,15 +23,29 @@ pub struct Traits {
 }
 
 /// Minimum/maximum lifespan, in simulation ticks, a founder may be
-/// assigned. An arbitrary but documented starting calibration.
-pub const MIN_LIFESPAN_TICKS: f32 = 20_000.0;
-pub const MAX_LIFESPAN_TICKS: f32 = 100_000.0;
+/// assigned. This is the knob for "how long-lived is this population" —
+/// change `LifespanRange::default()` (or construct a custom one and use
+/// `Traits::with_lifespan_range`) to recalibrate it per experiment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LifespanRange {
+    pub min_ticks: f32,
+    pub max_ticks: f32,
+}
+
+impl Default for LifespanRange {
+    /// The original hardcoded calibration, unchanged.
+    fn default() -> Self {
+        Self {
+            min_ticks: 20_000.0,
+            max_ticks: 100_000.0,
+        }
+    }
+}
 
 impl Traits {
-    /// Build a trait set from raw values, clamping every field into its
-    /// valid range rather than panicking on out-of-range input — traits
-    /// come from randomized generation and genetic recombination, both
-    /// of which can overshoot before clamping.
+    /// Build a trait set from raw values using the default lifespan
+    /// range. Equivalent to
+    /// `Traits::with_lifespan_range(..., &LifespanRange::default())`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         strength: f32,
@@ -46,6 +60,41 @@ impl Traits {
         lifespan_ticks: f32,
         fertility: f32,
     ) -> Self {
+        Self::with_lifespan_range(
+            strength,
+            endurance,
+            movement_speed,
+            sensory_acuity,
+            curiosity,
+            aggression,
+            sociability,
+            risk_tolerance,
+            metabolic_efficiency,
+            lifespan_ticks,
+            fertility,
+            &LifespanRange::default(),
+        )
+    }
+
+    /// Build a trait set from raw values, clamping every normalized
+    /// field into 0.0..=1.0 and `lifespan_ticks` into the given range —
+    /// traits come from randomized generation and genetic
+    /// recombination, both of which can overshoot before clamping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_lifespan_range(
+        strength: f32,
+        endurance: f32,
+        movement_speed: f32,
+        sensory_acuity: f32,
+        curiosity: f32,
+        aggression: f32,
+        sociability: f32,
+        risk_tolerance: f32,
+        metabolic_efficiency: f32,
+        lifespan_ticks: f32,
+        fertility: f32,
+        lifespan_range: &LifespanRange,
+    ) -> Self {
         Self {
             strength: strength.clamp(0.0, 1.0),
             endurance: endurance.clamp(0.0, 1.0),
@@ -56,7 +105,8 @@ impl Traits {
             sociability: sociability.clamp(0.0, 1.0),
             risk_tolerance: risk_tolerance.clamp(0.0, 1.0),
             metabolic_efficiency: metabolic_efficiency.clamp(0.0, 1.0),
-            lifespan_ticks: lifespan_ticks.clamp(MIN_LIFESPAN_TICKS, MAX_LIFESPAN_TICKS),
+            lifespan_ticks: lifespan_ticks
+                .clamp(lifespan_range.min_ticks, lifespan_range.max_ticks),
             fertility: fertility.clamp(0.0, 1.0),
         }
     }
@@ -74,7 +124,8 @@ mod tests {
         assert_eq!(traits.sensory_acuity, 1.0);
         assert_eq!(traits.curiosity, 0.0);
         assert_eq!(
-            traits.lifespan_ticks, MIN_LIFESPAN_TICKS,
+            traits.lifespan_ticks,
+            LifespanRange::default().min_ticks,
             "a lifespan input below the minimum must clamp up, not stay invalid"
         );
     }
@@ -94,7 +145,7 @@ mod tests {
             1_000_000.0,
             0.5,
         );
-        assert_eq!(traits.lifespan_ticks, MAX_LIFESPAN_TICKS);
+        assert_eq!(traits.lifespan_ticks, LifespanRange::default().max_ticks);
     }
 
     #[test]
@@ -102,5 +153,54 @@ mod tests {
         let traits = Traits::new(0.3, 0.4, 0.5, 0.6, 0.7, 0.2, 0.1, 0.9, 0.8, 50_000.0, 0.5);
         assert_eq!(traits.strength, 0.3);
         assert_eq!(traits.lifespan_ticks, 50_000.0);
+    }
+
+    #[test]
+    fn new_with_default_range_matches_with_lifespan_range_using_the_default() {
+        let a = Traits::new(0.3, 0.4, 0.5, 0.6, 0.7, 0.2, 0.1, 0.9, 0.8, 50_000.0, 0.5);
+        let b = Traits::with_lifespan_range(
+            0.3,
+            0.4,
+            0.5,
+            0.6,
+            0.7,
+            0.2,
+            0.1,
+            0.9,
+            0.8,
+            50_000.0,
+            0.5,
+            &LifespanRange::default(),
+        );
+        assert_eq!(
+            a, b,
+            "the config-struct refactor must not change default behavior"
+        );
+    }
+
+    #[test]
+    fn a_custom_lifespan_range_actually_changes_the_clamp_bounds() {
+        let short_lived = LifespanRange {
+            min_ticks: 100.0,
+            max_ticks: 500.0,
+        };
+        let traits = Traits::with_lifespan_range(
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            50_000.0,
+            0.5,
+            &short_lived,
+        );
+        assert_eq!(
+            traits.lifespan_ticks, 500.0,
+            "a custom range must clamp differently from the default, proving it's a live knob"
+        );
     }
 }

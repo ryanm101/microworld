@@ -9,8 +9,8 @@
 mod founders;
 mod traits;
 
-pub use founders::{generate_founders, Founder};
-pub use traits::Traits;
+pub use founders::{generate_founders, generate_founders_with, Founder};
+pub use traits::{LifespanRange, Traits};
 
 /// An individual's biological sex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

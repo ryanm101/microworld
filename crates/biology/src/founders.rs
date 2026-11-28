@@ -7,7 +7,7 @@
 //! simply has no field capable of holding language, geography, or
 //! survival knowledge. There is nowhere for it to be.
 
-use crate::traits::{MAX_LIFESPAN_TICKS, MIN_LIFESPAN_TICKS};
+use crate::traits::LifespanRange;
 use crate::{BiologicalState, Sex, Traits};
 use identifiers::{IndividualId, RegionId};
 
@@ -34,22 +34,35 @@ fn unit_f32(bits: u64) -> f32 {
     (bits >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// Generate `count` founders for `region`, deterministic given `seed`.
-/// This is the `FIXED` founding population mode: every inhabited region
-/// gets exactly `count` founders, no more, no fewer, and no ecological
-/// carrying-capacity adjustment is applied here (per spec §3.3, founding
-/// size is independent of carrying capacity by default).
+/// Generate `count` founders for `region`, deterministic given `seed`,
+/// using the default lifespan range. Equivalent to
+/// `generate_founders_with(seed, region, count, &LifespanRange::default())`.
+pub fn generate_founders(seed: u64, region: RegionId, count: u32) -> Vec<Founder> {
+    generate_founders_with(seed, region, count, &LifespanRange::default())
+}
+
+/// Generate `count` founders for `region`, deterministic given `seed`,
+/// using an explicit lifespan range. This is the `FIXED` founding
+/// population mode: every inhabited region gets exactly `count`
+/// founders, no more, no fewer, and no ecological carrying-capacity
+/// adjustment is applied here (per spec §3.3, founding size is
+/// independent of carrying capacity by default).
 ///
 /// IDs are derived from `(region, index)`, assuming fewer than one
 /// million founders per region — comfortably true for any configuration
 /// this project uses.
-pub fn generate_founders(seed: u64, region: RegionId, count: u32) -> Vec<Founder> {
+pub fn generate_founders_with(
+    seed: u64,
+    region: RegionId,
+    count: u32,
+    lifespan_range: &LifespanRange,
+) -> Vec<Founder> {
     let mut state = seed ^ region.value().wrapping_mul(0xD6E8_FEB8_6659_FD93);
     let mut founders = Vec::with_capacity(count as usize);
     for index in 0..count {
         state = state.wrapping_add(index as u64);
-        let lifespan_span = MAX_LIFESPAN_TICKS - MIN_LIFESPAN_TICKS;
-        let traits = Traits::new(
+        let lifespan_span = lifespan_range.max_ticks - lifespan_range.min_ticks;
+        let traits = Traits::with_lifespan_range(
             unit_f32(splitmix64(&mut state)),
             unit_f32(splitmix64(&mut state)),
             unit_f32(splitmix64(&mut state)),
@@ -59,8 +72,9 @@ pub fn generate_founders(seed: u64, region: RegionId, count: u32) -> Vec<Founder
             unit_f32(splitmix64(&mut state)),
             unit_f32(splitmix64(&mut state)),
             unit_f32(splitmix64(&mut state)),
-            MIN_LIFESPAN_TICKS + unit_f32(splitmix64(&mut state)) * lifespan_span,
+            lifespan_range.min_ticks + unit_f32(splitmix64(&mut state)) * lifespan_span,
             unit_f32(splitmix64(&mut state)),
+            lifespan_range,
         );
         let sex = if unit_f32(splitmix64(&mut state)) < 0.5 {
             Sex::Female
@@ -81,6 +95,30 @@ pub fn generate_founders(seed: u64, region: RegionId, count: u32) -> Vec<Founder
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generate_founders_with_default_range_matches_the_plain_generate_founders_function() {
+        let a = generate_founders(42, RegionId::new(0), 20);
+        let b = generate_founders_with(42, RegionId::new(0), 20, &LifespanRange::default());
+        assert_eq!(
+            a, b,
+            "the config-struct refactor must not change default behavior"
+        );
+    }
+
+    #[test]
+    fn a_custom_lifespan_range_actually_changes_generated_founders_lifespans() {
+        let narrow = LifespanRange {
+            min_ticks: 1_000.0,
+            max_ticks: 1_000.0,
+        };
+        let founders = generate_founders_with(42, RegionId::new(0), 20, &narrow);
+        assert!(
+            founders.iter().all(|f| f.traits.lifespan_ticks == 1_000.0),
+            "a zero-width custom range must pin every founder's lifespan exactly, proving \
+             this is a real, live knob"
+        );
+    }
 
     #[test]
     fn fixed_mode_produces_exactly_the_configured_count_all_in_the_requested_region() {
