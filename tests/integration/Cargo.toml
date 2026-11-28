@@ -1,0 +1,9 @@
+[package]
+name = "integration"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
