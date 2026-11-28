@@ -12,6 +12,7 @@
 //! which does. Callers running a tick loop should call it once per
 //! tick per individual; see `docs/mechanics/biology.md`.
 
+mod appearance;
 mod cognitive_cost;
 mod founders;
 mod metabolism;
@@ -19,6 +20,7 @@ mod processing;
 mod reward;
 mod traits;
 
+pub use appearance::{derive_appearance_signature, AppearanceSignature, APPEARANCE_SIGNATURE_DIM};
 pub use cognitive_cost::{
     apply_cognitive_energy_cost, cognitive_energy_cost, CognitiveEnergyCostConfig,
 };
