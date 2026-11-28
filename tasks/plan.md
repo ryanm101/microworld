@@ -101,22 +101,37 @@ starting A5.
 - [x] A5.5 Hardware/incarnation fencing (stale-node rejection)
 - [x] A5.6 `genesis-cli`: status/pause/resume/step/checkpoint/restore
       (scoped: in-process command library, not a network-attached
-      remote client — no admin wire protocol exists yet)
-- [x] A5.7 Full demo automation (`make demo`) + end-to-end test
-      (scoped: single-process integration test with real durable
-      storage, not Podman containers)
+      remote client — no admin wire protocol exists yet), plus a real
+      `cluster-health` command added during hardening
+- [x] A5.7 Full demo automation (`make demo`) + end-to-end test, plus a
+      real 6-container Podman deployment (`make demo-containers`) added
+      during hardening — discovery/election/ticking/teardown all
+      verified on actual containers, not just the in-process simulation
 
-**Checkpoint A5 (= Phase A done):** All of `SPEC-infrastructure.md`'s
-Success Criteria 1–11 pass via `make demo`, reliably. The previously
-open item (rare slow convergence after a node rejoins with existing
-storage) was root-caused and fixed: an unbounded retry leak in
+**Checkpoint A5 (= Phase A done, hardening pass complete):** The
+previously open item (rare slow convergence after a node rejoins with
+existing storage) was root-caused and fixed: an unbounded retry leak in
 `transport::ReliableChannel` (`pending_outbound` entries for a
 permanently-unreachable peer were retried forever) — not a consensus
 issue. Fixed via `ReliableChannelConfig::max_retries`, with a permanent
-regression test in `crates/consensus/tests/crash_rejoin_convergence.rs`
-proving a node rejoining with stale, non-wiped storage now converges
-reliably in well under a second across multiple seeds. 165+ tests
-passing across the workspace.
+regression test in `crates/consensus/tests/crash_rejoin_convergence.rs`.
+A flaky test (polling a transient Raft state instead of the stable
+condition that mattered) was also found and fixed. 166 tests passing,
+`make demo` and `make demo-containers` both pass repeatably.
+
+Honest Success Criteria tally, 8–9 of 11 solidly passing:
+- **Pass:** 2 (leader election), 3 (lockstep ticks), 4 (crash/re-elect),
+  5 (checkpoint manifest), 9 (zero-loss resume), 11 (ESP32 cross-compile)
+- **Pass (closed during hardening):** 1 & 6 (six-container discovery and
+  clean shutdown — proven on real Podman containers via
+  `make demo-containers`, not just in-process simulation)
+- **Mostly pass:** 10 (`cluster-health`/`status` exist and are real/
+  tested; not yet invoked from the capstone demo script itself)
+- **Still partial (architectural, not correctness bugs):** 7 (node
+  recovery goes through Raft log replication rather than literally
+  through `persistence::restore()`'s code path, which remains tested in
+  isolation, not as the live mechanism) and 8 (no explicit node-side
+  manifest-verification step on restart, though consistency holds)
 
 ### Phase B: Primitive Survival & Learning (`SPEC-survival-learning.md`)
 
