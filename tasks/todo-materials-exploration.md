@@ -7,53 +7,59 @@ Index in `tasks/plan-materials-exploration.md`. Spec:
 
 ## M1 — Material Properties & Core Interactions (this pass)
 
-#### Task M1.1: `MaterialProperties` struct + validation
+#### Task M1.1: `MaterialProperties` struct + validation — **DONE**
 **Description:** mass/volume/density/hardness/sharpness/buoyancy/
 durability per the spec's Code Style block; bounded, no NaN/negative.
 **Acceptance criteria:**
-- [ ] Constructing with a negative mass/volume/hardness/sharpness/
+- [x] Constructing with a negative mass/volume/hardness/sharpness/
       durability is rejected (`Result`, not silently clamped)
-- [ ] `density()` derivable from mass/volume is consistent
-**Verification:** `cargo test -p materials -- properties`
+- [x] `density` derived from mass/volume is consistent
+**Verification:** `cargo test -p materials -- properties` (5 passing:
+1 happy path, 4 negative/NaN-rejection cases)
 **Dependencies:** None
 **Files:** `crates/materials/src/properties.rs`
 **Estimated scope:** S
 
-#### Task M1.2: `combine()`
+#### Task M1.2: `combine()` — **DONE**
 **Description:** derive resulting properties from two input objects'
 properties: mass/volume additive (conserved), density re-derived,
 hardness/sharpness take the max of inputs, durability takes the min
 (weakest link), buoyancy is volume-weighted.
 **Acceptance criteria:**
-- [ ] Combined mass/volume exactly equals the sum of inputs
-- [ ] Combining a zero-volume object doesn't divide by zero (explicit
-      handling, tested)
-- [ ] Combining with a near-zero-durability input never produces a
+- [x] Combined mass/volume exactly equals the sum of inputs
+- [x] Combining a zero-volume object doesn't divide by zero (explicit
+      handling, tested) — note: `MaterialProperties::new` already
+      rejects zero/negative volume at construction, so this guard in
+      `combine` is defense-in-depth, not a reachable path in practice;
+      tested anyway since the function's own contract shouldn't rely on
+      callers always going through the constructor
+- [x] Combining with a near-zero-durability input never produces a
       negative or NaN durability on the result
-**Verification:** `cargo test -p materials -- combine`
+**Verification:** `cargo test -p materials -- combine` (5 passing)
 **Dependencies:** M1.1
 **Files:** `crates/materials/src/interactions.rs`
 **Estimated scope:** M
 
-#### Task M1.3: `separate()`
+#### Task M1.3: `separate()` — **DONE**
 **Description:** split an object into two proportional parts by a
 fraction in `(0,1)`; intensive properties (density/hardness/sharpness/
 buoyancy/durability) preserved on both parts, extensive properties
 (mass/volume) split by the fraction.
 **Acceptance criteria:**
-- [ ] A fraction outside `(0,1)` (including exactly 0, 1, negative,
+- [x] A fraction outside `(0,1)` (including exactly 0, 1, negative,
       `NaN`) is rejected, not silently clamped
-- [ ] The two parts' mass/volume sum back to the original (conservation)
-**Verification:** `cargo test -p materials -- separate`
+- [x] The two parts' mass/volume sum back to the original (conservation)
+**Verification:** `cargo test -p materials -- separate` (3 passing)
 **Dependencies:** M1.1
 **Files:** `crates/materials/src/interactions.rs`
 **Estimated scope:** S
 
-### Checkpoint M1
-- [ ] Objects have material properties; combine/separate obey the
-      defined rules; invalid inputs rejected
-- [ ] `docs/mechanics/materials.md` written
-- [ ] Review before M2
+### Checkpoint M1 — DONE
+- [x] Objects have material properties; combine/separate obey the
+      defined rules; invalid inputs rejected (13 tests passing,
+      `cargo fmt --check` / `clippy -D warnings` clean)
+- [x] `docs/mechanics/materials.md` written
+- [ ] Review before M2 (M2/M3 are follow-up work, not started this pass)
 
 ---
 
