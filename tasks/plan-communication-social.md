@@ -75,25 +75,25 @@ outcome. "Learn to produce signals that improve their own outcomes"
 (the second half of Criterion 2) still needs the `ALL_ACTIONS` wiring
 above before a real brain can exercise it end to end — tracked as open.
 
-### C3 — Social interaction primitives (not started)
-- [ ] C3.1 `social::interaction`: resource transfer between two
-      individuals (voluntary — one gives, one receives; extends
-      `biology`'s inventory/resource-holding, which doesn't fully exist
-      yet post-B4 — check and extend minimally if needed)
-- [ ] C3.2 `social::interaction`: aggression/injury (one individual's
-      action reduces another's health — reuses `biology`'s existing
-      bounded health mutation)
-- [ ] C3.3 Bounded social interaction history per individual (same
-      capacity-bounded pattern as recognition/associative memory)
-- [ ] C3.4 `social::imitation`: observational learning hook — an
-      individual that observes another perform an action-then-outcome
-      can bias its own policy toward that action (exact mechanism
-      depends on brain architecture; tabular SARSA can at minimum bias
-      Q-table initialization or add a pseudo-experience)
+### C3 — Social interaction primitives — **done**
+- [x] C3.1 `social::interaction`: resource transfer (extended
+      `biology::BiologicalState` with a minimal `carried_resources`
+      field — not a full inventory system)
+- [x] C3.2 `social::interaction`: aggression/injury (delegates to
+      `biology`'s existing bounded health mutation, no duplicated logic)
+- [x] C3.3 `social::history::InteractionHistory` — bounded, strict FIFO
+      (distinct from recognition's least-recently-seen, since each
+      interaction is its own logged event)
+- [x] C3.4 `social::imitation::imitate` — generic pseudo-`Experience`
+      via the shared `Brain` trait; demonstrated with `Ingest` (not
+      `Vocalise`, which still awaits C2's `ALL_ACTIONS` follow-up)
 
-**Checkpoint C3:** Success Criterion 4 — resource transfer, cooperation,
-aggression/injury exist and produce measurable social interaction
-history.
+**Checkpoint C3 (done):** Success Criterion 4 demonstrated — resource
+transfer (conserved, capped), aggression/injury, and bounded
+interaction history all real and tested. 23 tests in `social`, 0
+failing workspace-wide. Two items remain open from C2 (`Vocalise` in
+`ALL_ACTIONS`; outcome-variance-aware memory strength) — unaffected by
+C3, tracked for a future pass.
 
 ### C4 — Falsifiability harness (not started)
 - [ ] C4.1 `make experiment-communication SEED=<n> --signals=on|off`

@@ -1,10 +1,8 @@
 # Social (`crates/social`)
 
-Individual recognition via repeated-encounter tracking. Describes the
-code as it exists today — this is a first slice (C1 in
-`tasks/todo-communication-social.md`); imitation, resource transfer,
-cooperation, and aggression/injury are follow-up work (C3+), not built
-yet.
+Individual recognition (C1), resource transfer and aggression/injury
+(C3.1-C3.2), bounded interaction history (C3.3), and an observational-
+learning/imitation hook (C3.4). Describes the code as it exists today.
 
 ## What's actually implemented
 
@@ -31,7 +29,7 @@ yet.
   outside the module, by design (the memory doesn't retain a record of
   who it forgot).
 
-## How to tweak this
+## How to tweak this (recognition)
 
 | To change... | Change this |
 |---|---|
@@ -43,13 +41,80 @@ grows, and `last_seen_tick` only ever advances on reinforcement) — a
 forgotten individual is forgotten abruptly on eviction, not gradually.
 Decay, if needed, is follow-up work.
 
+## Resource transfer and aggression (`interaction.rs`, C3.1/C3.2)
+
+- `transfer_resources(giver, receiver, amount)` moves up to `amount`
+  from `giver.carried_resources()` (added to `biology::BiologicalState`
+  for this) to `receiver`. The actual amount moved is
+  `amount.min(giver.carried_resources())` — it never fabricates
+  resources beyond what the giver actually has, and total resources
+  across both individuals are exactly conserved. Either both sides
+  update or neither does: a dead giver or receiver rejects the whole
+  transfer before touching either side.
+- `inflict_injury(victim, amount)` reduces health by `amount`,
+  delegating entirely to `BiologicalState::adjust_health`'s existing
+  zero-floor clamping and death trigger — this module adds no new
+  health-bounds logic of its own, just a non-negative-amount guard
+  (injury only ever harms; use `adjust_health` directly for healing).
+
+### How to tweak this
+
+| To change... | Change this |
+|---|---|
+| Whether a transfer amount is validated (currently rejects negative requests) | `transfer_resources`'s `amount < 0.0` guard |
+| Injury's magnitude bounds | `inflict_injury`'s `amount < 0.0` guard — upper bound comes from `biology`'s own health clamp, not duplicated here |
+
+## Bounded interaction history (`history.rs`, C3.3)
+
+`InteractionHistory` logs `InteractionRecord { other, kind, tick }`
+entries, bounded by `InteractionHistoryConfig::capacity` (default
+`64`). Unlike recognition's least-recently-seen eviction, this is
+strict **FIFO**: the oldest recorded event is dropped first, because a
+history is a log of distinct past events (each interaction is its own
+record, even repeated ones with the same individual), not a per-
+individual aggregate that gets "refreshed."
+
+### How to tweak this
+
+| To change... | Change this |
+|---|---|
+| How many past interactions are remembered | `InteractionHistoryConfig::capacity` |
+| Eviction policy (currently strict FIFO) | `InteractionHistory::record`'s `self.records.remove(0)` |
+
+## Imitation / observational learning (`imitation.rs`, C3.4)
+
+`imitate(observer, context, observed_action, observed_reward)`
+constructs a terminal, single-step pseudo-[`Experience`] from an
+observed action+outcome and feeds it through the observer's own
+`Brain::learn` — the same learning rule the brain already uses for its
+own real experiences, not a separate imitation-specific update rule.
+This is architecture-agnostic: it only ever calls the shared `Brain`
+trait, never reaches into a concrete brain's internals (no Q-table
+poking).
+
+**Known scope limitation:** `ActionKind::Vocalise` exists in `motor`
+but isn't yet in `brain_api::ALL_ACTIONS` (named follow-up from C2).
+Imitating a vocalisation specifically isn't demonstrated here — the
+test suite uses `Ingest` instead — but the mechanism itself doesn't
+care which action it's given; it will work for `Vocalise` unchanged
+once that follow-up lands.
+
+### How to tweak this
+
+| To change... | Change this |
+|---|---|
+| How strongly one imitation event changes the policy | Whatever the concrete `Brain`'s own learning-rate config is (e.g. `TabularConfig::learning_rate`) — `imitate` doesn't add a separate imitation-specific weight |
+| Whether imitation counts as terminal (single-step) vs. part of a longer trajectory | `imitate`'s `Experience { terminal: true, .. }` construction |
+
 ## Interface-driven design: audited, no new trait introduced
 
-Considered whether the eviction policy should be a swappable trait.
-Declined for the same reason as every other single-implementation
-world rule in this project (`ecology`'s regeneration formula,
-`motor`'s legality rules, `materials`' combine/separate laws): one
-eviction policy is in force for the whole world at a time, not
-multiple implementations coexisting simultaneously like `Brain`/
-`Transport`/`Storage` genuinely need to. Revisit only if a real case
-for coexisting policies arises.
+Considered whether the eviction policy (recognition/history) or the
+interaction primitives should be a swappable trait. Declined for the
+same reason as every other single-implementation world rule in this
+project (`ecology`'s regeneration formula, `motor`'s legality rules,
+`materials`' combine/separate laws): one policy/ruleset is in force for
+the whole world at a time, not multiple implementations coexisting
+simultaneously like `Brain`/`Transport`/`Storage` genuinely need to.
+`imitate` itself deliberately reuses the *existing* `Brain` trait
+rather than introducing a new one — that seam already exists and is
+sufficient. Revisit only if a real case for coexisting policies arises.

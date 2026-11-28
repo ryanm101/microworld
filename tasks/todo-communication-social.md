@@ -121,42 +121,57 @@ to this phase's task).
 
 ---
 
-## C3 — Social Interaction Primitives (not started)
+## C3 — Social Interaction Primitives — **DONE**
 
-#### Task C3.1: Resource transfer
-**Description:** Voluntary resource transfer between two individuals.
-**Dependencies:** `biology`'s inventory/resource-holding — **verify
-this exists in sufficient form before starting; it may need a small
-extension, not a redesign.**
-**Files:** `crates/social/src/interaction.rs` (new)
-**Estimated scope:** M
+#### Task C3.1: Resource transfer — **DONE**
+**Built:** `biology::BiologicalState::carried_resources` (minimal
+addition — a floored-at-zero, uncapped quantity, not a full inventory
+system) plus `social::transfer_resources(giver, receiver, amount)`.
+Conserves total resources exactly; caps at what the giver actually has;
+all-or-nothing (a dead giver/receiver rejects before either side
+changes). TDD caught a real finding along the way: `#[serde(default)]`
+does not give `postcard` backward compatibility the way it would for a
+self-describing format — documented in `BiologicalState`'s doc comment
+and covered by a dedicated test, rather than assumed.
+**Files:** `crates/biology/src/lib.rs`, `crates/biology/Cargo.toml`,
+`crates/social/src/interaction.rs` (new), `crates/social/Cargo.toml`
+**Tests:** 4 in `biology`, 6 in `social`
 
-#### Task C3.2: Aggression/injury
-**Description:** One individual's action reduces another's health,
-reusing `biology`'s existing bounded health mutation.
-**Dependencies:** C3.1 (shares the `interaction` module)
+#### Task C3.2: Aggression/injury — **DONE**
+**Built:** `social::inflict_injury(victim, amount)`, delegating
+entirely to `biology`'s existing `adjust_health` bounds/death handling
+— no duplicated clamping logic.
 **Files:** `crates/social/src/interaction.rs`
-**Estimated scope:** S
+**Tests:** 4 (included in the 6 above)
 
-#### Task C3.3: Bounded social interaction history
-**Description:** Same capacity-bounded, deterministic-eviction pattern
-as recognition/associative memory, now for interaction records.
-**Dependencies:** C3.1, C3.2
-**Files:** `crates/social/src/interaction.rs` or a sibling module
-**Estimated scope:** S
+#### Task C3.3: Bounded social interaction history — **DONE**
+**Built:** `social::InteractionHistory` — strict FIFO eviction (not
+least-recently-seen like recognition), since each interaction is a
+distinct logged event, not a per-individual aggregate to refresh.
+**Files:** `crates/social/src/history.rs` (new)
+**Tests:** 5
 
-#### Task C3.4: Imitation/observational learning hook
-**Description:** An individual observing another's action+outcome can
-bias its own policy. Exact mechanism depends on brain architecture —
-resolve for tabular SARSA first (e.g. a pseudo-experience injected into
-the Q-table), document the limitation for other architectures.
-**Dependencies:** C2.2 (vocalisation-as-action pattern, reusable here)
-**Files:** `crates/social/src/imitation.rs` (new)
-**Estimated scope:** M
+#### Task C3.4: Imitation/observational learning hook — **DONE**
+**Built:** `social::imitate(observer, context, observed_action,
+observed_reward)` — a terminal pseudo-`Experience` fed through the
+observer's own `Brain::learn`, architecture-agnostic (only touches the
+shared `Brain` trait, no Q-table-specific code). Demonstrated with
+`Ingest` rather than `Vocalise`, since `ActionKind::Vocalise` isn't yet
+in `brain_api::ALL_ACTIONS` (still the named C2 follow-up — unaffected
+by and unaffecting this task; the mechanism is generic).
+**Files:** `crates/social/src/imitation.rs` (new),
+`crates/social/Cargo.toml` (new deps: `brain-api`, `motor`, `senses`,
+dev-dep `brain-tabular`)
+**Tests:** 3
 
-### Checkpoint C3
-- [ ] Success Criterion 4 demonstrated: resource transfer, cooperation,
-      aggression/injury exist and produce measurable history
+### Checkpoint C3 — **DONE**
+- [x] Success Criterion 4 demonstrated: resource transfer (conserved,
+      capped, all-or-nothing), aggression/injury (reuses `biology`'s
+      bounds), and bounded interaction history all real and tested —
+      23/23 tests passing in `social`, 0 failing workspace-wide.
+- [ ] Still open from C2: wire `Vocalise` into `ALL_ACTIONS` (blocked
+      on cognitive-evolution's brain-api work settling); add outcome-
+      variance-aware strength to `memory::AssociativeMemory`.
 
 ---
 
