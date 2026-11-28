@@ -17,10 +17,18 @@ full 64-value `senses::Observation` — a summary worth remembering, not
 a raw frame) to a learned `outcome: f32`.
 
 - `observe(signature, outcome, tick)`: if an existing association is
-  within `match_threshold` (Euclidean distance) of `signature`, it's
-  **reinforced** — its outcome is updated and its `strength` increases
-  by `reinforcement_amount` (capped at 1.0). Otherwise a new association
-  is learned, evicting the weakest existing one first if at `capacity`.
+  within `match_threshold` (Euclidean distance) of `signature`, its
+  stored outcome is always updated to the new value (so `predict`
+  always reflects the most recent observation) — but `strength` only
+  **increases** by `reinforcement_amount` (capped at 1.0) if the new
+  outcome is within `outcome_consistency_tolerance` of the previous
+  one; otherwise `strength` **decreases** by the same amount (floored
+  at 0.0). This is what makes `strength` track how *reliably* a
+  signature predicts a given outcome, not just how often it's been
+  observed — two signatures with equal exposure counts end up with
+  different strengths if one was consistently followed by the same
+  outcome and the other wasn't. Otherwise a new association is
+  learned, evicting the weakest existing one first if at `capacity`.
 - `decay()`: call once per tick to reduce every association's
   `strength` by `decay_per_tick` (floored at 0.0). Decay alone never
   removes an entry — only an eviction (triggered by a new, novel
@@ -47,8 +55,9 @@ hardcoded constant:
 | `WorkingMemoryConfig` | `capacity` | max recent items kept | 8 |
 | `AssociativeMemoryConfig` | `capacity` | max associations held | 64 |
 | | `decay_per_tick` | strength lost per `decay()` call | 0.001 |
-| | `reinforcement_amount` | strength gained on match/learn | 0.1 |
+| | `reinforcement_amount` | strength gained (consistent) / lost (inconsistent) on match | 0.1 |
 | | `match_threshold` | distance below which two signatures are "the same" | 0.05 |
+| | `outcome_consistency_tolerance` | max outcome difference still counted as "consistent" | 0.15 |
 | `SpatialMemoryConfig` | `capacity` | max locations held | 32 |
 | | `decay_per_tick` / `reinforcement_amount` | same meaning as above | 0.001 / 0.1 |
 

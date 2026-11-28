@@ -3,22 +3,23 @@
 //! to end — a signal, a real biological outcome, and real associative
 //! memory, wired together with no mocks.
 //!
-//! Important finding, documented rather than hidden: the current
-//! `AssociativeMemory` model tracks *reinforcement count* as strength
-//! and *most recent value* as the predicted outcome. It does not track
-//! outcome *consistency*. So this test does not (and architecturally
-//! cannot, without changing `memory`) prove "a reliably-correlated
-//! signal becomes more strongly remembered than a randomly-paired one"
-//! — both would reinforce equally after the same number of exposures.
-//! What it proves instead, honestly: a signal consistently followed by
-//! a real positive biological outcome (eating) ends up with a learned
-//! prediction that accurately reflects that outcome; the same signal
-//! followed by a different real outcome (resting, no hunger relief)
-//! ends up with a measurably different, correctly-reflective
-//! prediction. That is the actual guarantee this mechanism provides
-//! today — see `crates/memory/src/associative.rs::strength_for`'s doc
-//! comment for the full caveat, and `tasks/todo-communication-social.md`
-//! for this as a named follow-up for a future pass.
+//! `AssociativeMemory::strength_for` now does track outcome
+//! *consistency* (fixed in a later pass — see that module's doc
+//! comment): a signature whose outcome varies wildly between
+//! observations is pulled back down in strength, not just reinforced
+//! by raw exposure count. That fix doesn't change what *this specific
+//! test* can show, though: each scenario below (eating, resting) uses
+//! its own separate `AssociativeMemory`, and within each one the
+//! outcome is perfectly consistent across all `TICKS` repetitions — so
+//! both still end up equally, maximally reinforced, exactly as a
+//! correct consistency-aware model predicts. What this test proves,
+//! honestly: a signal consistently followed by a real positive
+//! biological outcome (eating) ends up with a learned prediction that
+//! accurately reflects that outcome; the same signal followed by a
+//! different real outcome (resting, no hunger relief) ends up with a
+//! measurably different, correctly-reflective prediction — in both
+//! cases, backed by equally strong reinforcement, because each
+//! scenario really was reliable on its own terms.
 
 use biology::{calculate_reward, BiologicalDelta, BiologicalState, RewardWeights, Sex};
 use communication::{
@@ -137,15 +138,18 @@ fn the_same_signal_followed_by_resting_instead_produces_a_different_prediction()
          the same signal paired with a neutral one: eating={eating_prediction} resting={resting_prediction}"
     );
 
-    // Documented model limitation (see module doc): strength tracks
-    // exposure count, not outcome consistency, so it's expected — not
-    // a bug — that both end up equally reinforced despite predicting
-    // very different outcomes.
+    // Both scenarios are internally consistent (every repetition of a
+    // given run applies the exact same outcome), so even a
+    // consistency-aware strength model reinforces both equally here —
+    // see module doc. This is not the "regardless of outcome" gap;
+    // it's two separately-reliable signals, each correctly maximally
+    // reinforced on its own terms.
     let eating_strength = eating_memory.strength_for(&signature).unwrap();
     let resting_strength = resting_memory.strength_for(&signature).unwrap();
     assert!(
         (eating_strength - resting_strength).abs() < 1e-6,
-        "equal exposure count should produce equal strength regardless of outcome, by design"
+        "two independently-consistent signals should reinforce equally, \
+         even though their predicted outcomes differ"
     );
 }
 

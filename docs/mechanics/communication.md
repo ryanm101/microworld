@@ -60,19 +60,19 @@ not built yet.
   integration test (`tests/learned_signal_outcome_association.rs`) uses
   a real `biology::reward::calculate_reward` result, which is the
   intended real-world usage.
-- **Honest limitation, found while proving this (C2.3), not designed
-  around:** `AssociativeMemory`'s `strength` tracks exposure count, not
-  outcome *consistency*. A signal paired with the same real outcome
-  every time and a signal paired with a different real outcome every
-  time end up with **equal strength** after equal exposure counts —
-  only `predict()`'s *value* differs (it always reflects the most
-  recent observation). This means the mechanism can prove "a
-  consistently-paired signal ends up with an accurate learned
-  prediction," but cannot yet prove "a consistently-paired signal is
-  more strongly/durably remembered than a randomly-paired one" without
-  a change to `memory` itself (e.g. tracking outcome variance). Flagged
-  in `tasks/todo-communication-social.md` as a named follow-up, not
-  silently worked around.
+- **Follow-up from C2.3, now resolved:** `AssociativeMemory`'s
+  `strength` used to track only exposure count, not outcome
+  *consistency* — a signal paired with the same real outcome every time
+  and a signal paired with a different real outcome every time ended up
+  with equal strength after equal exposure counts. This is now fixed in
+  `memory` itself (see `docs/mechanics/memory.md`): an inconsistent
+  observation now *reduces* strength instead of increasing it, so a
+  reliably-correlated signal is provably more strongly remembered than
+  an unreliably-correlated one, not just more accurately predicted. The
+  existing integration test still shows equal strength between its two
+  scenarios, but correctly so — each scenario there is internally
+  consistent (the same outcome every tick within a run), which is
+  exactly the case where equal strength is the right answer.
 
 ## How to tweak this
 

@@ -15,11 +15,21 @@ pub struct AssociativeMemoryConfig {
     pub capacity: usize,
     /// Strength lost per `decay()` call (one per tick, typically).
     pub decay_per_tick: f32,
-    /// Strength gained each time an existing association is reinforced.
+    /// Strength gained when an existing association is reinforced by a
+    /// new observation whose outcome is consistent with the one
+    /// already held (within `outcome_consistency_tolerance`); lost,
+    /// symmetrically, when it isn't. See `observe`'s doc comment.
     pub reinforcement_amount: f32,
     /// Euclidean distance below which two signatures are treated as
     /// "the same" association rather than two different ones.
     pub match_threshold: f32,
+    /// Maximum absolute difference between a newly observed outcome
+    /// and an association's current outcome for the two to still count
+    /// as "the same outcome" for reinforcement purposes. Two different
+    /// real reward magnitudes from slightly different biological
+    /// circumstances shouldn't register as a broken prediction; only a
+    /// difference past this tolerance does.
+    pub outcome_consistency_tolerance: f32,
 }
 
 impl Default for AssociativeMemoryConfig {
@@ -29,6 +39,7 @@ impl Default for AssociativeMemoryConfig {
             decay_per_tick: 0.001,
             reinforcement_amount: 0.1,
             match_threshold: 0.05,
+            outcome_consistency_tolerance: 0.15,
         }
     }
 }
@@ -90,15 +101,27 @@ impl AssociativeMemory {
     }
 
     /// Records (or reinforces) that `signature` was followed by
-    /// `outcome` at `tick`. A matching existing association has its
-    /// outcome updated and strength increased; a novel signature is
-    /// learned as a new association, evicting the weakest one first if
-    /// at capacity.
+    /// `outcome` at `tick`. A matching existing association always has
+    /// its stored outcome updated to the latest observation (so
+    /// `predict` always reflects the most recent value) — but strength
+    /// only *increases* when the new outcome is consistent with the
+    /// previous one (within `outcome_consistency_tolerance`); an
+    /// inconsistent outcome *decreases* strength by the same amount
+    /// instead. This is what makes strength a measure of how reliably
+    /// a signature predicts a given outcome, not merely how often it's
+    /// been observed. A novel signature is learned as a new
+    /// association, evicting the weakest one first if at capacity.
     pub fn observe(&mut self, signature: SensorySignature, outcome: f32, tick: u64) {
         if let Some(idx) = self.find_matching_index(&signature) {
             let entry = &mut self.entries[idx];
+            let is_consistent =
+                (outcome - entry.outcome).abs() <= self.config.outcome_consistency_tolerance;
+            entry.strength = if is_consistent {
+                (entry.strength + self.config.reinforcement_amount).min(1.0)
+            } else {
+                (entry.strength - self.config.reinforcement_amount).max(0.0)
+            };
             entry.outcome = outcome;
-            entry.strength = (entry.strength + self.config.reinforcement_amount).min(1.0);
             entry.last_used_tick = tick;
             return;
         }
@@ -148,14 +171,15 @@ impl AssociativeMemory {
 
     /// Returns the current reinforcement strength (0.0..=1.0) for the
     /// closest-matching signature, if any association is within
-    /// `match_threshold`. Strength reflects how many times an
-    /// association has been reinforced (and how recently, relative to
-    /// decay) — it is *not* a measure of how consistent the associated
-    /// outcome has been. Two signatures observed the same number of
-    /// times have equal strength even if one was always followed by
-    /// the same outcome and the other by a different one each time;
-    /// [`predict`](Self::predict) only ever reflects the most recent
-    /// observation, by design (see `docs/mechanics/memory.md`).
+    /// `match_threshold`. Strength reflects both how often an
+    /// association has been observed *and* how consistent those
+    /// observed outcomes have been with each other (within
+    /// `outcome_consistency_tolerance`) — a signature reliably followed
+    /// by the same outcome climbs toward 1.0, while one followed by
+    /// wildly different outcomes each time is pulled back down, even
+    /// at equal exposure count. [`predict`](Self::predict) still only
+    /// ever reflects the single most recent observation, regardless of
+    /// strength (see `docs/mechanics/memory.md`).
     pub fn strength_for(&self, signature: &SensorySignature) -> Option<f32> {
         self.find_matching_index(signature)
             .map(|idx| self.entries[idx].strength)
@@ -194,23 +218,81 @@ mod tests {
     }
 
     #[test]
-    fn strength_for_increases_with_reinforcement_regardless_of_outcome_consistency() {
+    fn strength_climbs_with_repeated_consistent_reinforcement() {
         let mut mem = AssociativeMemory::new(AssociativeMemoryConfig::default());
         mem.observe(signature(1.0), 0.5, 0);
         let after_one = mem.strength_for(&signature(1.0)).unwrap();
-        // Reinforced three more times with a DIFFERENT outcome each
-        // time — strength still climbs; it tracks exposure count, not
-        // whether the outcome was consistent.
+        // Reinforced three more times with the SAME outcome — strength
+        // climbs, since every observation is consistent with the last.
+        mem.observe(signature(1.0), 0.5, 1);
+        mem.observe(signature(1.0), 0.5, 2);
+        mem.observe(signature(1.0), 0.5, 3);
+        let after_four = mem.strength_for(&signature(1.0)).unwrap();
+        assert!(
+            after_four > after_one,
+            "strength should climb with repeated consistent exposure: {after_one} -> {after_four}"
+        );
+        assert_eq!(mem.predict(&signature(1.0)), Some(0.5));
+    }
+
+    #[test]
+    fn strength_drops_with_repeated_inconsistent_reinforcement() {
+        let mut mem = AssociativeMemory::new(AssociativeMemoryConfig::default());
+        mem.observe(signature(1.0), 0.5, 0);
+        let after_one = mem.strength_for(&signature(1.0)).unwrap();
+        // Reinforced three more times with a wildly DIFFERENT outcome
+        // each time — strength is pulled down, not up, despite the
+        // repeated exposure.
         mem.observe(signature(1.0), -0.9, 1);
         mem.observe(signature(1.0), 3.3, 2);
         mem.observe(signature(1.0), 0.0, 3);
         let after_four = mem.strength_for(&signature(1.0)).unwrap();
         assert!(
-            after_four > after_one,
-            "strength should climb with repeated exposure: {after_one} -> {after_four}"
+            after_four < after_one,
+            "strength should drop with repeated inconsistent exposure: {after_one} -> {after_four}"
         );
-        // predict() only ever reflects the most recent outcome.
+        // predict() still only ever reflects the most recent outcome,
+        // regardless of how weak/strong the association now is.
         assert_eq!(mem.predict(&signature(1.0)), Some(0.0));
+    }
+
+    #[test]
+    fn strength_reflects_outcome_consistency_not_just_exposure_count() {
+        let mut consistent = AssociativeMemory::new(AssociativeMemoryConfig::default());
+        let mut inconsistent = AssociativeMemory::new(AssociativeMemoryConfig::default());
+
+        // Exactly four observations each, same signature in both cases.
+        for (tick, outcome) in [0.5, 0.5, 0.5, 0.5].into_iter().enumerate() {
+            consistent.observe(signature(1.0), outcome, tick as u64);
+        }
+        for (tick, outcome) in [0.5, -0.9, 3.3, 0.0].into_iter().enumerate() {
+            inconsistent.observe(signature(1.0), outcome, tick as u64);
+        }
+
+        let consistent_strength = consistent.strength_for(&signature(1.0)).unwrap();
+        let inconsistent_strength = inconsistent.strength_for(&signature(1.0)).unwrap();
+        assert!(
+            consistent_strength > inconsistent_strength,
+            "equal exposure count should no longer mean equal strength: \
+             consistent={consistent_strength} inconsistent={inconsistent_strength}"
+        );
+    }
+
+    #[test]
+    fn strength_never_leaves_the_zero_to_one_bound_under_sustained_inconsistency() {
+        let mut mem = AssociativeMemory::new(AssociativeMemoryConfig::default());
+        mem.observe(signature(1.0), 0.0, 0);
+        for i in 1..200u64 {
+            // Alternate wildly so every step after the first is
+            // "inconsistent" with the one before it.
+            let outcome = if i % 2 == 0 { 10.0 } else { -10.0 };
+            mem.observe(signature(1.0), outcome, i);
+            let strength = mem.strength_for(&signature(1.0)).unwrap();
+            assert!(
+                (0.0..=1.0).contains(&strength),
+                "strength left its documented bound: {strength}"
+            );
+        }
     }
 
     #[test]
@@ -251,6 +333,7 @@ mod tests {
             match_threshold: 0.0001,
             decay_per_tick: 0.05,
             reinforcement_amount: 0.1,
+            ..Default::default()
         });
         mem.observe(signature(1.0), 10.0, 0);
         // Decay signature 1.0 for a long time without ever reinforcing it.
