@@ -94,3 +94,36 @@ order (handled by `make build-esp32`):
 No physical board was used — this is the build-only smoke test A1.4
 scoped for. Flashing/running on real hardware is `SPEC-physical-deployment.md`'s
 job, not this task's.
+
+## Known gotcha: stale CMake cache after switching invocation style
+
+`esp-idf-sys` can build two ways: (1) via the manually-sourced
+`~/esp-idf/export.sh` (what `make build-esp32` does, `IDF_PATH` set to
+`~/esp-idf`), or (2) by running `cargo build --release` directly from
+`platforms/esp32` in an unsourced shell, in which case `embuild`
+auto-bootstraps and manages its own separate ESP-IDF checkout under
+`platforms/esp32/.embuild/espressif/esp-idf/v5.3` (gitignored).
+
+Both work fine **independently**, starting from a clean build cache.
+But CMake's generated build directory
+(`platforms/esp32/target/xtensa-esp32s3-espidf/release/build/`) bakes
+in an absolute source path. If you build once via style (1) and then
+once via style (2) (or vice versa — e.g. two different agents/sessions
+verifying the same checkout differently), the second build fails with:
+
+```
+CMake Error: The source ".../.embuild/espressif/esp-idf/v5.3/components/bootloader/subproject/CMakeLists.txt"
+does not match the source ".../esp-idf/components/bootloader/subproject/CMakeLists.txt"
+used to generate cache. Re-run cmake with a different source directory.
+```
+
+This is a stale-cache artifact, not a code regression. Fix:
+
+```sh
+rm -rf platforms/esp32/target/xtensa-esp32s3-espidf/release/build
+```
+
+then rebuild with whichever style you're using. Encountered and fixed
+this way twice during Phase B hardening (once after the migration
+IndividualRecord-wiring pass, once after B5.1) — both times the actual
+source code was unaffected; only the cache was stale.
