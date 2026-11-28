@@ -25,6 +25,14 @@ mod tests {
     }
 
     #[test]
+    fn individual_id_round_trips_through_postcard() {
+        let id = IndividualId::new(12345);
+        let bytes = postcard::to_allocvec(&id).unwrap();
+        let decoded: IndividualId = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(id, decoded);
+    }
+
+    #[test]
     fn distinct_identifier_types_are_not_interchangeable() {
         // This is a compile-time guarantee, not a runtime one: WorldId and
         // RegionId both wrap a u64 but are distinct nominal types, so the
@@ -94,6 +102,7 @@ define_identifier!(NodeId);
 define_identifier!(HardwareId);
 define_identifier!(CheckpointId);
 define_identifier!(TransactionId);
+define_identifier!(IndividualId);
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,

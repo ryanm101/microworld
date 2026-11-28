@@ -589,17 +589,23 @@ regeneration, depletion.
 
 ### B2 — Individuals
 
-#### Task B2.1: `biology` crate
+#### Task B2.1: `biology` crate — **DONE**
 **Description:** Individual state (age/health/hunger/thirst/energy/
 temperature/fertility/pregnancy), inherited trait struct, death.
 **Acceptance criteria:**
-- [ ] All biological values stay within validated bounds
-- [ ] An individual that dies stops being eligible for any further
-      action
+- [x] All biological values stay within validated bounds (every mutator
+      clamps to 0.0..=1.0; `Traits` clamps on construction; property
+      test over 10,000 pseudo-random deltas)
+- [x] An individual that dies stops being eligible for any further
+      action (every mutator returns `Err(DeadIndividualError)` once
+      dead, verified state is unchanged after a rejected update, and
+      every mutator is checked, not just one)
 **Verification:**
-- [ ] `cargo test -p biology` (incl. property test for bounds)
+- [x] `cargo test -p biology` (10 passing, incl. the bounds property
+      test and the full-mutator-rejection test)
 **Dependencies:** Checkpoint A5
-**Files:** `crates/biology/src/*.rs`
+**Files:** `crates/biology/src/{lib,traits}.rs`,
+`crates/identifiers/src/lib.rs` (added `IndividualId`, needed by B2.4)
 **Estimated scope:** M
 
 #### Task B2.2: `senses` crate

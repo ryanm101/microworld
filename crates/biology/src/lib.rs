@@ -1,0 +1,259 @@
+//! Individual biological state: bounded vitals, inherited traits, and
+//! permanent death.
+//!
+//! Every mutating method on [`BiologicalState`] is guarded: once an
+//! individual is dead, no further update is accepted. This isn't just
+//! documentation — [`DeadIndividualError`] is returned, and callers that
+//! ignore it will find the state genuinely unchanged.
+
+mod traits;
+
+pub use traits::Traits;
+
+/// An individual's biological sex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Sex {
+    Female,
+    Male,
+}
+
+/// Returned by any mutating method once an individual has died.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("individual is dead and cannot be updated further")]
+pub struct DeadIndividualError;
+
+/// Bounded biological state. Every 0.0..=1.0 field is clamped on every
+/// write; `age_ticks` only ever increases.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BiologicalState {
+    age_ticks: f32,
+    sex: Sex,
+    health: f32,
+    hunger: f32,
+    thirst: f32,
+    energy: f32,
+    temperature: f32,
+    pain: f32,
+    pregnant: bool,
+    alive: bool,
+}
+
+impl BiologicalState {
+    /// A healthy newborn/founder: full health and energy, no hunger,
+    /// thirst, or pain, body temperature at its ideal midpoint.
+    pub fn founder(sex: Sex) -> Self {
+        Self {
+            age_ticks: 0.0,
+            sex,
+            health: 1.0,
+            hunger: 0.0,
+            thirst: 0.0,
+            energy: 1.0,
+            temperature: 0.5,
+            pain: 0.0,
+            pregnant: false,
+            alive: true,
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive
+    }
+
+    pub fn sex(&self) -> Sex {
+        self.sex
+    }
+
+    pub fn age_ticks(&self) -> f32 {
+        self.age_ticks
+    }
+
+    pub fn health(&self) -> f32 {
+        self.health
+    }
+
+    pub fn hunger(&self) -> f32 {
+        self.hunger
+    }
+
+    pub fn thirst(&self) -> f32 {
+        self.thirst
+    }
+
+    pub fn energy(&self) -> f32 {
+        self.energy
+    }
+
+    pub fn temperature(&self) -> f32 {
+        self.temperature
+    }
+
+    pub fn pain(&self) -> f32 {
+        self.pain
+    }
+
+    pub fn is_pregnant(&self) -> bool {
+        self.pregnant
+    }
+
+    fn guard(&self) -> Result<(), DeadIndividualError> {
+        if self.alive {
+            Ok(())
+        } else {
+            Err(DeadIndividualError)
+        }
+    }
+
+    pub fn adjust_health(&mut self, delta: f32) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        self.health = (self.health + delta).clamp(0.0, 1.0);
+        if self.health <= 0.0 {
+            self.alive = false;
+        }
+        Ok(())
+    }
+
+    pub fn adjust_hunger(&mut self, delta: f32) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        self.hunger = (self.hunger + delta).clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    pub fn adjust_thirst(&mut self, delta: f32) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        self.thirst = (self.thirst + delta).clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    pub fn adjust_energy(&mut self, delta: f32) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        self.energy = (self.energy + delta).clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    pub fn adjust_temperature(&mut self, delta: f32) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        self.temperature = (self.temperature + delta).clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    pub fn adjust_pain(&mut self, delta: f32) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        self.pain = (self.pain + delta).clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    pub fn set_pregnant(&mut self, pregnant: bool) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        self.pregnant = pregnant;
+        Ok(())
+    }
+
+    /// Advance age. Also applies death-by-old-age once `age_ticks`
+    /// reaches `lifespan_ticks` (an inherited trait, not stored here).
+    pub fn advance_age(
+        &mut self,
+        delta_ticks: f32,
+        lifespan_ticks: f32,
+    ) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        assert!(delta_ticks >= 0.0, "age cannot move backwards");
+        self.age_ticks += delta_ticks;
+        if self.age_ticks >= lifespan_ticks {
+            self.alive = false;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_founder_starts_healthy_with_no_hunger_thirst_or_pain() {
+        let state = BiologicalState::founder(Sex::Female);
+        assert!(state.is_alive());
+        assert_eq!(state.health(), 1.0);
+        assert_eq!(state.hunger(), 0.0);
+        assert_eq!(state.thirst(), 0.0);
+        assert_eq!(state.pain(), 0.0);
+        assert_eq!(state.age_ticks(), 0.0);
+        assert!(!state.is_pregnant());
+    }
+
+    #[test]
+    fn health_never_goes_below_zero_even_with_a_huge_negative_delta() {
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_health(-100.0).unwrap();
+        assert_eq!(state.health(), 0.0);
+    }
+
+    #[test]
+    fn hunger_never_exceeds_one_even_with_a_huge_positive_delta() {
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_hunger(100.0).unwrap();
+        assert_eq!(state.hunger(), 1.0);
+    }
+
+    #[test]
+    fn health_reaching_zero_kills_the_individual() {
+        let mut state = BiologicalState::founder(Sex::Female);
+        state.adjust_health(-1.0).unwrap();
+        assert!(!state.is_alive());
+    }
+
+    #[test]
+    fn reaching_lifespan_kills_the_individual_of_old_age() {
+        let mut state = BiologicalState::founder(Sex::Female);
+        state.advance_age(1000.0, 1000.0).unwrap();
+        assert!(!state.is_alive());
+    }
+
+    #[test]
+    fn a_dead_individual_rejects_every_further_update_and_state_stays_unchanged() {
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_health(-1.0).unwrap();
+        assert!(!state.is_alive());
+
+        let hunger_before = state.hunger();
+        let result = state.adjust_hunger(0.5);
+        assert_eq!(result, Err(DeadIndividualError));
+        assert_eq!(
+            state.hunger(),
+            hunger_before,
+            "state must not change when the update is rejected"
+        );
+
+        // Every other mutator must reject too, not just the one tested above.
+        assert_eq!(state.adjust_thirst(0.1), Err(DeadIndividualError));
+        assert_eq!(state.adjust_energy(0.1), Err(DeadIndividualError));
+        assert_eq!(state.adjust_temperature(0.1), Err(DeadIndividualError));
+        assert_eq!(state.adjust_pain(0.1), Err(DeadIndividualError));
+        assert_eq!(state.set_pregnant(true), Err(DeadIndividualError));
+        assert_eq!(state.advance_age(1.0, 1000.0), Err(DeadIndividualError));
+    }
+
+    #[test]
+    fn bounded_fields_stay_in_range_under_many_pseudo_random_deltas() {
+        let mut state = BiologicalState::founder(Sex::Female);
+        let mut rng: u64 = 0x1234_5678;
+        for _ in 0..10_000 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let delta = ((rng >> 40) as f32 / 1_000.0) - 8.0;
+            let _ = state.adjust_hunger(delta);
+            let _ = state.adjust_thirst(delta);
+            let _ = state.adjust_energy(delta);
+            let _ = state.adjust_temperature(delta);
+            let _ = state.adjust_pain(delta);
+            if !state.is_alive() {
+                break;
+            }
+            assert!((0.0..=1.0).contains(&state.hunger()));
+            assert!((0.0..=1.0).contains(&state.thirst()));
+            assert!((0.0..=1.0).contains(&state.energy()));
+            assert!((0.0..=1.0).contains(&state.temperature()));
+            assert!((0.0..=1.0).contains(&state.pain()));
+        }
+    }
+}

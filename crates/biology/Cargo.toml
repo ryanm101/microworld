@@ -1,0 +1,9 @@
+[package]
+name = "biology"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+identifiers = { path = "../identifiers" }
+serde.workspace = true
+thiserror.workspace = true
