@@ -24,6 +24,7 @@ members = [
     "crates/brain/linear",
     "crates/brain/feed_forward",
     "crates/brain/recurrent",
+    "crates/brain/genome",
     "crates/evolution",
     "crates/communication",
     "crates/social",

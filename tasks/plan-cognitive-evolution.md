@@ -59,13 +59,22 @@ round-trips through `snapshot`/`from_snapshot`.
 learn from real `Experience`, and round-trip through checkpoint/
 restore. Human review pending before starting C4 (brain genome).
 
-### Phase C4 — Brain genome (not started)
-- [ ] C4.1 Brain genome representation (architecture, learning
-      algorithm, neuron/connection genes, learning_rate, discount_factor,
-      exploration_rate, memory_capacity, plasticity) — likely a new
-      module, `crates/genome`'s existing trait-genome vs. this brain
-      genome are distinct concerns per SPEC §24.3; decide placement
-      (new `crates/genome/src/brain.rs` module vs. standalone) in C4.
+### Phase C4 — Brain genome (done)
+- [x] C4.1 Brain genome representation — **placement decided: standalone
+      crate `crates/brain/genome`**, not a module inside `crates/genome`.
+      `crates/genome` is explicitly scoped to biological trait genes and
+      its own doc comment excludes cognitive/acquired state; forcing
+      brain genome in there would couple it to `brain-api` for no
+      benefit. `crates/brain/genome` sits alongside the other
+      `crates/brain/*` crates it describes. `BrainGenome` carries
+      architecture (reusing `brain_api::BrainArchitecture`),
+      learning_rate/discount_factor/exploration_rate/memory_capacity/
+      plasticity, and placeholder `neuron_genes`/`connection_genes`
+      (NEAT-style, representation only — no mutation operator yet).
+      Validated against a configurable `BrainGenomeBounds`, rejecting
+      (not clamping) out-of-range or non-finite values. 7 tests,
+      `docs/mechanics/brain-genome.md` written. No new trait needed
+      (pure data representation).
 
 ### Phase C5 — Structural mutation (not started)
 - [ ] C5.1 `crates/evolution`: NEAT-inspired add/remove neuron/
@@ -102,5 +111,5 @@ restore. Human review pending before starting C4 (brain genome).
 | Parameter memory (Success Criterion 7) never gets measured until too late | Medium | Measure per-architecture parameter memory as each architecture lands (C1–C3), not deferred to the end |
 
 ## Open Questions
-- Exact placement of the brain genome (new module vs. standalone crate) — resolve at the start of C4.
+- ~~Exact placement of the brain genome~~ — resolved in C4: standalone `crates/brain/genome`.
 - Whether C5's structural mutation needs its own crate (`crates/evolution`, already scaffolded) or should live inside the genome module — current scaffold assumes a separate crate; revisit if C4/C5 turn out tightly coupled enough to merge.

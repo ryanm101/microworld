@@ -94,8 +94,30 @@ output layer, per SPEC §21.7. Genuinely stateful across calls — see
       through checkpoint including temporal state — verified
 - [ ] Review with human before starting C4 (brain genome)
 
-## Phase C4 — Brain genome (not started)
-*(Deferred — see plan; resolve module-placement open question first.)*
+## Phase C4 — Brain genome (done)
+
+#### Task C4.1: `brain-genome` — brain genome representation
+**Description:** `BrainGenome` (architecture tag reusing
+`brain_api::BrainArchitecture`, learning_rate/discount_factor/
+exploration_rate/memory_capacity/plasticity, placeholder
+`NeuronGene`/`ConnectionGene` lists) in a new standalone crate
+`crates/brain/genome` (see plan doc for the placement decision).
+Representation only — no mutation/energy-cost/recombination logic
+(those are C5/C6/C7).
+**Acceptance criteria:**
+- [x] Constructs successfully within configurable `BrainGenomeBounds`
+- [x] Out-of-range or non-finite scalar values are rejected, not clamped
+- [x] Serde round-trip is exact
+**Verification:**
+- [x] `cargo test -p brain-genome` (7 passing)
+**Dependencies:** `brain-api` (done)
+**Files:** `crates/brain/genome/{Cargo.toml,src/lib.rs}`,
+`docs/mechanics/brain-genome.md`
+**Estimated scope:** M
+
+### Checkpoint C4
+- [x] Brain genome representation exists, validated, round-trips
+- [ ] Review with human before starting C5 (structural mutation)
 
 ## Phase C5 — Structural mutation (not started)
 *(Deferred — see plan.)*

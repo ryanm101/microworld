@@ -1,0 +1,12 @@
+[package]
+name = "brain-genome"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+brain-api = { path = "../api" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
