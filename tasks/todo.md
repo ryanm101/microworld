@@ -82,13 +82,15 @@ ESP-IDF `std` target; wire into `make build`.
 
 ### A2 — Transport
 
-#### Task A2.1: `Transport` trait in `platform-api`
+#### Task A2.1: `Transport` trait in `platform-api` — **DONE**
 **Description:** Define `trait Transport { fn send(...); fn receive(...); }`
 and its error type, per `SPEC-infrastructure.md` §platform-api.
 **Acceptance criteria:**
-- [ ] Trait compiles; a mock implementation satisfies it in a test
+- [x] Trait compiles; a mock implementation satisfies it in a test
 **Verification:**
-- [ ] `cargo test -p platform-api`
+- [x] `cargo test -p platform-api` (3 passing: happy-path round trip,
+      empty-receive, and a negative case asserting a send error is
+      propagated rather than swallowed)
 **Dependencies:** A1.1
 **Files:** `crates/platform-api/src/transport.rs`
 **Estimated scope:** S

@@ -1,1 +1,6 @@
-//! Placeholder crate. Real content (Transport/Storage/Clock traits) lands in Phase A2.
+//! Platform abstraction traits. Storage/Clock/RandomSource land alongside
+//! their consumers in later tasks; `Transport` is the first.
+
+mod transport;
+
+pub use transport::{NetworkPacket, Transport, TransportError};
