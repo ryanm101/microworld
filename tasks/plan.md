@@ -45,7 +45,7 @@ Tasks are recorded with full detail in `tasks/todo.md`. Index below.
 #### A1 — Workspace Foundation
 - [x] A1.1 Initialize Cargo workspace, Makefile, repo skeleton
 - [x] A1.2 Implement `identifiers` crate
-- [ ] A1.3 Implement `protocol` crate (message envelope + versioning)
+- [x] A1.3 Implement `protocol` crate (message envelope + versioning)
 - [ ] A1.4 Set up ESP32 build-only cross-compilation target
 
 **Checkpoint A1:** `make build && make test && make lint` pass on Linux;

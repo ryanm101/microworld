@@ -42,10 +42,10 @@ Index in `tasks/plan.md`. Specs: `SPEC-infrastructure.md` (Phase A),
 **Description:** `Envelope` struct per `SPEC-infrastructure.md`'s Code
 Style section; `postcard` serialization; checksum compute/verify.
 **Acceptance criteria:**
-- [ ] Envelope round-trips through serde+postcard byte-for-byte
-- [ ] Checksum mismatch is detected and rejected
+- [x] Envelope round-trips through serde+postcard byte-for-byte
+- [x] Checksum mismatch is detected and rejected
 **Verification:**
-- [ ] `cargo test -p protocol`
+- [x] `cargo test -p protocol`
 **Dependencies:** A1.2
 **Files:** `crates/protocol/src/envelope.rs`, `crates/protocol/src/lib.rs`
 **Estimated scope:** S
