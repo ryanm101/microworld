@@ -176,7 +176,40 @@ against a live stack.
 (CORS layer), `applications/observatory-api/Cargo.toml` (`tower-http` dep)
 **Estimated scope:** M (first slice)
 
-#### Task W4.2: World/regional/individual/cognitive views — not started
+#### Task W4.1b: Hardened against `frontend-ui-engineering` checklist — **DONE**
+**Description:** Replaced the default Vite/Svelte scaffold CSS (purple
+"AI aesthetic" marketing template) with a real dark, data-dense design
+system (spacing scale, semantic color tokens, type hierarchy). Split
+`App.svelte` into `StatusPanel`/`ClockHistoryPanel`/`WorldCanvas`
+components (data fetching separated from presentation). Added real
+loading/error/empty states for every data source. Added a typed,
+shape-validated API client (`lib/api.ts`/`lib/types.ts` — third-party
+responses checked before use, not trusted). Added real keyboard-
+accessible interactive elements (world ID selector, refresh button),
+one `<h1>` with logical heading nesting, an `aria-live="polite"` status
+region, and an `aria-hidden` + visually-hidden text equivalent for the
+PixiJS canvas (invisible to screen readers by default). Added a basic
+clock-history view using already-exposed API data — this is the start
+of W4.2's "world view," not the full regional/individual/cognitive set
+(individual-level view still blocked on `observatory-api` not exposing
+individual data yet).
+**Verified for real:** `scripts/responsive-check.mjs` (320/768/1024/
+1440px — no horizontal overflow, zero console errors at any width,
+screenshots saved) and `scripts/a11y-check.mjs` (exactly one `<h1>`,
+zero unlabeled inputs, `aria-live=polite` present, canvas `aria-hidden`
+confirmed, visually-hidden text equivalents present) against a real
+running stack via headless Chromium. `npm run check`/`npm run build`
+both 0 errors/warnings.
+**Deviation handled:** the clock-history API response shape changed
+concurrently under this work (a parallel `observatory-api` hardening
+pass added cursor pagination: `{data, next_cursor}` instead of a bare
+array) — adapted the frontend to the new real shape rather than
+reverting it.
+**Files:** `web/observatory/src/{App.svelte,app.css,lib/*,components/*}`,
+`web/observatory/scripts/{a11y-check,responsive-check}.mjs`
+**Estimated scope:** M
+
+#### Task W4.2: World/regional/individual/cognitive views — partially started (status + clock history; individual view blocked on backend data not yet exposed)
 #### Task W4.3: Historical replay UI (consumes W5's replay endpoint) — not started
 
 ## W5 — Historical replay correctness — **DONE**
