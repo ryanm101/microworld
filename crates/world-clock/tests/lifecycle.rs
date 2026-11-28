@@ -1,14 +1,15 @@
-//! A4.2 verification: `cargo test -p world-clock -- lifecycle`.
+//! A4.2/A5.3 verification: `cargo test -p world-clock -- lifecycle`.
 
 mod support;
 
 use consensus::LifecycleState;
 use support::{build_cluster, new_network};
+use world_clock::checkpoint::report_checkpoint_complete;
 use world_clock::lifecycle::{commit_resume, request_pause, request_resume, LifecycleError};
 use world_clock::tick::{ack_tick, configure_required_regions, start_world};
 
 #[tokio::test]
-async fn pausing_waits_for_the_in_flight_tick_to_complete_before_freezing() {
+async fn pausing_waits_for_the_in_flight_tick_to_complete_before_checkpointing() {
     let net = new_network(10);
     let nodes = build_cluster(&net, 1).await;
     start_world(&nodes[0].raft).await.unwrap();
@@ -32,14 +33,58 @@ async fn pausing_waits_for_the_in_flight_tick_to_complete_before_freezing() {
     ack_tick(&nodes[0].raft, 2, 0).await.unwrap();
     assert_eq!(
         nodes[0].management_state().lifecycle,
-        LifecycleState::Paused,
-        "once every region completes the final tick, the world must freeze"
+        LifecycleState::Checkpointing,
+        "once every region completes the final tick, the world must freeze into \
+         Checkpointing — not Paused directly; checkpoints still need to be confirmed"
     );
     assert_eq!(
         nodes[0].management_state().authorized_tick,
         0,
         "the authorized tick must not advance past the one just completed"
     );
+}
+
+#[tokio::test]
+async fn checkpointing_waits_for_every_region_before_freezing_to_paused() {
+    let net = new_network(16);
+    let nodes = build_cluster(&net, 1).await;
+    start_world(&nodes[0].raft).await.unwrap();
+    configure_required_regions(&nodes[0].raft, vec![1, 2])
+        .await
+        .unwrap();
+    request_pause(&nodes[0].raft).await.unwrap();
+    ack_tick(&nodes[0].raft, 1, 0).await.unwrap();
+    ack_tick(&nodes[0].raft, 2, 0).await.unwrap();
+    assert_eq!(
+        nodes[0].management_state().lifecycle,
+        LifecycleState::Checkpointing
+    );
+
+    report_checkpoint_complete(&nodes[0].raft, 1, 100, 0xAAAA)
+        .await
+        .unwrap();
+    assert_eq!(
+        nodes[0].management_state().lifecycle,
+        LifecycleState::Checkpointing,
+        "one of two required regions' checkpoints is not enough to reach Paused"
+    );
+
+    report_checkpoint_complete(&nodes[0].raft, 2, 200, 0xBBBB)
+        .await
+        .unwrap();
+    assert_eq!(
+        nodes[0].management_state().lifecycle,
+        LifecycleState::Paused,
+        "every required region's checkpoint reported — now it's safe to call Paused"
+    );
+}
+
+async fn pause_tick_and_checkpoint_single_node(nodes: &[support::TestNode]) {
+    request_pause(&nodes[0].raft).await.unwrap();
+    ack_tick(&nodes[0].raft, 1, 0).await.unwrap();
+    report_checkpoint_complete(&nodes[0].raft, 1, 1, 1)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -50,8 +95,7 @@ async fn no_tick_advancing_operation_succeeds_while_paused() {
     configure_required_regions(&nodes[0].raft, vec![1])
         .await
         .unwrap();
-    request_pause(&nodes[0].raft).await.unwrap();
-    ack_tick(&nodes[0].raft, 1, 0).await.unwrap(); // -> Paused
+    pause_tick_and_checkpoint_single_node(&nodes).await; // -> Paused
     assert_eq!(
         nodes[0].management_state().lifecycle,
         LifecycleState::Paused
@@ -90,8 +134,7 @@ async fn committing_resume_without_requesting_it_first_is_rejected() {
     configure_required_regions(&nodes[0].raft, vec![1])
         .await
         .unwrap();
-    request_pause(&nodes[0].raft).await.unwrap();
-    ack_tick(&nodes[0].raft, 1, 0).await.unwrap(); // -> Paused
+    pause_tick_and_checkpoint_single_node(&nodes).await; // -> Paused
     assert_eq!(
         nodes[0].management_state().lifecycle,
         LifecycleState::Paused
@@ -118,8 +161,7 @@ async fn a_full_pause_then_resume_cycle_returns_to_running_and_authorizes_the_ne
         .await
         .unwrap();
 
-    request_pause(&nodes[0].raft).await.unwrap();
-    ack_tick(&nodes[0].raft, 1, 0).await.unwrap(); // -> Paused at tick 0
+    pause_tick_and_checkpoint_single_node(&nodes).await; // -> Paused at tick 0
     request_resume(&nodes[0].raft).await.unwrap();
     assert_eq!(
         nodes[0].management_state().lifecycle,

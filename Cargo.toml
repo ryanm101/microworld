@@ -9,6 +9,8 @@ members = [
     "crates/persistence",
     "crates/platform-api",
     "platforms/linux",
+    "applications/genesis-cli",
+    "applications/region-node",
 ]
 # platforms/esp32 is intentionally excluded: it needs its own toolchain
 # (the `esp` Xtensa channel), target, and linker, pinned via its own

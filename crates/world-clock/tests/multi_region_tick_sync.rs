@@ -84,6 +84,28 @@ async fn pausing_halts_progression_and_resuming_continues_it() {
     }
     for node in &nodes {
         assert!(
+            wait_for_lifecycle(node, consensus::LifecycleState::Checkpointing, CONVERGE).await,
+            "the tick barrier alone must land every node in Checkpointing, node {} was {:?}",
+            node.id,
+            node.management_state().lifecycle
+        );
+    }
+    for &region in &ALL_REGIONS {
+        let leader_id = wait_for_leader(&nodes, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let leader = nodes.iter().find(|n| n.id == leader_id).unwrap();
+        world_clock::checkpoint::report_checkpoint_complete(
+            &leader.raft,
+            region,
+            region,
+            region as u32,
+        )
+        .await
+        .unwrap();
+    }
+    for node in &nodes {
+        assert!(
             wait_for_lifecycle(node, consensus::LifecycleState::Paused, CONVERGE).await,
             "every node's replicated state must show Paused, node {} was {:?}",
             node.id,

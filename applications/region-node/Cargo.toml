@@ -1,0 +1,14 @@
+[package]
+name = "region-node"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+consensus = { path = "../../crates/consensus" }
+world-clock = { path = "../../crates/world-clock" }
+identifiers = { path = "../../crates/identifiers" }
+transport = { path = "../../crates/transport" }
+platforms-linux = { path = "../../platforms/linux" }
+platform-api = { path = "../../crates/platform-api" }
+openraft = { version = "0.9", features = ["serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }

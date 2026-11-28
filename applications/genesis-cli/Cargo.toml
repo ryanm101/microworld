@@ -1,0 +1,17 @@
+[package]
+name = "genesis-cli"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+consensus = { path = "../../crates/consensus" }
+world-clock = { path = "../../crates/world-clock" }
+persistence = { path = "../../crates/persistence" }
+identifiers = { path = "../../crates/identifiers" }
+transport = { path = "../../crates/transport" }
+openraft = { version = "0.9", features = ["serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

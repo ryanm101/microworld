@@ -1,0 +1,266 @@
+//! Real OS-process regional node: a Raft cluster member communicating
+//! over actual UDP (not the in-memory simulated transport used by the
+//! test suites). Proves the shared consensus/clock engine runs as
+//! genuinely separate processes, not just in-process test harnesses.
+//!
+//! Usage:
+//!   region-node --node-id=1 --bind=127.0.0.1:9001 \
+//!     --peer=2=127.0.0.1:9002 --peer=3=127.0.0.1:9003 ... \
+//!     --voters=1,2,3,4,5 --learners=6 --storage-dir=/tmp/region-1 \
+//!     [--bootstrap]
+//!
+//! `--bootstrap` is passed to exactly one node (by convention, the
+//! lowest voter id) — it calls `Raft::initialize`, adds learners, starts
+//! the world, and configures every node id as a required region. Other
+//! nodes start passively and begin participating once RPCs arrive.
+//!
+//! Scoping note: there is no admin wire protocol yet (see
+//! `genesis-cli`'s module doc) — this binary runs the engine but isn't
+//! reachable by `genesis-cli` over the network. Each region acks every
+//! tick immediately (there is no biology/simulation workload in Phase A
+//! to wait on), which is enough to prove the distributed tick barrier,
+//! consensus, and persistence actually work across real processes.
+
+use consensus::{run_pump, GenesisNetworkFactory, GenesisStorage, NetworkShared};
+use identifiers::{IncarnationId, NodeId, WorldId};
+use openraft::storage::Adaptor;
+use openraft::{BasicNode, Config, Raft};
+use platforms_linux::UdpTransport;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use transport::{ReliableChannel, ReliableChannelConfig};
+
+struct Args {
+    node_id: u64,
+    bind: SocketAddr,
+    peers: Vec<(u64, SocketAddr)>,
+    voters: Vec<u64>,
+    learners: Vec<u64>,
+    storage_dir: String,
+    bootstrap: bool,
+}
+
+fn parse_args() -> Args {
+    let mut node_id = None;
+    let mut bind = None;
+    let mut peers = Vec::new();
+    let mut voters = Vec::new();
+    let mut learners = Vec::new();
+    let mut storage_dir = None;
+    let mut bootstrap = false;
+
+    for arg in std::env::args().skip(1) {
+        if arg == "--bootstrap" {
+            bootstrap = true;
+        } else if let Some(v) = arg.strip_prefix("--node-id=") {
+            node_id = Some(v.parse().expect("--node-id must be a u64"));
+        } else if let Some(v) = arg.strip_prefix("--bind=") {
+            bind = Some(v.parse().expect("--bind must be HOST:PORT"));
+        } else if let Some(v) = arg.strip_prefix("--storage-dir=") {
+            storage_dir = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--peer=") {
+            let (id, addr) = v.split_once('=').expect("--peer must be ID=HOST:PORT");
+            peers.push((
+                id.parse().expect("peer id must be a u64"),
+                addr.parse().expect("peer addr must be HOST:PORT"),
+            ));
+        } else if let Some(v) = arg.strip_prefix("--voters=") {
+            voters = v.split(',').map(|s| s.parse().unwrap()).collect();
+        } else if let Some(v) = arg.strip_prefix("--learners=") {
+            learners = v
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse().unwrap())
+                .collect();
+        }
+    }
+
+    Args {
+        node_id: node_id.expect("--node-id is required"),
+        bind: bind.expect("--bind is required"),
+        peers,
+        voters,
+        learners,
+        storage_dir: storage_dir.expect("--storage-dir is required"),
+        bootstrap,
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args = parse_args();
+    let node_id = NodeId::new(args.node_id);
+
+    let mut udp = UdpTransport::bind(args.bind).expect("failed to bind UDP socket");
+    for (peer_id, addr) in &args.peers {
+        udp.register_peer(NodeId::new(*peer_id), *addr);
+    }
+    println!(
+        "region-node {} listening on {}",
+        args.node_id,
+        udp.local_addr()
+    );
+
+    let channel = ReliableChannel::new(
+        node_id,
+        udp,
+        WorldId::new(1),
+        IncarnationId::new(1),
+        ReliableChannelConfig {
+            max_fragment_size: 1024,
+            retry_interval_ticks: 50,
+            inbound_queue_capacity: 256,
+            dedup_cache_capacity: 2048,
+        },
+    );
+    let shared = NetworkShared::new(channel);
+    let factory = GenesisNetworkFactory::new(shared.clone());
+
+    let storage_path = std::path::Path::new(&args.storage_dir).join("consensus.log");
+    let storage = GenesisStorage::open_durable(&storage_path)
+        .unwrap_or_else(|e| panic!("failed to open durable storage at {storage_path:?}: {e}"));
+    let (log_store, state_machine) = Adaptor::new(storage.clone());
+
+    let config = Arc::new(
+        Config {
+            heartbeat_interval: 250,
+            election_timeout_min: 1000,
+            election_timeout_max: 2000,
+            ..Default::default()
+        }
+        .validate()
+        .expect("config must be valid"),
+    );
+    let raft = Raft::new(args.node_id, config, factory, log_store, state_machine)
+        .await
+        .expect("raft construction should not fail");
+    shared.attach_local_raft(raft.clone());
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let pump = tokio::spawn(run_pump(shared, shutdown_rx));
+
+    if args.bootstrap {
+        let mut members = BTreeMap::new();
+        for &voter in &args.voters {
+            members.insert(voter, BasicNode::default());
+        }
+        raft.initialize(members)
+            .await
+            .expect("initialize should succeed");
+
+        // `initialize` only commits the membership config; leader
+        // election still happens asynchronously. The caught bug here
+        // (found by the OS-process smoke test, not the in-process
+        // simulated-network tests): calling a client_write before a
+        // leader exists fails with "has to forward request to: None,
+        // None", since there's no leader yet to forward to.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if raft.metrics().borrow().current_leader == Some(args.node_id) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "bootstrap node {} never became leader after initialize",
+                    args.node_id
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        println!(
+            "region-node {}: cluster initialized, bootstrapping",
+            args.node_id
+        );
+
+        for &learner in &args.learners {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match raft.add_learner(learner, BasicNode::default(), true).await {
+                    Ok(_) => break,
+                    Err(_) if tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(e) => panic!("adding learner {learner} should succeed: {e}"),
+                }
+            }
+        }
+
+        world_clock::tick::start_world(&raft)
+            .await
+            .expect("starting the world should succeed on a freshly initialized cluster");
+        let all_regions: Vec<u64> = args
+            .voters
+            .iter()
+            .chain(args.learners.iter())
+            .copied()
+            .collect();
+        world_clock::tick::configure_required_regions(&raft, all_regions)
+            .await
+            .expect("configuring required regions should succeed right after StartWorld");
+    }
+
+    let mut last_acked_tick = None;
+    let mut last_logged_tick = None;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("region-node {}: shutting down", args.node_id);
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+
+        let state = storage.management_state();
+        if last_logged_tick != Some(state.authorized_tick) {
+            println!(
+                "region-node {}: lifecycle={:?} authorized_tick={}",
+                args.node_id, state.lifecycle, state.authorized_tick
+            );
+            last_logged_tick = Some(state.authorized_tick);
+        }
+        // Scoping note (found by this binary's own OS-process smoke
+        // test, not caught by the in-process simulated-network suites):
+        // openraft's `client_write` does NOT auto-forward to the leader
+        // — a follower calling it on its own local `Raft` handle always
+        // fails with a ForwardToLeader error. There is no command-
+        // forwarding RPC in this build yet, so only the leader process
+        // can submit any `AckTick`. Since Phase A has no real per-region
+        // simulation workload to gate on, the leader acks on behalf of
+        // every required region as soon as it observes the tick is
+        // authorized — the command still carries each region's real id,
+        // it's only the *submission* that's centralized. Once Phase B
+        // adds real regional workload, each region's own process will
+        // need to submit its own ack, which requires building that
+        // forwarding path — tracked as an open item, not silently
+        // papered over.
+        let is_leader = raft.metrics().borrow().current_leader == Some(args.node_id);
+        if is_leader
+            && matches!(
+                state.lifecycle,
+                consensus::LifecycleState::Running | consensus::LifecycleState::Pausing
+            )
+            && last_acked_tick != Some(state.authorized_tick)
+        {
+            let mut all_acked = true;
+            for &region_id in &state.required_regions {
+                if state.pending_tick_acks.contains(&region_id) {
+                    continue;
+                }
+                if world_clock::tick::ack_tick(&raft, region_id, state.authorized_tick)
+                    .await
+                    .is_err()
+                {
+                    all_acked = false;
+                }
+            }
+            if all_acked {
+                last_acked_tick = Some(state.authorized_tick);
+            }
+        }
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = pump.await;
+}
