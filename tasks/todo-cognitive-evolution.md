@@ -34,12 +34,65 @@ snapshot/restore, mechanics doc.
 
 ---
 
-## Phase C2 — Feed-forward architecture (not started)
-*(Full task breakdown deferred to the follow-up pass that starts this
-phase — see `tasks/plan-cognitive-evolution.md` Phase C2 for scope.)*
+## Phase C2 — Feed-forward architecture (done)
 
-## Phase C3 — Recurrent architecture (not started)
-*(Deferred — see plan.)*
+#### Task C2.1: `brain-feed-forward`
+**Description:** Multilayer feed-forward (one hidden layer, `tanh`
+activation, configurable width), single-step on-policy backprop.
+**Acceptance criteria:**
+- [x] `decide()` returns only legal actions; extreme inputs never
+      produce NaN/panic
+- [x] Hand-computed gradient test (zero-init case: only output bias for
+      the taken action moves) plus a "moves closer to target" sanity
+      test on a randomly-initialized network
+- [x] Terminal experiences ignore `next_action`/`next_observation`
+- [x] `snapshot()`/`from_snapshot()` round-trip exactly; wrong-
+      architecture tag, truncated payload, and hidden-size mismatch are
+      all rejected with a typed error, not a panic
+**Verification:**
+- [x] `cargo test -p brain-feed-forward` (9 passing)
+**Dependencies:** `brain-api` (done)
+**Files:** `crates/brain/feed_forward/src/lib.rs`,
+`crates/brain/api/src/lib.rs` (add `FeedForward` variant),
+`docs/mechanics/brain-feed-forward.md`
+**Estimated scope:** M
+
+### Checkpoint C2
+- [x] `brain-feed-forward` implements `Brain`, learns via backprop,
+      round-trips through checkpoint — verified
+- [ ] Review with human before starting C3 (recurrent)
+
+---
+
+## Phase C3 — Recurrent architecture (done)
+
+#### Task C3.1: `brain-recurrent`
+**Description:** Fixed (frozen) random reservoir + trainable linear
+output layer, per SPEC §21.7. Genuinely stateful across calls — see
+`docs/mechanics/brain-recurrent.md`'s calling-convention note.
+**Acceptance criteria:**
+- [x] `decide()` commits the reservoir advance; `learn()` uses the
+      already-advanced hidden state for `Q(observation, action)` and a
+      read-only speculative advance for the TD target
+- [x] `learn()` never mutates the frozen reservoir weights (explicit
+      test, not just a design claim)
+- [x] Hand-computed gradient test (zero-reservoir case) plus a "moves
+      closer to target" sanity test on a nonzero reservoir
+- [x] `snapshot()`/`from_snapshot()` round-trip the entire state
+      (frozen reservoir + trainable output layer + current hidden
+      vector) exactly, including reservoir-size-mismatch rejection
+**Verification:**
+- [x] `cargo test -p brain-recurrent` (11 passing)
+**Dependencies:** `brain-api` (done)
+**Files:** `crates/brain/recurrent/src/lib.rs`,
+`crates/brain/api/src/lib.rs` (add `Recurrent` variant),
+`docs/mechanics/brain-recurrent.md`
+**Estimated scope:** M
+
+### Checkpoint C3
+- [x] `brain-recurrent` implements `Brain`, learns online, round-trips
+      through checkpoint including temporal state — verified
+- [ ] Review with human before starting C4 (brain genome)
 
 ## Phase C4 — Brain genome (not started)
 *(Deferred — see plan; resolve module-placement open question first.)*

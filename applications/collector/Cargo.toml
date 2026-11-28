@@ -4,3 +4,9 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+telemetry = { path = "../../crates/telemetry" }
+postcard = { workspace = true }
+thiserror = { workspace = true }
+rumqttc = "0.25"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio-postgres = "0.7"

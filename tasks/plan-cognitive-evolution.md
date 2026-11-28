@@ -41,15 +41,23 @@ populations.
 only legal actions; learns via gradient update on real `Experience`;
 round-trips through `snapshot`/`from_snapshot`.
 
-### Phase C2 — Feed-forward architecture (not started)
-- [ ] C2.1 `brain-feed-forward`: multilayer feed-forward, tanh
+### Phase C2 — Feed-forward architecture (done)
+- [x] C2.1 `brain-feed-forward`: multilayer feed-forward, tanh
       activation, per SPEC §21.5 (64 inputs, configurable hidden width,
-      16 action outputs), backprop-based learning.
+      13 action outputs — this project's real `ALL_ACTIONS` count, not
+      the spec's illustrative 16), single-step on-policy backprop. 9
+      tests, `docs/mechanics/brain-feed-forward.md`.
 
-### Phase C3 — Recurrent architecture (not started)
-- [ ] C3.1 `brain-recurrent`: fixed reservoir + trainable output layer
-      (SPEC §21.7's initial approach), online update of the output
-      layer only.
+### Phase C3 — Recurrent architecture (done)
+- [x] C3.1 `brain-recurrent`: fixed (frozen) reservoir + trainable
+      output layer (SPEC §21.7's initial approach), online update of
+      the output layer only. Genuinely stateful across `decide()`
+      calls — documented calling convention. 11 tests,
+      `docs/mechanics/brain-recurrent.md`.
+
+**Checkpoints C2/C3 (done):** Both architectures implement `Brain`,
+learn from real `Experience`, and round-trip through checkpoint/
+restore. Human review pending before starting C4 (brain genome).
 
 ### Phase C4 — Brain genome (not started)
 - [ ] C4.1 Brain genome representation (architecture, learning

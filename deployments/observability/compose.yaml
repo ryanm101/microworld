@@ -1,0 +1,43 @@
+version: "3.8"
+
+# Mosquitto (MQTT broker) + PostgreSQL, for the web-observatory track
+# (SPEC-web-observatory.md). Kept as its own compose file, separate from
+# `deployments/containers/compose.yaml` (the 6-region simulation cluster):
+# these are off-the-shelf observability infra, not this project's own
+# region-node image, and the observatory must be optional — bringing it
+# up/down independently of the simulation cluster is the point (per the
+# spec: "the observatory must never be required for the simulation to
+# run"). Both compose files can run at once; they're on separate
+# networks and don't share services.
+
+services:
+  mosquitto:
+    image: docker.io/library/eclipse-mosquitto:2
+    ports: ["1883:1883"]
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    networks: [genesis-observability]
+
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    environment:
+      POSTGRES_USER: genesis
+      POSTGRES_PASSWORD: genesis
+      POSTGRES_DB: genesis_observatory
+    ports: ["5432:5432"]
+    volumes:
+      - observatory-db-data:/var/lib/postgresql/data
+      - ../../docs/schemas/observatory.sql:/docker-entrypoint-initdb.d/observatory.sql:ro
+    networks: [genesis-observability]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U genesis -d genesis_observatory"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+networks:
+  genesis-observability:
+    driver: bridge
+
+volumes:
+  observatory-db-data: {}
