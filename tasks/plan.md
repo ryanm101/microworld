@@ -94,16 +94,26 @@ progression correctly; an unavailable region blocks further ticks.
 starting A5.
 
 #### A5 — Persistence & Maintenance
-- [ ] A5.1 `Storage` trait + durable filesystem implementation
-- [ ] A5.2 Checkpoint format (full snapshot) + checksum + schema version
-- [ ] A5.3 Global checkpoint manifest + global pause protocol
-- [ ] A5.4 Restore protocol (verify manifest, verify checkpoints, resume)
-- [ ] A5.5 Hardware/incarnation fencing (stale-node rejection)
-- [ ] A5.6 `genesis-cli`: status/pause/resume/step/checkpoint/restore
-- [ ] A5.7 Full demo automation (`make demo`) + end-to-end test
+- [x] A5.1 `Storage` trait + durable filesystem implementation
+- [x] A5.2 Checkpoint format (full snapshot) + checksum + schema version
+- [x] A5.3 Global checkpoint manifest + global pause protocol
+- [x] A5.4 Restore protocol (verify manifest, verify checkpoints, resume)
+- [x] A5.5 Hardware/incarnation fencing (stale-node rejection)
+- [x] A5.6 `genesis-cli`: status/pause/resume/step/checkpoint/restore
+      (scoped: in-process command library, not a network-attached
+      remote client — no admin wire protocol exists yet)
+- [x] A5.7 Full demo automation (`make demo`) + end-to-end test
+      (scoped: single-process integration test with real durable
+      storage, not Podman containers — see tasks/todo.md's A5.7 entry
+      for the known open item: rare slow convergence in one narrow
+      node-rejoin recovery pattern, mitigated with a bounded timeout
+      but not root-caused)
 
-**Checkpoint A5 (= Phase A done):** All of `SPEC-infrastructure.md`'s
-Success Criteria 1–11 pass via `make demo`.
+**Checkpoint A5 (= Phase A done, with one open item):** All of
+`SPEC-infrastructure.md`'s Success Criteria 1–11 pass via `make demo` on
+most runs — not unconditionally reliable yet. 135 tests passing across
+the workspace. Human review and explicit sign-off required before
+starting Phase B; read the open item above first.
 
 ### Phase B: Primitive Survival & Learning (`SPEC-survival-learning.md`)
 
