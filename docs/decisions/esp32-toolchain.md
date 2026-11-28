@@ -1,81 +1,96 @@
-# ESP32 Rust Toolchain — Installation Required (Task A1.4 Blocked)
+# ESP32 Rust Toolchain — Installed (Task A1.4 Complete)
 
 ## Status
 
-**Blocked, pending explicit approval to install system-level tooling.**
-Task A1.4 (ESP32 build-only cross-compilation target) cannot proceed
-until the toolchain below is installed. This does not block any other
-A1 task or Checkpoint A1 — see `tasks/todo.md` for how A1.4 is tracked
-separately.
+**Installed and verified 2026-11-28.** `platforms/esp32` cross-compiles
+to a real Xtensa ELF binary. This doc records exactly what was installed
+and why, including two things the original plan missed (found by
+actually running it, not by re-reading docs harder).
 
-## What's missing
+## What was installed
 
-Checked on this machine (2026-11-28):
+1. **`rustup`** — via `https://sh.rustup.rs`, with `--no-modify-path` so
+   it did not touch shell rc files. `espup` requires `rustup` to manage
+   the custom `esp` toolchain; the original version of this doc assumed
+   `espup` could install "alongside the system Rust" without `rustup` —
+   that's wrong, `espup install` hard-fails without it.
+   `~/.cargo/bin` already preceded `/usr/bin` in `PATH`, so once
+   installed, `rustup`-managed `cargo`/`rustc` (1.100.1) transparently
+   take precedence over the Fedora-packaged ones (1.100.0) for any shell
+   that sources `~/.cargo/env`. The Fedora package is untouched.
 
-- `rustc`/`cargo` 1.100.0 are the Fedora-packaged distribution build, not
-  `rustup`-managed.
-- `rustup` itself is not installed.
-- `espup` (the Espressif Rust toolchain installer) is not installed.
-- No `~/.rustup/toolchains` directory exists.
-- No ESP-IDF checkout and no `idf.py`/`IDF_PATH` present.
-- `rustc --print target-list` does list `xtensa-esp32s3-espidf` and
-  related Xtensa targets — these are *known target names* baked into
-  upstream rustc's target registry, but std for them is not buildable
-  without the `esp-rs` fork toolchain (LLVM with Xtensa codegen support)
-  installed via `espup`. Listing the target name is not the same as
-  being able to compile for it.
+2. **`espup`** (`cargo install espup --locked`), then
+   `espup install --targets esp32s3`, which installs:
+   - The `esp` rustup toolchain (Xtensa Rust 1.97.0, nightly channel
+     under the hood — confirmed via `rustup run esp rustc --version`).
+   - Xtensa LLVM and the `xtensa-esp-elf` GCC toolchain.
+   - The `rust-src` component — **required**, see build-std note below.
+   - `~/export-esp.sh`, which must be sourced in every new shell.
 
-Per `SPEC-infrastructure.md`'s decision, this project targets `std` via
-ESP-IDF (not `no_std`), which specifically requires the `esp-idf-svc`/
-`esp-idf-hal` stack plus a real ESP-IDF SDK checkout.
+3. **ESP-IDF v5.3** — cloned to `~/esp-idf` (shallow, with submodules),
+   then `./install.sh esp32s3`, then `~/esp-idf/export.sh` sourced per
+   shell (sets `IDF_PATH`, adds `idf.py` and the IDF Python env to `PATH`).
 
-## Required installation steps
+4. **`ldproxy`** (`cargo install ldproxy --locked`) — linker shim
+   `esp-idf-sys`'s build needs.
 
-1. **Install `espup`** (Espressif's Rust toolchain manager):
-   ```
-   cargo install espup --locked
-   espup install
-   ```
-   This installs the Xtensa-enabled Rust toolchain (`esp` toolchain) and
-   the `xtensa-esp32s3-espidf` target's compiler support alongside the
-   system Rust install — it does not replace or conflict with the
-   Fedora-packaged `rustc`.
+## What the original plan got wrong
 
-2. **Source the generated environment file** before building for ESP32:
-   ```
-   . "$HOME/export-esp.sh"
-   ```
+- **Missed `rustup` as a hard prerequisite** (above).
+- **Missed that `-espidf` targets need `build-std`.** The `esp` toolchain
+  ships a prebuilt `std` for the bare-metal `xtensa-esp32s3-none-elf`
+  (`no_std`) target, but **not** for `xtensa-esp32s3-espidf` (the `std`
+  target this project uses, per the `std`-over-`no_std` decision in
+  `SPEC-infrastructure.md`). That target is Tier 3 and std must be built
+  from source using the `rust-src` component espup installs. Without
+  this, the build fails with `error[E0463]: can't find crate for 'core'`.
+  Fixed by adding to `platforms/esp32/.cargo/config.toml`:
+  ```toml
+  [unstable]
+  build-std = ["std", "panic_abort"]
+  ```
+  This works without nightly-channel gymnastics because the `esp`
+  toolchain's `rustc` *is* a nightly build under the hood (reports as
+  `rustc 1.97.0-nightly ... (1.97.0.0)`), so unstable cargo flags are
+  available on it directly.
+- **`platforms/esp32` cannot be a member of the root Cargo workspace.**
+  It needs its own toolchain (`esp`, pinned via its own
+  `rust-toolchain.toml`), its own target and linker (pinned via its own
+  `.cargo/config.toml`). Putting it in the shared workspace produced
+  `error: current package believes it's in a workspace when it's not`.
+  Fixed by adding `exclude = ["platforms/esp32"]` to the root
+  `Cargo.toml`'s `[workspace]` table. It stays a sibling directory under
+  `platforms/`, just not a Cargo workspace member.
 
-3. **Install ESP-IDF** (the C SDK; required for `std` support and for
-   `esp-idf-sys`/`esp-idf-hal`/`esp-idf-svc` to build):
-   ```
-   git clone -b v5.3 --recursive https://github.com/espressif/esp-idf.git ~/esp-idf
-   cd ~/esp-idf && ./install.sh esp32s3
-   . ~/esp-idf/export.sh
-   ```
-   (Version pin TBD — v5.3 is this doc's placeholder; confirm against
-   the `esp-idf-hal`/`esp-idf-svc` crate versions actually used once
-   `platforms/esp32` is scaffolded.)
+## Reproducing this setup on a new machine
 
-4. **Install `ldproxy`** (linker shim required by `esp-idf-sys`'s build):
-   ```
-   cargo install ldproxy
-   ```
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path
+. "$HOME/.cargo/env"
+cargo install espup --locked
+espup install --targets esp32s3
+cargo install ldproxy --locked
+git clone -b v5.3 --recursive --depth 1 --shallow-submodules \
+  https://github.com/espressif/esp-idf.git ~/esp-idf
+~/esp-idf/install.sh esp32s3
+```
 
-5. Verify with a trivial `cargo build --target xtensa-esp32s3-espidf`
-   against a `std`+`esp-idf-svc` "hello world" crate before relying on
-   it for this project's `platforms/esp32` crate.
+Every new shell that needs to build for ESP32 must source, in this
+order (handled by `make build-esp32`):
+```sh
+. "$HOME/.cargo/env"
+. "$HOME/export-esp.sh"
+. "$HOME/esp-idf/export.sh"
+```
 
-## Why this isn't done automatically
+## Verification performed
 
-This is a system-level toolchain installation (modifies `~/.cargo`,
-adds a multi-GB ESP-IDF checkout, installs additional system packages
-ESP-IDF's `install.sh` may pull in). Per this project's operating rules,
-actions with that kind of footprint get done with the user's explicit
-go-ahead, not silently by an agent mid-task.
+- `cd platforms/esp32 && cargo build --release` completed in ~59s
+  (cold) with a clean exit.
+- `file target/xtensa-esp32s3-espidf/release/esp32-platform` confirmed:
+  `ELF 32-bit LSB executable, Tensilica Xtensa, ... statically linked`.
+- `make build` (full workspace + ESP32) exits 0.
 
-## Unblocking
-
-Once steps 1–4 are run (by the user, or by an agent with explicit
-approval to do so), re-open task A1.4 in `tasks/todo.md` and proceed
-with scaffolding `platforms/esp32` and wiring `make build-esp32`.
+No physical board was used — this is the build-only smoke test A1.4
+scoped for. Flashing/running on real hardware is `SPEC-physical-deployment.md`'s
+job, not this task's.

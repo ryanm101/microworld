@@ -50,30 +50,32 @@ Style section; `postcard` serialization; checksum compute/verify.
 **Files:** `crates/protocol/src/envelope.rs`, `crates/protocol/src/lib.rs`
 **Estimated scope:** S
 
-#### Task A1.4: ESP32 build-only cross-compilation target — **BLOCKED**
-**Blocked:** the Espressif Rust toolchain (`espup`), ESP-IDF SDK, and
-`ldproxy` are not installed on this machine, and installing them is a
-system-level change requiring explicit user approval. See
-`docs/decisions/esp32-toolchain.md` for exact steps and what's missing.
-`make build-esp32` currently no-ops with a message pointing at that doc.
-Does not block Checkpoint A1 for A1.1–A1.3.
+#### Task A1.4: ESP32 build-only cross-compilation target
+**Unblocked:** toolchain install approved by the coordinator and
+completed (`rustup` + `espup` + ESP-IDF v5.3 + `ldproxy`). See
+`docs/decisions/esp32-toolchain.md` for exact steps taken, including two
+things the original blocked-status doc got wrong (`rustup` as a hard
+prerequisite, and `build-std` being required for the `-espidf` target).
 **Description:** Minimal `platforms/esp32` crate compiling for the
 ESP-IDF `std` target; wire into `make build`.
 **Acceptance criteria:**
-- [ ] `cargo build --target <esp32-std-target>` succeeds for
-      `platforms/esp32`
-- [ ] `make build` runs both Linux and ESP32 builds
+- [x] `cargo build --target <esp32-std-target>` succeeds for
+      `platforms/esp32` (verified: output is a real Xtensa ELF binary,
+      not just "no errors")
+- [x] `make build` runs both Linux and ESP32 builds
 **Verification:**
-- [ ] `make build` (full run, both targets)
+- [x] `make build` (full run, both targets) — exit 0
 **Dependencies:** A1.1
-**Files:** `platforms/esp32/*`, `.cargo/config.toml`, `Makefile`
+**Files:** `platforms/esp32/*`, `platforms/esp32/.cargo/config.toml`,
+`platforms/esp32/rust-toolchain.toml`, `Makefile`, `Cargo.toml`
+(workspace `exclude`), `.gitignore`
 **Estimated scope:** M
 
 ### Checkpoint A1
 - [x] `make build && make test && make lint` pass on Linux (15 tests
       passing: 6 in `identifiers`, 9 in `protocol`)
-- [ ] ESP32 target cross-compiles cleanly — **blocked**, see A1.4 and
-      `docs/decisions/esp32-toolchain.md`
+- [x] ESP32 target cross-compiles cleanly (verified via `file` on the
+      output binary: `ELF 32-bit LSB executable, Tensilica Xtensa`)
 - [ ] Review with human before proceeding to A2
 
 ---

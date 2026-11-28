@@ -1,0 +1,15 @@
+[build]
+target = "xtensa-esp32s3-espidf"
+
+[target.xtensa-esp32s3-espidf]
+linker = "ldproxy"
+
+[env]
+MCU = "esp32s3"
+ESP_IDF_VERSION = "v5.3"
+
+[unstable]
+# The `-espidf` std targets are Tier 3: no prebuilt std ships with the
+# `esp` toolchain, so std is built from source via the `rust-src`
+# component espup installs alongside it.
+build-std = ["std", "panic_abort"]

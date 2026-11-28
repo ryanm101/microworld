@@ -9,6 +9,11 @@ members = [
     "crates/persistence",
     "crates/platform-api",
 ]
+# platforms/esp32 is intentionally excluded: it needs its own toolchain
+# (the `esp` Xtensa channel), target, and linker, pinned via its own
+# rust-toolchain.toml/.cargo/config.toml. Mixing that into this
+# workspace's default-toolchain resolution would break both sides.
+exclude = ["platforms/esp32"]
 
 [workspace.package]
 edition = "2021"

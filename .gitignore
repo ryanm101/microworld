@@ -1,3 +1,5 @@
 /target
+platforms/esp32/target
 **/*.rs.bk
 .vscode/
+.claude/
