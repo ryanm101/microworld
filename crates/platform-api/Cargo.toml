@@ -1,0 +1,6 @@
+[package]
+name = "platform-api"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]

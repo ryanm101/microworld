@@ -1,0 +1,162 @@
+# Implementation Plan: Genesis — Infrastructure + Survival & Learning MVP
+
+Covers `SPEC-infrastructure.md` (foundational plumbing) and
+`SPEC-survival-learning.md` (the actual product MVP). The other specs
+(`SPEC-cognitive-evolution.md`, `SPEC-communication-social.md`,
+`SPEC-materials-exploration.md`, `SPEC-web-observatory.md`,
+`SPEC-physical-deployment.md`) are explicitly out of scope for this plan
+and have no tasks below.
+
+## Overview
+
+Build six identical regional node containers that discover each other,
+run Raft consensus for leader/gateway election, coordinate a global tick
+clock, and support pause/checkpoint/restore/resume with zero committed
+state loss (Phase A — infrastructure). Then populate those regions with
+biological individuals who sense, act, learn via tabular SARSA against a
+random-action control, consume finite resources, reproduce, and migrate
+(Phase B — survival & learning). Phase B cannot start meaningfully until
+Phase A's checkpoint reaches its own checkpoint milestone, since Phase B
+extends the checkpoint schema and reuses the tick/consensus machinery.
+
+## Architecture Decisions
+
+- `std` via ESP-IDF on ESP32 (not `no_std`) — unlocks `openraft` and
+  ordinary Rust ergonomics; RAM discipline comes from arena allocators
+  and sdkconfig trimming, not from avoiding std.
+- `openraft` committed as the Raft implementation, no further evaluation.
+- Podman (not Docker) for the dev container cluster, on Fedora 45.
+- Local git repo, no remote yet; `make`-based local checks, no CI
+  platform yet.
+- Wire format: `serde` + `postcard`, fixed-width integer types.
+- Vertical slicing within each phase where possible, but distributed
+  infrastructure (consensus, tick barrier, persistence) is inherently
+  more layered than a typical CRUD app — some "foundation first" ordering
+  is unavoidable in Phase A. Phase B slices much more verticaly
+  (geography → ecology → biology → senses/motor → brain → reproduction →
+  migration each add one capability to an already-running population).
+
+## Task List
+
+Tasks are recorded with full detail in `tasks/todo.md`. Index below.
+
+### Phase A: Foundational Infrastructure (`SPEC-infrastructure.md`)
+
+#### A1 — Workspace Foundation
+- [ ] A1.1 Initialize Cargo workspace, Makefile, repo skeleton
+- [ ] A1.2 Implement `identifiers` crate
+- [ ] A1.3 Implement `protocol` crate (message envelope + versioning)
+- [ ] A1.4 Set up ESP32 build-only cross-compilation target
+
+**Checkpoint A1:** `make build && make test && make lint` pass on Linux;
+ESP32 target cross-compiles.
+
+#### A2 — Transport
+- [ ] A2.1 Define `Transport` trait in `platform-api`
+- [ ] A2.2 Implement Linux UDP transport
+- [ ] A2.3 Implement simulated fault-injecting transport
+- [ ] A2.4 Implement fragmentation & reassembly
+- [ ] A2.5 Implement acknowledgement/retransmission/dedup/bounded queues
+
+**Checkpoint A2:** N-node message exchange survives configured packet
+loss/duplication/reordering in a deterministic seeded test.
+
+#### A3 — Consensus
+- [ ] A3.1 openraft storage trait implementation
+- [ ] A3.2 openraft network implementation over reliable transport
+- [ ] A3.3 Management state machine (world identity, membership, region
+      registry, lifecycle state)
+- [ ] A3.4 Multi-node leader election integration test (5 voting + 1
+      non-voting)
+- [ ] A3.5 Gateway capability advertisement + dynamic gateway selection
+
+**Checkpoint A3:** Leader election works; survives leader crash; minority
+partition cannot commit; non-voting member never votes; gateway failure
+doesn't stop the world.
+
+#### A4 — Distributed Clock
+- [ ] A4.1 Tick authorization + global tick barrier
+- [ ] A4.2 Lifecycle state machine + pause/resume protocol steps
+- [ ] A4.3 Multi-region tick-sync integration test incl. failure behavior
+
+**Checkpoint A4:** Six regions tick in lockstep; pause halts progression
+correctly; an unavailable region blocks further ticks.
+
+#### A5 — Persistence & Maintenance
+- [ ] A5.1 `Storage` trait + durable filesystem implementation
+- [ ] A5.2 Checkpoint format (full snapshot) + checksum + schema version
+- [ ] A5.3 Global checkpoint manifest + global pause protocol
+- [ ] A5.4 Restore protocol (verify manifest, verify checkpoints, resume)
+- [ ] A5.5 Hardware/incarnation fencing (stale-node rejection)
+- [ ] A5.6 `genesis-cli`: status/pause/resume/step/checkpoint/restore
+- [ ] A5.7 Full demo automation (`make demo`) + end-to-end test
+
+**Checkpoint A5 (= Phase A done):** All of `SPEC-infrastructure.md`'s
+Success Criteria 1–11 pass via `make demo`.
+
+### Phase B: Primitive Survival & Learning (`SPEC-survival-learning.md`)
+
+Depends on Checkpoint A5.
+
+#### B1 — World Substrate
+- [ ] B1.1 `geography` crate: tiles, global coordinates, seeded terrain
+- [ ] B1.2 `ecology` crate: finite/renewable resources, consumption/
+      regeneration
+
+#### B2 — Individuals
+- [ ] B2.1 `biology` crate: individual state, traits, death
+- [ ] B2.2 `senses` crate: bounded observation encoding
+- [ ] B2.3 `motor` crate: primitive action set + legality checks
+- [ ] B2.4 Founder generation (randomized genome/traits, zero knowledge)
+
+**Checkpoint B2:** Twenty founders per region exist, sense, and attempt
+actions the world legality-checks; no panics over N ticks.
+
+#### B3 — Learning
+- [ ] B3.1 `Brain` trait + random-action control brain
+- [ ] B3.2 Tabular SARSA: state discretisation + sparse Q-table + update
+- [ ] B3.3 Reward calculation from biological state deltas
+- [ ] B3.4 `memory` crate: working + basic associative + spatial memory
+
+**Checkpoint B3:** Both brain types run against real biology/ecology;
+reward signal reflects biological consequences only.
+
+#### B4 — Generations & Geography
+- [ ] B4.1 `genome` crate: trait genes, recombination, mutation
+- [ ] B4.2 `reproduction` crate: fertility, gestation, birth, genealogy
+- [ ] B4.3 `migration` crate: boundary legality, cross-border perception,
+      migration transaction lifecycle (extends A3's consensus ownership
+      commits)
+- [ ] B4.4 Checkpoint schema extension: individual/brain/genome/memory
+      state (extends A5.2)
+
+#### B5 — Proof
+- [ ] B5.1 `experiment-api`: seeded harness, provenance recording
+- [ ] B5.2 Integration test: 20 founders/region, N ticks, invariants hold,
+      migration round-trips identity/state correctly
+- [ ] B5.3 Scientific comparison test: random vs. tabular-SARSA across
+      multiple seeds; report survival/lifespan/reproduction metrics
+
+**Checkpoint B5 (= Phase B done):** All of `SPEC-survival-learning.md`'s
+Success Criteria 1–9 pass; scientific comparison report produced
+(positive or negative result, honestly reported).
+
+## Risks and Mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Custom openraft storage/network impl has a consensus-safety bug | High | Deterministic fault-injection tests (A2.3's simulated transport) before trusting any multi-node result; don't hand-roll Raft logic outside openraft |
+| Per-tick consensus overhead exceeds budget at scale | Medium | Benchmark A4 early with realistic tick intervals before building Phase B on top of it |
+| Twenty founders can't learn survival in reasonable tick counts | Medium | B5.3 is designed to produce an honest negative result, not just a pass/fail gate — investigate reward/encoding/ticks before declaring failure |
+| Checkpoint format designed in A5 doesn't extend cleanly for B4.4 | Medium | Keep A5.2's schema versioned and additive from the start; review before B4.4 starts |
+| ESP32 cross-compilation silently rots while developing on Linux only | Low | `make build` always includes the ESP32 target; CI-equivalent `make` target run before each checkpoint |
+
+## Open Questions
+
+- Podman Compose vs. Quadlet/systemd units for the six-container dev
+  deployment (`SPEC-infrastructure.md` Open Questions) — resolve before
+  A1.1's repo skeleton locks in a deployment shape.
+- Exact Q-table state discretisation strategy (`SPEC-survival-learning.md`
+  Open Questions) — spike before committing in B3.2.
+- `genesis-cli` protocol: dedicated admin channel vs. reserved message
+  type on the existing transport — resolve before A5.6.

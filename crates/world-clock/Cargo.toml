@@ -1,0 +1,6 @@
+[package]
+name = "world-clock"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]

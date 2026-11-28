@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/identifiers",
+    "crates/protocol",
+    "crates/transport",
+    "crates/consensus",
+    "crates/world-clock",
+    "crates/persistence",
+    "crates/platform-api",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+thiserror = "2"

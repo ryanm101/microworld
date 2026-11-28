@@ -1,0 +1,647 @@
+# Task List: Genesis — Infrastructure + Survival & Learning MVP
+
+Index in `tasks/plan.md`. Specs: `SPEC-infrastructure.md` (Phase A),
+`SPEC-survival-learning.md` (Phase B). Phase B depends on Checkpoint A5.
+
+---
+
+## Phase A: Foundational Infrastructure
+
+### A1 — Workspace Foundation
+
+#### Task A1.1: Initialize Cargo workspace, Makefile, repo skeleton
+**Description:** Create the workspace root, placeholder crates for
+`identifiers`, `protocol`, `transport`, `consensus`, `world-clock`,
+`persistence`, `platform-api`, and the `Makefile` with `build`/`test`/
+`lint` targets. Initialize git.
+**Acceptance criteria:**
+- [ ] `cargo build --workspace` succeeds with empty placeholder crates
+- [ ] `git log` shows an initial commit; `.gitignore` excludes `target/`
+**Verification:**
+- [ ] `make build`
+- [ ] `git status` clean after commit
+**Dependencies:** None
+**Files:** `Cargo.toml`, `Makefile`, `crates/*/Cargo.toml`,
+`crates/*/src/lib.rs`, `.gitignore`
+**Estimated scope:** M
+
+#### Task A1.2: Implement `identifiers` crate
+**Description:** Newtype wrappers for `WorldId`, `RegionId`, `NodeId`,
+`HardwareId`, `IncarnationId`, `CheckpointId`, `TransactionId`, with
+`serde` support.
+**Acceptance criteria:**
+- [ ] Each identifier is a distinct type (no accidental interchangeability)
+- [ ] Serialize/deserialize round-trips in a test
+**Verification:**
+- [ ] `cargo test -p identifiers`
+**Dependencies:** A1.1
+**Files:** `crates/identifiers/src/lib.rs`, `crates/identifiers/src/*.rs`
+**Estimated scope:** S
+
+#### Task A1.3: Implement `protocol` crate — message envelope + versioning
+**Description:** `Envelope` struct per `SPEC-infrastructure.md`'s Code
+Style section; `postcard` serialization; checksum compute/verify.
+**Acceptance criteria:**
+- [ ] Envelope round-trips through serde+postcard byte-for-byte
+- [ ] Checksum mismatch is detected and rejected
+**Verification:**
+- [ ] `cargo test -p protocol`
+**Dependencies:** A1.2
+**Files:** `crates/protocol/src/envelope.rs`, `crates/protocol/src/lib.rs`
+**Estimated scope:** S
+
+#### Task A1.4: ESP32 build-only cross-compilation target
+**Description:** Minimal `platforms/esp32` crate compiling for the
+ESP-IDF `std` target; wire into `make build`.
+**Acceptance criteria:**
+- [ ] `cargo build --target <esp32-std-target>` succeeds for
+      `platforms/esp32`
+- [ ] `make build` runs both Linux and ESP32 builds
+**Verification:**
+- [ ] `make build` (full run, both targets)
+**Dependencies:** A1.1
+**Files:** `platforms/esp32/*`, `.cargo/config.toml`, `Makefile`
+**Estimated scope:** M
+
+### Checkpoint A1
+- [ ] `make build && make test && make lint` pass on Linux
+- [ ] ESP32 target cross-compiles cleanly
+- [ ] Review with human before proceeding to A2
+
+---
+
+### A2 — Transport
+
+#### Task A2.1: `Transport` trait in `platform-api`
+**Description:** Define `trait Transport { fn send(...); fn receive(...); }`
+and its error type, per `SPEC-infrastructure.md` §platform-api.
+**Acceptance criteria:**
+- [ ] Trait compiles; a mock implementation satisfies it in a test
+**Verification:**
+- [ ] `cargo test -p platform-api`
+**Dependencies:** A1.1
+**Files:** `crates/platform-api/src/transport.rs`
+**Estimated scope:** S
+
+#### Task A2.2: Linux UDP transport
+**Description:** `Transport` impl over UDP sockets for `platforms/linux`.
+**Acceptance criteria:**
+- [ ] Two UDP transports on localhost exchange an `Envelope` round-trip
+**Verification:**
+- [ ] `cargo test -p platforms-linux -- transport`
+**Dependencies:** A2.1, A1.3
+**Files:** `platforms/linux/src/transport.rs`
+**Estimated scope:** M
+
+#### Task A2.3: Simulated fault-injecting transport
+**Description:** In-memory `Transport` impl with configurable packet
+loss/duplication/reordering/latency/partition, deterministic given a
+seed.
+**Acceptance criteria:**
+- [ ] Given a fixed seed and loss rate, observed drop rate over many
+      iterations is within statistical tolerance
+- [ ] Partition mode fully blocks messages between partitioned peers
+**Verification:**
+- [ ] `cargo test -p transport -- simulated`
+**Dependencies:** A2.1
+**Files:** `crates/transport/src/simulated.rs`
+**Estimated scope:** M
+
+#### Task A2.4: Fragmentation & reassembly
+**Description:** Split oversized payloads into fragments per the
+envelope's `fragment_index`/`fragment_count`; reassemble on receipt.
+**Acceptance criteria:**
+- [ ] A payload larger than the configured max packet size fragments and
+      reassembles correctly over the simulated transport
+- [ ] Reassembly handles out-of-order fragment arrival
+**Verification:**
+- [ ] `cargo test -p transport -- fragment`
+**Dependencies:** A2.3, A1.3
+**Files:** `crates/transport/src/fragment.rs`
+**Estimated scope:** M
+
+#### Task A2.5: Acknowledgement, retransmission, dedup, bounded queues
+**Description:** Application-level reliable delivery on top of A2.2–A2.4:
+ack/retransmit, duplicate detection via `message_id`, bounded receive
+queues with backpressure.
+**Acceptance criteria:**
+- [ ] Under configured packet loss (A2.3), a message is eventually
+      delivered exactly once
+- [ ] Duplicate packets do not cause duplicate application-level
+      processing
+- [ ] Receive queue never grows unbounded under sustained load
+**Verification:**
+- [ ] `cargo test -p transport -- reliable`
+**Dependencies:** A2.4
+**Files:** `crates/transport/src/reliable.rs`
+**Estimated scope:** M
+
+### Checkpoint A2
+- [ ] N-node message exchange survives configured packet loss/
+      duplication/reordering in a deterministic seeded test
+- [ ] Review with human before proceeding to A3
+
+---
+
+### A3 — Consensus
+
+#### Task A3.1: openraft storage trait implementation
+**Description:** Implement openraft's log storage + state machine
+persistence hooks, backed by the (not-yet-built) `persistence` crate's
+filesystem storage — stub storage acceptable here if A5.1 isn't ready
+yet, but the trait boundary must be real.
+**Acceptance criteria:**
+- [ ] Log entries persist and are retrievable after process restart
+      (using a stub or minimal durable writer)
+- [ ] Term/vote state persists durably
+**Verification:**
+- [ ] `cargo test -p consensus -- storage`
+**Dependencies:** A1.3
+**Files:** `crates/consensus/src/storage.rs`
+**Estimated scope:** M
+
+#### Task A3.2: openraft network implementation over reliable transport
+**Description:** Wire openraft's RPC calls through A2.5's reliable
+transport layer.
+**Acceptance criteria:**
+- [ ] A single-node Raft cluster can elect itself leader using this
+      network impl
+**Verification:**
+- [ ] `cargo test -p consensus -- network_single_node`
+**Dependencies:** A2.5, A3.1
+**Files:** `crates/consensus/src/network.rs`
+**Estimated scope:** M
+
+#### Task A3.3: Management state machine
+**Description:** World identity, cluster membership, region registry,
+world lifecycle state as the openraft state machine's replicated data.
+**Acceptance criteria:**
+- [ ] Committing a membership-change entry updates the local state
+      machine deterministically
+- [ ] State machine snapshot/restore round-trips correctly
+**Verification:**
+- [ ] `cargo test -p consensus -- state_machine`
+**Dependencies:** A3.1
+**Files:** `crates/consensus/src/state_machine.rs`
+**Estimated scope:** M
+
+#### Task A3.4: Multi-node leader election integration test
+**Description:** 5 voting + 1 non-voting node cluster; verify election,
+leader-crash recovery, minority-partition safety, non-voting member
+never votes.
+**Acceptance criteria:**
+- [ ] Exactly one leader exists per term across all 6 nodes
+- [ ] Killing the leader results in a new election within the
+      configured timeout
+- [ ] A 2-node minority partition cannot commit anything
+- [ ] The non-voting member never becomes leader or casts a vote
+**Verification:**
+- [ ] `cargo test -p consensus -- multi_node_election` (using A2.3's
+      fault-injecting transport)
+**Dependencies:** A3.2, A3.3
+**Files:** `tests/integration/consensus_election.rs`
+**Estimated scope:** M
+
+#### Task A3.5: Gateway capability advertisement + dynamic selection
+**Description:** Gateway role is logically separate from Raft
+leadership; leader attempts gateway role first, falls back to another
+eligible node if it can't provide external connectivity.
+**Acceptance criteria:**
+- [ ] Raft leader becomes gateway by default
+- [ ] If the leader is marked gateway-incapable, another eligible node
+      becomes gateway without triggering a Raft election
+- [ ] Gateway loss does not halt tick progression (verified once A4
+      exists; stub/assert for now if A4 isn't built yet)
+**Verification:**
+- [ ] `cargo test -p consensus -- gateway_selection`
+**Dependencies:** A3.4
+**Files:** `crates/consensus/src/gateway.rs`
+**Estimated scope:** S
+
+### Checkpoint A3
+- [ ] Leader election works; survives leader crash; minority partition
+      cannot commit; non-voting member never votes; gateway failure
+      doesn't require a Raft election
+- [ ] Review with human before proceeding to A4
+
+---
+
+### A4 — Distributed Clock
+
+#### Task A4.1: Tick authorization + global tick barrier
+**Description:** Management plane authorizes tick T+1 only once every
+active region acknowledges completion of tick T.
+**Acceptance criteria:**
+- [ ] No region can advance past the currently authorized tick
+- [ ] Tick authorization commits as a small Raft entry (not a large
+      per-action entry)
+**Verification:**
+- [ ] `cargo test -p world-clock -- tick_barrier`
+**Dependencies:** A3.3
+**Files:** `crates/world-clock/src/tick.rs`
+**Estimated scope:** M
+
+#### Task A4.2: Lifecycle state machine + pause/resume protocol
+**Description:** `UNINITIALISED/INITIALISING/RUNNING/PAUSING/
+CHECKPOINTING/PAUSED/RESUMING/...` states; pause protocol steps 1–6 from
+the source doc (through "freeze simulation state" — checkpoint creation
+itself is A5).
+**Acceptance criteria:**
+- [ ] Pause request results in all regions completing their final
+      authorized tick, then freezing
+- [ ] No tick-advancing operation is possible while `PAUSED`
+**Verification:**
+- [ ] `cargo test -p world-clock -- lifecycle`
+**Dependencies:** A4.1
+**Files:** `crates/world-clock/src/lifecycle.rs`
+**Estimated scope:** M
+
+#### Task A4.3: Multi-region tick-sync integration test
+**Description:** Six regions advance in lockstep; verify failure
+behavior when a region becomes unavailable.
+**Acceptance criteria:**
+- [ ] All six regions reach the same tick number at every barrier
+- [ ] Making one region unavailable halts further tick authorization
+      cluster-wide, without corrupting state
+**Verification:**
+- [ ] `cargo test -p world-clock -- multi_region_tick_sync`
+**Dependencies:** A4.2, A3.4
+**Files:** `tests/integration/tick_sync.rs`
+**Estimated scope:** M
+
+### Checkpoint A4
+- [ ] Six regions tick in lockstep; pause halts progression correctly;
+      an unavailable region blocks further ticks
+- [ ] Review with human before proceeding to A5
+
+---
+
+### A5 — Persistence & Maintenance
+
+#### Task A5.1: `Storage` trait + durable filesystem implementation
+**Description:** `platform-api::Storage` trait; Linux filesystem impl
+with explicitly defined durable-write semantics (not just atomic rename).
+**Acceptance criteria:**
+- [ ] A write survives a simulated process kill between write and fsync
+      being documented as either safe or unsafe (tested, not assumed)
+- [ ] `write_atomic` leaves no partial file visible on read
+**Verification:**
+- [ ] `cargo test -p platforms-linux -- storage`
+**Dependencies:** A1.1
+**Files:** `crates/platform-api/src/storage.rs`,
+`platforms/linux/src/storage.rs`
+**Estimated scope:** M
+
+#### Task A5.2: Checkpoint format (full snapshot) + checksum + schema version
+**Description:** Full snapshot structure for infra-only state (world
+metadata, region config placeholder, world lifecycle state, simulated
+clock) with checksum and an explicit schema version field, additive-safe
+for Phase B's later extension (B4.4).
+**Acceptance criteria:**
+- [ ] A snapshot serializes, checksums, and deserializes back to an
+      identical value
+- [ ] A corrupted checkpoint is detected via checksum mismatch
+**Verification:**
+- [ ] `cargo test -p persistence -- checkpoint_format`
+**Dependencies:** A5.1, A1.3
+**Files:** `crates/persistence/src/checkpoint.rs`
+**Estimated scope:** M
+
+#### Task A5.3: Global checkpoint manifest + global pause protocol
+**Description:** Complete the pause protocol: per-region checkpoints,
+checksum verification, manifest commit, `PAUSED` transition, "safe to
+power off" reporting.
+**Acceptance criteria:**
+- [ ] A global checkpoint is only reported valid once every required
+      region has persisted its checkpoint
+- [ ] A missing region acknowledgement results in an explicit "pause
+      incomplete" report, never a false "safe to power off"
+**Verification:**
+- [ ] `cargo test -p persistence -- global_manifest`
+**Dependencies:** A5.2, A4.2
+**Files:** `crates/persistence/src/manifest.rs`
+**Estimated scope:** M
+
+#### Task A5.4: Restore protocol
+**Description:** Verify manifest, verify each regional checkpoint,
+validate protocol/schema compatibility, resolve pending transactions,
+commit resume, authorize next tick.
+**Acceptance criteria:**
+- [ ] Restoring from a valid manifest brings all regions back to the
+      exact pre-pause tick
+- [ ] Restoring from a manifest with a missing/corrupt region checkpoint
+      fails loudly, never silently
+**Verification:**
+- [ ] `cargo test -p persistence -- restore`
+**Dependencies:** A5.3
+**Files:** `crates/persistence/src/restore.rs`
+**Estimated scope:** M
+
+#### Task A5.5: Hardware/incarnation fencing
+**Description:** New incarnation assigned on node replacement; stale
+incarnations are rejected if they attempt to rejoin.
+**Acceptance criteria:**
+- [ ] A node presenting an invalidated incarnation ID is rejected by the
+      cluster
+**Verification:**
+- [ ] `cargo test -p consensus -- incarnation_fencing`
+**Dependencies:** A3.3, A1.2
+**Files:** `crates/consensus/src/fencing.rs`
+**Estimated scope:** S
+
+#### Task A5.6: `genesis-cli`: status/pause/resume/step/checkpoint/restore
+**Description:** CLI wired to the management plane; commands are
+idempotent where practical.
+**Acceptance criteria:**
+- [ ] Each listed command succeeds against a running local cluster and
+      reports accurate state
+- [ ] Repeating `pause` or `checkpoint` twice doesn't cause duplicate
+      committed checkpoints
+**Verification:**
+- [ ] Manual check: run each command against `make cluster-up`
+- [ ] `cargo test -p genesis-cli`
+**Dependencies:** A5.4, A3.5
+**Files:** `applications/genesis-cli/src/main.rs`,
+`applications/genesis-cli/src/commands/*.rs`
+**Estimated scope:** M
+
+#### Task A5.7: Full demo automation + end-to-end test
+**Description:** `make demo` scripts the full §43 scenario: start six
+containers → elect leader → tick → kill leader → re-elect → pause →
+checkpoint → stop all → swap one container for blank → restore → resume
+→ verify zero loss.
+**Acceptance criteria:**
+- [ ] `make demo` runs unattended and exits 0 only if every step
+      (`SPEC-infrastructure.md` Success Criteria 1–11) passes
+**Verification:**
+- [ ] `make demo` on a clean Podman environment
+**Dependencies:** A5.6, A1.4
+**Files:** `deployments/containers/*`, `Makefile`,
+`tests/integration/full_demo.rs`
+**Estimated scope:** L (acceptable here — this is the phase-closing
+integration task, not new design surface)
+
+### Checkpoint A5 — Phase A Complete
+- [ ] All of `SPEC-infrastructure.md`'s Success Criteria 1–11 pass via
+      `make demo`
+- [ ] Human review and explicit sign-off before starting Phase B
+
+---
+
+## Phase B: Primitive Survival & Learning
+
+Depends on Checkpoint A5.
+
+### B1 — World Substrate
+
+#### Task B1.1: `geography` crate
+**Description:** Tile model, global coordinates, seeded procedural
+terrain generation for 6 regions with compatible shared boundaries.
+**Acceptance criteria:**
+- [ ] Same seed produces identical terrain on repeated generation
+- [ ] Adjacent regions' boundary tiles are geographically compatible
+**Verification:**
+- [ ] `cargo test -p geography`
+**Dependencies:** Checkpoint A5
+**Files:** `crates/geography/src/*.rs`
+**Estimated scope:** M
+
+#### Task B1.2: `ecology` crate
+**Description:** Finite and renewable resource types, consumption,
+regeneration, depletion.
+**Acceptance criteria:**
+- [ ] Resource quantities never go negative
+- [ ] Sustained overconsumption can drive a renewable resource to local
+      depletion
+**Verification:**
+- [ ] `cargo test -p ecology` (incl. a property test for non-negativity)
+**Dependencies:** B1.1
+**Files:** `crates/ecology/src/*.rs`
+**Estimated scope:** M
+
+### B2 — Individuals
+
+#### Task B2.1: `biology` crate
+**Description:** Individual state (age/health/hunger/thirst/energy/
+temperature/fertility/pregnancy), inherited trait struct, death.
+**Acceptance criteria:**
+- [ ] All biological values stay within validated bounds
+- [ ] An individual that dies stops being eligible for any further
+      action
+**Verification:**
+- [ ] `cargo test -p biology` (incl. property test for bounds)
+**Dependencies:** Checkpoint A5
+**Files:** `crates/biology/src/*.rs`
+**Estimated scope:** M
+
+#### Task B2.2: `senses` crate
+**Description:** Bounded, non-semantic observation encoding (~64 values:
+8 internal + 32 visual + 16 auditory + 8 tactile).
+**Acceptance criteria:**
+- [ ] `Observation` contains no boolean/semantic shortcut fields
+      (reviewed against `SPEC-survival-learning.md`'s Boundaries)
+- [ ] Encoding is versioned
+**Verification:**
+- [ ] `cargo test -p senses`
+**Dependencies:** B2.1, B1.1
+**Files:** `crates/senses/src/*.rs`
+**Estimated scope:** S
+
+#### Task B2.3: `motor` crate
+**Description:** Primitive action set (MOVE/ROTATE/GRASP/RELEASE/
+INGEST/REST/NO_OP) with world-side legality checks.
+**Acceptance criteria:**
+- [ ] An illegal action (e.g. move into impassable terrain) is rejected
+      by the world, not the brain
+**Verification:**
+- [ ] `cargo test -p motor`
+**Dependencies:** B2.1, B1.1
+**Files:** `crates/motor/src/*.rs`
+**Estimated scope:** S
+
+#### Task B2.4: Founder generation
+**Description:** Generate 20 founders per inhabited region with
+randomized genomes/traits and zero acquired knowledge, per `FIXED` mode.
+**Acceptance criteria:**
+- [ ] Founders have no language, geography knowledge, or survival
+      knowledge of any kind
+- [ ] Founder count/placement matches configured `FIXED` population mode
+**Verification:**
+- [ ] `cargo test -p biology -- founder_generation`
+**Dependencies:** B2.1, B2.2, B2.3
+**Files:** `crates/biology/src/founders.rs`
+**Estimated scope:** S
+
+### Checkpoint B2
+- [ ] Twenty founders per region exist, sense, and attempt actions the
+      world legality-checks; no panics over N ticks
+- [ ] Review with human before proceeding to B3
+
+---
+
+### B3 — Learning
+
+#### Task B3.1: `Brain` trait + random-action control
+**Description:** `trait Brain { decide, learn, snapshot }`; a
+random-action implementation as the experimental control.
+**Acceptance criteria:**
+- [ ] Random brain produces only legal `ActionIntent` values (world still
+      enforces legality independently)
+**Verification:**
+- [ ] `cargo test -p brain-random`
+**Dependencies:** B2.2, B2.3
+**Files:** `crates/brain/random/src/*.rs`
+**Estimated scope:** S
+
+#### Task B3.2: Tabular SARSA
+**Description:** State discretisation, bounded sparse Q-table, SARSA
+update rule, configurable exploration/learning rate/discount.
+**Acceptance criteria:**
+- [ ] Q-table memory stays bounded under sustained novel-state exposure
+      (deterministic eviction policy, not unbounded growth)
+- [ ] SARSA update matches the formula in the source spec, unit-tested
+      against hand-computed examples
+**Verification:**
+- [ ] `cargo test -p brain-tabular`
+**Dependencies:** B3.1
+**Files:** `crates/brain/tabular/src/*.rs`
+**Estimated scope:** M
+
+#### Task B3.3: Reward calculation
+**Description:** Reward from biological state deltas only (nutrition/
+hydration/health/pain/energy), no civilisation-objective rewards.
+**Acceptance criteria:**
+- [ ] Reward weights are configurable and versioned
+- [ ] No reward term references anything outside biological state deltas
+**Verification:**
+- [ ] `cargo test -p biology -- reward`
+**Dependencies:** B2.1
+**Files:** `crates/biology/src/reward.rs`
+**Estimated scope:** S
+
+#### Task B3.4: `memory` crate
+**Description:** Working memory, basic associative memory (sensory
+signature → outcome), bounded spatial memory.
+**Acceptance criteria:**
+- [ ] Memory capacity is bounded and heritable-capacity-ready (field
+      exists even if not yet wired to genome)
+- [ ] Oldest/weakest entries are evicted deterministically on overflow
+**Verification:**
+- [ ] `cargo test -p memory`
+**Dependencies:** B2.2
+**Files:** `crates/memory/src/*.rs`
+**Estimated scope:** M
+
+### Checkpoint B3
+- [ ] Both brain types run against real biology/ecology; reward signal
+      reflects biological consequences only
+- [ ] Review with human before proceeding to B4
+
+---
+
+### B4 — Generations & Geography
+
+#### Task B4.1: `genome` crate
+**Description:** Trait genes, sexual recombination, random mutation.
+**Acceptance criteria:**
+- [ ] Given a fixed seed, recombination/mutation output is deterministic
+- [ ] Mutated genomes stay within valid trait bounds
+**Verification:**
+- [ ] `cargo test -p genome`
+**Dependencies:** B2.1
+**Files:** `crates/genome/src/*.rs`
+**Estimated scope:** M
+
+#### Task B4.2: `reproduction` crate
+**Description:** Fertility, gestation, birth, genealogy tracking.
+**Acceptance criteria:**
+- [ ] Offspring inherit recombined/mutated traits via B4.1
+- [ ] Offspring start with empty acquired memory (B3.4 state), not
+      copied from parents
+- [ ] Genealogy survives serialization round-trip
+**Verification:**
+- [ ] `cargo test -p reproduction`
+**Dependencies:** B4.1, B3.4
+**Files:** `crates/reproduction/src/*.rs`
+**Estimated scope:** M
+
+#### Task B4.3: `migration` crate
+**Description:** Boundary-crossing legality, cross-border sensory
+exchange, migration transaction lifecycle (REQUESTED → SOURCE_FROZEN →
+DESTINATION_PREPARED → COMMITTED → DESTINATION_ACTIVATED →
+SOURCE_FINALISED), reusing A3's consensus for the ownership commit.
+**Acceptance criteria:**
+- [ ] A migrating individual's full state (biology/brain/genome/memory)
+      arrives intact at the destination
+- [ ] An interrupted migration never duplicates or loses the individual
+      (tested via fault injection on the transaction, reusing A2.3)
+**Verification:**
+- [ ] `cargo test -p migration` incl. an interrupted-transfer fault test
+**Dependencies:** B3.2, B3.4, Checkpoint A3
+**Files:** `crates/migration/src/*.rs`
+**Estimated scope:** M
+
+#### Task B4.4: Checkpoint schema extension
+**Description:** Extend A5.2's checkpoint format to include individual/
+brain/genome/memory state, additive and versioned.
+**Acceptance criteria:**
+- [ ] A full population (biology+brain+genome+memory) round-trips
+      through checkpoint/restore identically
+- [ ] Schema version bump is explicit; old infra-only checkpoints remain
+      distinguishable from population-inclusive ones
+**Verification:**
+- [ ] `cargo test -p persistence -- checkpoint_population`
+**Dependencies:** A5.2, B4.2, B3.2
+**Files:** `crates/persistence/src/checkpoint.rs` (extended)
+**Estimated scope:** M
+
+### B5 — Proof
+
+#### Task B5.1: `experiment-api`
+**Description:** Seeded experiment harness; records provenance (world
+seed, config, brain implementation version, reward config).
+**Acceptance criteria:**
+- [ ] Two runs with identical seed/config produce identical provenance
+      records
+**Verification:**
+- [ ] `cargo test -p experiment-api`
+**Dependencies:** Checkpoint B3
+**Files:** `crates/experiment-api/src/*.rs`
+**Estimated scope:** S
+
+#### Task B5.2: Population integration test
+**Description:** 20 founders/region, run for N ticks, assert no panics
+or invariant violations; migration round-trips identity/state.
+**Acceptance criteria:**
+- [ ] No panics, no resource invariant violations, no unbounded memory
+      growth over N ticks (N defined in Plan phase, e.g. 10,000)
+- [ ] A migrated individual's post-migration state exactly matches its
+      pre-migration state plus the expected transition
+**Verification:**
+- [ ] `cargo test -p integration -- population_run`
+**Dependencies:** B4.3, B4.4
+**Files:** `tests/integration/population.rs`
+**Estimated scope:** M
+
+#### Task B5.3: Scientific comparison test
+**Description:** Run matched seeds for random vs. tabular-SARSA brains
+across multiple world seeds; report survival rate, lifespan,
+reproductive success, with variance.
+**Acceptance criteria:**
+- [ ] Report is generated and saved (not just printed) with per-seed and
+      aggregate metrics
+- [ ] Report explicitly states whether tabular SARSA shows statistically
+      measurable improvement over random — a negative result is an
+      acceptable, honestly-reported outcome, not a task failure
+**Verification:**
+- [ ] `make experiment-compare SEED=<n>` for at least 5 distinct seeds
+- [ ] Manual review of the generated report
+**Dependencies:** B5.1, B5.2
+**Files:** `applications/experiment-runner/src/*.rs`,
+`docs/experiments/survival-learning-comparison.md`
+**Estimated scope:** M
+
+### Checkpoint B5 — Phase B Complete
+- [ ] All of `SPEC-survival-learning.md`'s Success Criteria 1–9 pass
+- [ ] Scientific comparison report produced and reviewed
+- [ ] Human sign-off — this is the MVP completion gate
