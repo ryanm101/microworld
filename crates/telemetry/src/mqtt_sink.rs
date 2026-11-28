@@ -15,7 +15,29 @@
 
 use crate::sink::{SinkConfig, TelemetryError, TelemetrySink};
 use rumqttc::{Client, MqttOptions, QoS};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generates an MQTT client id unique within this process, and (via the OS
+/// process id) unlikely to collide across processes either.
+///
+/// MQTT brokers disconnect the *older* connection when a new one claims an
+/// already-connected client id. A static, hardcoded client id looks fine
+/// until something makes two connections with that id exist at once — e.g.
+/// several `#[tokio::test]` functions in one test binary each independently
+/// connecting (this bit `applications/observatory-api`'s integration suite:
+/// every test spun up its own relay with the same static id, and each new
+/// test's connection silently kicked the previous one off the broker,
+/// producing a reconnect storm and an intermittent WebSocket-relay timeout
+/// depending on which test happened to be mid-connection when another
+/// started). Call this instead of hardcoding a client id anywhere a
+/// connection to a real broker is constructed.
+pub fn unique_client_id(base: &str) -> String {
+    let n = CLIENT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{base}-{}-{n}", std::process::id())
+}
 
 #[derive(Debug, Clone)]
 pub struct MqttSinkConfig {
@@ -30,7 +52,7 @@ impl Default for MqttSinkConfig {
         Self {
             broker_host: "localhost".to_string(),
             broker_port: 1883,
-            client_id: "genesis-telemetry".to_string(),
+            client_id: unique_client_id("genesis-telemetry"),
             sink: SinkConfig::default(),
         }
     }
@@ -109,6 +131,32 @@ impl TelemetrySink for MqttSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_client_id_never_repeats_for_the_same_base_within_one_process() {
+        // Negative case: before this fix, every caller used one hardcoded
+        // literal, so two connections in the same process always collided.
+        let ids: Vec<String> = (0..50).map(|_| unique_client_id("same-base")).collect();
+        let distinct: std::collections::HashSet<&String> = ids.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            ids.len(),
+            "50 calls with the same base must produce 50 distinct ids, got {} distinct",
+            distinct.len()
+        );
+    }
+
+    #[test]
+    fn unique_client_id_default_config_never_collides_across_two_default_instances() {
+        let a = MqttSinkConfig::default();
+        let b = MqttSinkConfig::default();
+        assert_ne!(
+            a.client_id, b.client_id,
+            "two default configs must not share a client id, or two connections \
+             constructed from `..Default::default()` in the same process would \
+             kick each other off the broker"
+        );
+    }
 
     #[test]
     fn connecting_to_a_nonexistent_broker_fails_cleanly_not_by_hanging_or_panicking() {

@@ -16,6 +16,6 @@ pub mod sink;
 pub mod topic;
 
 pub use message::{TelemetryLifecycleState, WorldClock, WorldStatus};
-pub use mqtt_sink::{MqttSink, MqttSinkConfig};
+pub use mqtt_sink::{unique_client_id, MqttSink, MqttSinkConfig};
 pub use sink::{InMemorySink, SinkConfig, TelemetryError, TelemetrySink};
 pub use topic::{world_clock_topic, world_status_topic};

@@ -9,7 +9,16 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 pub async fn run(mqtt_host: String, mqtt_port: u16, sender: broadcast::Sender<(String, Vec<u8>)>) {
-    let mut opts = MqttOptions::new("genesis-observatory-api", mqtt_host, mqtt_port);
+    // Unique per call, not a static literal: see `telemetry::unique_client_id`'s
+    // doc comment for why a hardcoded id here caused a real reconnect storm
+    // whenever more than one connection to the broker existed at once (e.g.
+    // this integration test suite's several `#[tokio::test]` functions each
+    // starting their own relay).
+    let mut opts = MqttOptions::new(
+        telemetry::unique_client_id("genesis-observatory-api"),
+        mqtt_host,
+        mqtt_port,
+    );
     opts.set_keep_alive(Duration::from_secs(5));
     let (client, mut event_loop) = AsyncClient::new(opts, 16);
     if let Err(e) = client

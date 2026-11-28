@@ -1613,6 +1613,7 @@ dependencies = [
  "rumqttc",
  "serde",
  "serde_json",
+ "telemetry",
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",

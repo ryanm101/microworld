@@ -4,6 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+telemetry = { path = "../../crates/telemetry" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 axum = { version = "0.7", features = ["ws"] }

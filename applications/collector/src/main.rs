@@ -19,7 +19,11 @@ async fn main() {
         .await
         .expect("failed to connect to Postgres");
 
-    let mut opts = MqttOptions::new("genesis-collector", &config.mqtt_host, config.mqtt_port);
+    let mut opts = MqttOptions::new(
+        telemetry::unique_client_id("genesis-collector"),
+        &config.mqtt_host,
+        config.mqtt_port,
+    );
     opts.set_keep_alive(Duration::from_secs(5));
     let (client, mut event_loop) = AsyncClient::new(opts, 16);
     client
