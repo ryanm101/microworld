@@ -4,3 +4,5 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+identifiers = { path = "../identifiers" }
+motor = { path = "../motor" }
