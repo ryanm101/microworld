@@ -42,6 +42,17 @@ pub fn status_command(state: &ManagementState) -> StatusReport {
     status(state)
 }
 
+/// `genesis cluster-health`. Reads this node's own `Raft::metrics()` —
+/// see `cluster_health` module doc for exactly what each `QuorumStatus`
+/// means and why a non-leader can't see other nodes' responsiveness.
+pub fn cluster_health_command(
+    raft: &Raft<TypeConfig>,
+    replication_lag_threshold: u64,
+) -> cluster_health::ClusterHealthReport {
+    let metrics = raft.metrics().borrow().clone();
+    cluster_health::cluster_health(&metrics, replication_lag_threshold)
+}
+
 /// `genesis pause`. Idempotent: if the world is already `Pausing`,
 /// `Checkpointing`, or `Paused`, this is a no-op success rather than
 /// surfacing the state machine's "not Running" rejection — repeating

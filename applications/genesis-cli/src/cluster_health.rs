@@ -63,6 +63,27 @@ pub fn cluster_health(metrics: &Metrics, replication_lag_threshold: u64) -> Clus
         .filter(|id| !voters.contains(id))
         .collect();
 
+    // `metrics.current_leader` reflects this node's last *committed*
+    // vote, not current reachability (see openraft's `current_leader()`
+    // doc comment: it keeps returning the old leader until a NEW vote
+    // commits, which never happens while this node is campaigning
+    // without reaching a majority). A node stuck in `Candidate` state is
+    // actively telling us it has lost contact with that "current"
+    // leader and is trying to replace it -- treat that as the
+    // authoritative "no working leader" signal, overriding whatever
+    // stale `current_leader` still says.
+    if metrics.state == ServerState::Candidate {
+        return ClusterHealthReport {
+            this_node_id: metrics.id,
+            this_node_role: metrics.state,
+            current_leader: None,
+            voters,
+            learners,
+            unresponsive_voters: None,
+            quorum: QuorumStatus::Lost,
+        };
+    }
+
     let Some(leader) = metrics.current_leader else {
         return ClusterHealthReport {
             this_node_id: metrics.id,
@@ -141,6 +162,29 @@ mod tests {
         let mut m = Metrics::new_initial(id);
         m.membership_config = std::sync::Arc::new(membership(&[1, 2, 3, 4, 5], &[6]));
         m
+    }
+
+    #[test]
+    fn a_stale_committed_vote_for_a_dead_leader_while_actively_campaigning_is_reported_as_lost() {
+        // Regression test: openraft's `current_leader()` reflects the
+        // last *committed* vote, which keeps pointing at an old,
+        // now-unreachable leader for as long as this node fails to get
+        // a NEW vote committed (e.g. stuck in a minority partition).
+        // A naive `current_leader.is_some() => healthy` check is wrong;
+        // `state == Candidate` is the real signal that this node has
+        // given up on that stale leader and is trying to replace it.
+        let mut metrics = base_metrics(2);
+        metrics.state = ServerState::Candidate;
+        metrics.current_leader = Some(1); // stale: from before node 1 died
+        metrics.replication = None;
+
+        let report = cluster_health(&metrics, 10);
+        assert_eq!(
+            report.quorum,
+            QuorumStatus::Lost,
+            "a campaigning node must never report a stale leader as healthy"
+        );
+        assert_eq!(report.current_leader, None);
     }
 
     #[test]
