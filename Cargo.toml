@@ -9,6 +9,7 @@ members = [
     "crates/persistence",
     "crates/platform-api",
     "crates/geography",
+    "crates/ecology",
     "platforms/linux",
     "applications/genesis-cli",
     "applications/region-node",

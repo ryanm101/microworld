@@ -569,17 +569,22 @@ terrain generation for 6 regions with compatible shared boundaries.
 **Files:** `crates/geography/src/{lib,noise,terrain}.rs`
 **Estimated scope:** M
 
-#### Task B1.2: `ecology` crate
+#### Task B1.2: `ecology` crate — **DONE**
 **Description:** Finite and renewable resource types, consumption,
 regeneration, depletion.
 **Acceptance criteria:**
-- [ ] Resource quantities never go negative
-- [ ] Sustained overconsumption can drive a renewable resource to local
-      depletion
+- [x] Resource quantities never go negative (consume() caps at
+      available stock; property test over 10,000 pseudo-random
+      consumption amounts)
+- [x] Sustained overconsumption can drive a renewable resource to local
+      depletion (logistic growth: a stock driven to exactly zero has
+      nothing left to grow from, so depletion is permanent — verified by
+      regenerating 1,000 more ticks after hitting zero and asserting it
+      stays zero, not that it "just regenerates forever")
 **Verification:**
-- [ ] `cargo test -p ecology` (incl. a property test for non-negativity)
+- [x] `cargo test -p ecology` (6 passing, incl. the property test above)
 **Dependencies:** B1.1
-**Files:** `crates/ecology/src/*.rs`
+**Files:** `crates/ecology/src/lib.rs`
 **Estimated scope:** M
 
 ### B2 — Individuals
