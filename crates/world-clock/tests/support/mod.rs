@@ -92,6 +92,19 @@ pub fn new_network(seed: u64) -> Arc<Mutex<SimulatedNetwork>> {
 }
 
 pub async fn spawn_node(id: NodeId, net: &Arc<Mutex<SimulatedNetwork>>) -> TestNode {
+    spawn_node_with_storage(id, net, GenesisStorage::new_in_memory()).await
+}
+
+/// Like `spawn_node`, but with caller-supplied storage — used by the
+/// A5.7 capstone demo to back nodes with real `GenesisStorage::
+/// open_durable` files, so a node can be "stopped" (crashed, process
+/// dropped) and later "restarted" by reopening the same path, or
+/// "replaced with blank hardware" by opening a fresh empty path.
+pub async fn spawn_node_with_storage(
+    id: NodeId,
+    net: &Arc<Mutex<SimulatedNetwork>>,
+    storage: GenesisStorage,
+) -> TestNode {
     let transport = SimulatedTransport::new(GenesisNodeId::new(id), net.clone());
     let channel = ReliableChannel::new(
         GenesisNodeId::new(id),
@@ -102,7 +115,6 @@ pub async fn spawn_node(id: NodeId, net: &Arc<Mutex<SimulatedNetwork>>) -> TestN
     );
     let shared = NetworkShared::new(channel);
     let factory = GenesisNetworkFactory::new(shared.clone());
-    let storage = GenesisStorage::new_in_memory();
     let (log_store, state_machine) = Adaptor::new(storage.clone());
     let raft = Raft::new(id, raft_config(), factory, log_store, state_machine)
         .await

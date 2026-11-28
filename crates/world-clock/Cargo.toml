@@ -12,4 +12,8 @@ tokio = { version = "1", features = ["sync"] }
 [dev-dependencies]
 identifiers = { path = "../identifiers" }
 transport = { path = "../transport" }
+persistence = { path = "../persistence" }
+protocol = { path = "../protocol" }
+postcard.workspace = true
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

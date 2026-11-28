@@ -35,14 +35,29 @@ struct StoredSnapshot {
 }
 
 /// On-disk record format for the minimal durable writer: one line of
-/// postcard-encoded bytes (hex) per vote-save or log-append, replayed in
-/// order on startup. Not meant to be efficient — A5.1 owns the real
-/// durable storage layer; this only has to prove the `RaftStorage`
-/// boundary is real and that a process restart recovers state.
+/// postcard-encoded bytes (hex) per vote-save, log-append, or state
+/// machine apply, replayed in order on startup. Not meant to be
+/// efficient — A5.1 owns the real durable storage layer; this only has
+/// to prove the `RaftStorage` boundary is real and that a process
+/// restart recovers state.
+///
+/// `Applied` matters more than it looks: commit status is runtime-
+/// derived (quorum agreement), not a property stored per log entry, so
+/// after a *full cluster* restart there's no leader around to tell a
+/// node what was previously committed. Without durably recording the
+/// state machine's own progress, a restarted node's log replays fine
+/// but its applied `ManagementState` silently resets to default — a gap
+/// the A5.7 capstone demo (full stop -> restart -> resume) exists
+/// specifically to catch, and did.
 #[derive(serde::Serialize, serde::Deserialize)]
 enum DurableRecord {
     Vote(Vote<NodeId>),
     Entry(Entry<TypeConfig>),
+    Applied {
+        last_applied_log: Option<LogId<NodeId>>,
+        last_membership: StoredMembership<NodeId, openraft::BasicNode>,
+        state_machine: Box<ManagementState>,
+    },
 }
 
 /// `RaftStorage` implementation for Genesis. Combines log + state machine
@@ -75,6 +90,9 @@ impl GenesisStorage {
         let path = path.as_ref().to_path_buf();
         let mut vote = None;
         let mut log = BTreeMap::new();
+        let mut last_applied_log = None;
+        let mut last_membership = StoredMembership::default();
+        let mut state_machine = ManagementState::default();
 
         if path.exists() {
             let bytes = fs::read(&path)?;
@@ -93,20 +111,32 @@ impl GenesisStorage {
                     DurableRecord::Entry(entry) => {
                         log.insert(entry.log_id.index, entry);
                     }
+                    // The latest `Applied` record found wins — it's a
+                    // summary of everything applied up to that point,
+                    // not an incremental delta, so there's no need to
+                    // replay older ones first.
+                    DurableRecord::Applied {
+                        last_applied_log: applied_log,
+                        last_membership: membership,
+                        state_machine: sm,
+                    } => {
+                        last_applied_log = applied_log;
+                        last_membership = membership;
+                        state_machine = *sm;
+                    }
                 }
                 offset += bytes.len() - offset - consumed.len();
             }
         }
 
-        let last_applied_log = None; // state machine isn't persisted by this minimal writer
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
                 vote,
                 log,
                 last_purged_log_id: None,
                 last_applied_log,
-                last_membership: StoredMembership::default(),
-                state_machine: ManagementState::default(),
+                last_membership,
+                state_machine,
                 current_snapshot: None,
                 durable_path: Some(path),
             })),
@@ -131,6 +161,30 @@ impl GenesisStorage {
     /// Test/inspection hook: current replicated application state.
     pub fn management_state(&self) -> ManagementState {
         self.inner.lock().unwrap().state_machine.clone()
+    }
+
+    /// Demotes a persisted "committed leader" vote back to uncommitted,
+    /// without touching `term`/`voted_for` — so Raft's one-vote-per-term
+    /// safety guarantee is unaffected, only the "resume leadership
+    /// immediately on restart" optimization is given up.
+    ///
+    /// Why this exists: openraft intentionally resumes a node directly
+    /// as `Leader` of its last-committed term on startup (see
+    /// `RaftCore::startup`'s "previously a leader, restore it as leader
+    /// at once"). That's safe when the whole cluster restarts together
+    /// at a mutually consistent point, but a node that crashed and sat
+    /// out while the rest of the cluster kept advancing (e.g. elected a
+    /// new leader at a much higher term) can resume believing it's
+    /// *still* the leader of a long-stale term. It's supposed to
+    /// self-correct once its heartbeat gets rejected with the real
+    /// term, but call this first for a node you know is rejoining an
+    /// already-progressed cluster, so it starts as a plain follower and
+    /// discovers the real leader through normal RPC traffic instead.
+    pub fn demote_stale_leadership(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(vote) = inner.vote.as_mut() {
+            vote.committed = false;
+        }
     }
 }
 
@@ -277,6 +331,21 @@ impl RaftStorage<TypeConfig> for GenesisStorage {
             };
             responses.push(response);
         }
+        if !entries.is_empty() {
+            // One durable summary record per batch — not persisting this
+            // is exactly the gap that silently resets a restarted node's
+            // ManagementState to default (see `DurableRecord::Applied`'s
+            // doc comment).
+            Self::append_durable_record(
+                &inner,
+                &DurableRecord::Applied {
+                    last_applied_log: inner.last_applied_log,
+                    last_membership: inner.last_membership.clone(),
+                    state_machine: Box::new(inner.state_machine.clone()),
+                },
+            )
+            .map_err(storage_io_error)?;
+        }
         Ok(responses)
     }
 
@@ -362,6 +431,62 @@ mod tests {
         assert_eq!(state.last_log_id.unwrap().index, 1);
         let entries = restarted.try_get_log_entries(0..=1).await.unwrap();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn applied_state_machine_progress_survives_a_process_restart() {
+        // This is the gap the A5.7 capstone demo caught: without a
+        // durably persisted `Applied` record, a restarted node's log
+        // replays fine but its applied `ManagementState` silently
+        // resets to default, since commit status can't be re-derived
+        // from the log alone without a running leader.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus.durable");
+
+        {
+            let mut store = GenesisStorage::open_durable(&path).unwrap();
+            let entry = Entry {
+                log_id: LogId::new(CommittedLeaderId::new(5, 1), 1),
+                payload: EntryPayload::Normal(ManagementCommand::SetWorldIdentity { world_id: 77 }),
+            };
+            store.append_to_log(vec![entry.clone()]).await.unwrap();
+            store.apply_to_state_machine(&[entry]).await.unwrap();
+        } // dropped — simulates the process (and the whole cluster) stopping.
+
+        let restarted = GenesisStorage::open_durable(&path).unwrap();
+        assert_eq!(restarted.management_state().world_id, Some(77));
+        let (last_applied, _) = {
+            let mut s = restarted.clone();
+            RaftStorage::last_applied_state(&mut s).await.unwrap()
+        };
+        assert_eq!(last_applied.map(|l| l.index), Some(1));
+    }
+
+    #[tokio::test]
+    async fn demoting_stale_leadership_clears_committed_without_changing_term_or_voted_for() {
+        let mut store = GenesisStorage::new_in_memory();
+        store.save_vote(&Vote::new_committed(5, 1)).await.unwrap();
+        assert!(store.read_vote().await.unwrap().unwrap().is_committed());
+
+        store.demote_stale_leadership();
+
+        let demoted = store.read_vote().await.unwrap().unwrap();
+        assert!(
+            !demoted.is_committed(),
+            "demotion must clear the committed flag"
+        );
+        assert_eq!(
+            demoted.leader_id().get_term(),
+            5,
+            "term must be unchanged — only the leadership belief is demoted"
+        );
+    }
+
+    #[tokio::test]
+    async fn demoting_stale_leadership_with_no_saved_vote_is_a_harmless_no_op() {
+        let mut store = GenesisStorage::new_in_memory();
+        store.demote_stale_leadership(); // must not panic
+        assert!(store.read_vote().await.unwrap().is_none());
     }
 
     #[test]

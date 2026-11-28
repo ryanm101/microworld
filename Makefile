@@ -31,4 +31,4 @@ cluster-down:
 	@echo "TODO: podman-compose down (lands with Phase A2+ deployment work)"
 
 demo:
-	@echo "TODO: full end-to-end demo script (lands with task A5.7)"
+	cargo test -p world-clock --test full_demo -- --nocapture
