@@ -5,12 +5,20 @@
 //! individual is dead, no further update is accepted. This isn't just
 //! documentation — [`DeadIndividualError`] is returned, and callers that
 //! ignore it will find the state genuinely unchanged.
+//!
+//! Hunger/energy reaching an extreme does not *directly* kill —
+//! [`metabolism::apply_metabolic_consequences`] is the explicit
+//! translation of sustained starvation/exhaustion into health damage,
+//! which does. Callers running a tick loop should call it once per
+//! tick per individual; see `docs/mechanics/biology.md`.
 
 mod founders;
+mod metabolism;
 mod reward;
 mod traits;
 
 pub use founders::{generate_founders, generate_founders_with, Founder};
+pub use metabolism::{apply_metabolic_consequences, MetabolicConfig};
 pub use reward::{calculate_reward, BiologicalDelta, RewardWeights, REWARD_MODEL_VERSION};
 pub use traits::{LifespanRange, Traits};
 
