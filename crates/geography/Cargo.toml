@@ -1,0 +1,8 @@
+[package]
+name = "geography"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+identifiers = { path = "../identifiers" }
+serde.workspace = true

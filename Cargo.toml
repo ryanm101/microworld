@@ -8,6 +8,7 @@ members = [
     "crates/world-clock",
     "crates/persistence",
     "crates/platform-api",
+    "crates/geography",
     "platforms/linux",
     "applications/genesis-cli",
     "applications/region-node",

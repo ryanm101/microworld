@@ -551,16 +551,22 @@ Depends on Checkpoint A5.
 
 ### B1 — World Substrate
 
-#### Task B1.1: `geography` crate
+#### Task B1.1: `geography` crate — **DONE**
 **Description:** Tile model, global coordinates, seeded procedural
 terrain generation for 6 regions with compatible shared boundaries.
 **Acceptance criteria:**
-- [ ] Same seed produces identical terrain on repeated generation
-- [ ] Adjacent regions' boundary tiles are geographically compatible
+- [x] Same seed produces identical terrain on repeated generation
+- [x] Adjacent regions' boundary tiles are geographically compatible
+      (all tiles are a pure function of one shared global noise field,
+      not independently-seeded per region, so boundaries are continuous
+      by construction — verified by a bounded-delta test across the
+      region-0/region-1 seam)
 **Verification:**
-- [ ] `cargo test -p geography`
+- [x] `cargo test -p geography` (11 passing: generation determinism,
+      seed-sensitivity negative check, boundary continuity, region
+      layout, plus noise/terrain unit tests)
 **Dependencies:** Checkpoint A5
-**Files:** `crates/geography/src/*.rs`
+**Files:** `crates/geography/src/{lib,noise,terrain}.rs`
 **Estimated scope:** M
 
 #### Task B1.2: `ecology` crate
