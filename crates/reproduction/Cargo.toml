@@ -4,3 +4,12 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+serde.workspace = true
+thiserror.workspace = true
+identifiers = { path = "../identifiers" }
+biology = { path = "../biology" }
+genome = { path = "../genome" }
+
+[dev-dependencies]
+postcard.workspace = true
+memory = { path = "../memory" }
