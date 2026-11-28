@@ -45,6 +45,17 @@ pub enum ManagementCommand {
     /// the world isn't currently `Resuming` — in particular, this cannot
     /// be used to jump straight from `Paused` to `Running`.
     CommitResume,
+    /// A region reports that it has durably persisted its checkpoint for
+    /// the tick the world just froze at. Only valid while `Checkpointing`;
+    /// once every required region has reported, the world transitions to
+    /// `Paused`. A Raft majority committing this command is not the same
+    /// as every region's checkpoint existing — see `ManagementState::
+    /// checkpoint_acks` and the manifest built from it.
+    ReportCheckpointComplete {
+        region_id: u64,
+        checkpoint_id: u64,
+        checksum: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +102,17 @@ pub struct ManagementState {
     /// Regions that have acknowledged `authorized_tick`, for the barrier
     /// currently in progress. Cleared whenever the barrier is satisfied.
     pub pending_tick_acks: BTreeSet<u64>,
+    /// `region_id -> (checkpoint_id, checksum)` for regions that have
+    /// reported completion during the current `Checkpointing` phase.
+    /// Cleared at the start of every new pause cycle (`RequestPause`),
+    /// not merely once satisfied, so a stale ack from a previous cycle
+    /// can never be mistaken for progress on this one.
+    pub checkpoint_acks: BTreeMap<u64, (u64, u32)>,
+    /// The tick the world was frozen at by the most recently *completed*
+    /// checkpoint cycle (set when `Checkpointing` -> `Paused`). Distinct
+    /// from `authorized_tick`, which keeps meaning "the tick currently
+    /// being worked on."
+    pub last_checkpointed_tick: Option<u64>,
 }
 
 fn rejected(reason: impl Into<String>) -> ManagementResponse {
@@ -145,8 +167,14 @@ impl ManagementState {
                     ));
                 }
                 self.lifecycle = LifecycleState::Pausing;
+                self.checkpoint_acks.clear();
                 ManagementResponse::Ok
             }
+            ManagementCommand::ReportCheckpointComplete {
+                region_id,
+                checkpoint_id,
+                checksum,
+            } => self.apply_report_checkpoint_complete(*region_id, *checkpoint_id, *checksum),
             ManagementCommand::RequestResume => {
                 if self.lifecycle != LifecycleState::Paused {
                     return rejected(format!(
@@ -196,10 +224,45 @@ impl ManagementState {
         if self.pending_tick_acks.is_superset(&self.required_regions) {
             self.pending_tick_acks.clear();
             match self.lifecycle {
-                LifecycleState::Pausing => self.lifecycle = LifecycleState::Paused,
+                // The tick barrier is satisfied, but the world is not
+                // safe to power off until every region's checkpoint is
+                // also durably reported — see `apply_report_checkpoint_complete`.
+                LifecycleState::Pausing => self.lifecycle = LifecycleState::Checkpointing,
                 LifecycleState::Running => self.authorized_tick += 1,
                 _ => unreachable!("guarded above"),
             }
+        }
+        ManagementResponse::Ok
+    }
+
+    fn apply_report_checkpoint_complete(
+        &mut self,
+        region_id: u64,
+        checkpoint_id: u64,
+        checksum: u32,
+    ) -> ManagementResponse {
+        if self.lifecycle != LifecycleState::Checkpointing {
+            return rejected(format!(
+                "checkpoint report rejected: world is {:?}, not Checkpointing",
+                self.lifecycle
+            ));
+        }
+        if !self.required_regions.contains(&region_id) {
+            return rejected(format!(
+                "region {region_id} is not in the configured required-regions set"
+            ));
+        }
+        self.checkpoint_acks
+            .insert(region_id, (checkpoint_id, checksum));
+        if self
+            .checkpoint_acks
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .is_superset(&self.required_regions)
+        {
+            self.lifecycle = LifecycleState::Paused;
+            self.last_checkpointed_tick = Some(self.authorized_tick);
         }
         ManagementResponse::Ok
     }
@@ -317,14 +380,33 @@ mod tick_and_lifecycle_tests {
         assert!(state.pending_tick_acks.is_empty());
     }
 
+    /// Drives a world from `Running` all the way to `Paused`: request
+    /// pause, satisfy the tick barrier, then report every required
+    /// region's checkpoint as complete.
+    fn pause_and_complete_checkpoint(state: &mut ManagementState, regions: &[u64]) {
+        state.apply(&ManagementCommand::RequestPause);
+        let tick = state.authorized_tick;
+        for &region_id in regions {
+            state.apply(&ManagementCommand::AckTick { region_id, tick });
+        }
+        assert_eq!(
+            state.lifecycle,
+            LifecycleState::Checkpointing,
+            "tick barrier satisfied while Pausing must land in Checkpointing, not Paused"
+        );
+        for (index, &region_id) in regions.iter().enumerate() {
+            state.apply(&ManagementCommand::ReportCheckpointComplete {
+                region_id,
+                checkpoint_id: 1000 + index as u64,
+                checksum: 0xDEAD_0000 + index as u32,
+            });
+        }
+    }
+
     #[test]
     fn acking_while_paused_is_rejected() {
         let mut state = running_world_with_regions(&[1]);
-        state.apply(&ManagementCommand::RequestPause);
-        state.apply(&ManagementCommand::AckTick {
-            region_id: 1,
-            tick: 0,
-        }); // completes pause -> Paused
+        pause_and_complete_checkpoint(&mut state, &[1]);
         assert_eq!(state.lifecycle, LifecycleState::Paused);
         let response = state.apply(&ManagementCommand::AckTick {
             region_id: 1,
@@ -333,6 +415,114 @@ mod tick_and_lifecycle_tests {
         assert!(
             matches!(response, ManagementResponse::Rejected { .. }),
             "no tick-advancing operation may succeed while Paused"
+        );
+    }
+
+    #[test]
+    fn tick_barrier_satisfied_while_pausing_lands_in_checkpointing_not_paused() {
+        let mut state = running_world_with_regions(&[1, 2]);
+        state.apply(&ManagementCommand::RequestPause);
+        state.apply(&ManagementCommand::AckTick {
+            region_id: 1,
+            tick: 0,
+        });
+        assert_eq!(
+            state.lifecycle,
+            LifecycleState::Pausing,
+            "barrier not yet satisfied"
+        );
+        state.apply(&ManagementCommand::AckTick {
+            region_id: 2,
+            tick: 0,
+        });
+        assert_eq!(
+            state.lifecycle,
+            LifecycleState::Checkpointing,
+            "the tick barrier alone must never be reported as a complete pause — \
+             checkpoints still need to be durably confirmed by every region"
+        );
+        assert_eq!(
+            state.authorized_tick, 0,
+            "the authorized tick must stay at the tick that was just completed"
+        );
+    }
+
+    #[test]
+    fn a_partial_set_of_checkpoint_reports_never_transitions_to_paused() {
+        let mut state = running_world_with_regions(&[1, 2, 3]);
+        state.apply(&ManagementCommand::RequestPause);
+        for region_id in [1, 2, 3] {
+            state.apply(&ManagementCommand::AckTick { region_id, tick: 0 });
+        }
+        assert_eq!(state.lifecycle, LifecycleState::Checkpointing);
+        state.apply(&ManagementCommand::ReportCheckpointComplete {
+            region_id: 1,
+            checkpoint_id: 1,
+            checksum: 1,
+        });
+        state.apply(&ManagementCommand::ReportCheckpointComplete {
+            region_id: 2,
+            checkpoint_id: 2,
+            checksum: 2,
+        });
+        assert_eq!(
+            state.lifecycle,
+            LifecycleState::Checkpointing,
+            "two of three required regions' checkpoints is not enough — this must never \
+             be reported as Paused / safe to power off"
+        );
+    }
+
+    #[test]
+    fn reporting_a_checkpoint_outside_checkpointing_is_rejected() {
+        let mut state = running_world_with_regions(&[1]);
+        let response = state.apply(&ManagementCommand::ReportCheckpointComplete {
+            region_id: 1,
+            checkpoint_id: 1,
+            checksum: 1,
+        });
+        assert!(
+            matches!(response, ManagementResponse::Rejected { .. }),
+            "a checkpoint report while Running (not Checkpointing) must be rejected"
+        );
+    }
+
+    #[test]
+    fn reporting_a_checkpoint_from_an_unconfigured_region_is_rejected() {
+        let mut state = running_world_with_regions(&[1]);
+        state.apply(&ManagementCommand::RequestPause);
+        state.apply(&ManagementCommand::AckTick {
+            region_id: 1,
+            tick: 0,
+        });
+        assert_eq!(state.lifecycle, LifecycleState::Checkpointing);
+        let response = state.apply(&ManagementCommand::ReportCheckpointComplete {
+            region_id: 99,
+            checkpoint_id: 1,
+            checksum: 1,
+        });
+        assert!(matches!(response, ManagementResponse::Rejected { .. }));
+        assert!(!state.checkpoint_acks.contains_key(&99));
+    }
+
+    #[test]
+    fn checkpoint_acks_do_not_carry_over_between_pause_cycles() {
+        let mut state = running_world_with_regions(&[1, 2]);
+        // First cycle: only region 1 reports before we resume (simulating
+        // an operator who requests resume without waiting — RequestResume
+        // is rejected while Checkpointing, so we go around via Paused).
+        pause_and_complete_checkpoint(&mut state, &[1, 2]);
+        assert!(state.checkpoint_acks.contains_key(&1));
+        state.apply(&ManagementCommand::RequestResume);
+        state.apply(&ManagementCommand::CommitResume);
+        assert_eq!(state.lifecycle, LifecycleState::Running);
+
+        // Second cycle begins: stale acks from cycle one must be gone
+        // the moment RequestPause is issued, not merely once satisfied.
+        state.apply(&ManagementCommand::RequestPause);
+        assert!(
+            state.checkpoint_acks.is_empty(),
+            "a new pause cycle must not start with leftover acks from the previous cycle"
         );
     }
 
@@ -354,41 +544,9 @@ mod tick_and_lifecycle_tests {
     }
 
     #[test]
-    fn completing_the_final_tick_while_pausing_freezes_at_that_tick_instead_of_advancing() {
-        let mut state = running_world_with_regions(&[1, 2]);
-        state.apply(&ManagementCommand::RequestPause);
-        state.apply(&ManagementCommand::AckTick {
-            region_id: 1,
-            tick: 0,
-        });
-        assert_eq!(
-            state.lifecycle,
-            LifecycleState::Pausing,
-            "barrier not yet satisfied"
-        );
-        state.apply(&ManagementCommand::AckTick {
-            region_id: 2,
-            tick: 0,
-        });
-        assert_eq!(
-            state.lifecycle,
-            LifecycleState::Paused,
-            "barrier satisfied while Pausing must freeze, not advance"
-        );
-        assert_eq!(
-            state.authorized_tick, 0,
-            "the authorized tick must stay at the tick that was just completed"
-        );
-    }
-
-    #[test]
     fn request_resume_from_paused_transitions_to_resuming() {
         let mut state = running_world_with_regions(&[1]);
-        state.apply(&ManagementCommand::RequestPause);
-        state.apply(&ManagementCommand::AckTick {
-            region_id: 1,
-            tick: 0,
-        });
+        pause_and_complete_checkpoint(&mut state, &[1]);
         assert_eq!(state.lifecycle, LifecycleState::Paused);
         assert_eq!(
             state.apply(&ManagementCommand::RequestResume),
@@ -407,11 +565,7 @@ mod tick_and_lifecycle_tests {
     #[test]
     fn commit_resume_from_resuming_transitions_to_running_and_authorizes_the_next_tick() {
         let mut state = running_world_with_regions(&[1]);
-        state.apply(&ManagementCommand::RequestPause);
-        state.apply(&ManagementCommand::AckTick {
-            region_id: 1,
-            tick: 0,
-        }); // -> Paused, tick stays 0
+        pause_and_complete_checkpoint(&mut state, &[1]); // -> Paused, tick stays 0
         state.apply(&ManagementCommand::RequestResume); // -> Resuming
         let response = state.apply(&ManagementCommand::CommitResume);
         assert_eq!(response, ManagementResponse::Ok);
@@ -425,11 +579,7 @@ mod tick_and_lifecycle_tests {
     #[test]
     fn commit_resume_directly_from_paused_without_request_resume_first_is_rejected() {
         let mut state = running_world_with_regions(&[1]);
-        state.apply(&ManagementCommand::RequestPause);
-        state.apply(&ManagementCommand::AckTick {
-            region_id: 1,
-            tick: 0,
-        }); // -> Paused
+        pause_and_complete_checkpoint(&mut state, &[1]); // -> Paused
         assert_eq!(state.lifecycle, LifecycleState::Paused);
         let response = state.apply(&ManagementCommand::CommitResume);
         assert!(
