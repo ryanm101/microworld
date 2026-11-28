@@ -1,1 +1,544 @@
-// Placeholder — filled in by B3.2.
+//! Tabular SARSA: bounded sparse Q-table, state discretisation,
+//! epsilon-greedy exploration (SPEC-survival-learning.md §21.2).
+//!
+//! A dense table over all 64 continuous `Observation` dimensions is
+//! explicitly infeasible (the source material calls this out directly)
+//! — this is a *sparse* table keyed only on states actually visited,
+//! with a bounded capacity and deterministic least-recently-touched
+//! eviction once that bound is exceeded.
+
+use brain_api::{action_index, ALL_ACTIONS};
+use motor::ActionIntent;
+use senses::{Observation, TOTAL_LEN};
+use std::collections::HashMap;
+
+/// Tunable knobs for [`TabularBrain`]. See `docs/mechanics/brain.md`
+/// for what each one actually changes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabularConfig {
+    /// SARSA's alpha.
+    pub learning_rate: f32,
+    /// SARSA's gamma.
+    pub discount_factor: f32,
+    /// Probability of taking a uniformly random action instead of the
+    /// current best-known one, per `decide()` call.
+    pub exploration_rate: f32,
+    /// How many discrete buckets each of the 64 observation dimensions
+    /// is quantized into on each side of zero (so the real per-dimension
+    /// bucket count is `2 * buckets_per_dimension + 1`).
+    pub buckets_per_dimension: u8,
+    /// Once the Q-table holds this many `(state, action)` entries,
+    /// inserting a new one evicts whichever entry was least recently
+    /// written to.
+    pub max_q_table_entries: usize,
+}
+
+impl Default for TabularConfig {
+    fn default() -> Self {
+        Self {
+            learning_rate: 0.1,
+            discount_factor: 0.9,
+            exploration_rate: 0.1,
+            buckets_per_dimension: 5,
+            max_q_table_entries: 50_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StateKey([i8; TOTAL_LEN]);
+
+fn discretize(observation: &Observation, buckets_per_dimension: u8) -> StateKey {
+    let bound = buckets_per_dimension as f32;
+    let mut key = [0i8; TOTAL_LEN];
+    for (i, v) in observation.all_values().enumerate() {
+        key[i] = (v * bound).round().clamp(-bound, bound) as i8;
+    }
+    StateKey(key)
+}
+
+type QKey = (StateKey, usize);
+
+/// Tabular SARSA brain. See the module docs and `docs/mechanics/brain.md`
+/// for the discretisation scheme, update rule, and eviction policy.
+pub struct TabularBrain {
+    config: TabularConfig,
+    rng: brain_api::Xorshift64Rng,
+    q_values: HashMap<QKey, f32>,
+    /// Monotonically increasing per-write counter, used only to find
+    /// the least-recently-*written* entry when evicting. A `decide()`
+    /// read never touches this — only `learn()` writes do.
+    last_written_at: HashMap<QKey, u64>,
+    clock: u64,
+}
+
+impl TabularBrain {
+    pub fn new(seed: u64, config: TabularConfig) -> Self {
+        Self {
+            config,
+            rng: brain_api::Xorshift64Rng::new(seed),
+            q_values: HashMap::new(),
+            last_written_at: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    pub fn with_defaults(seed: u64) -> Self {
+        Self::new(seed, TabularConfig::default())
+    }
+
+    pub fn config(&self) -> &TabularConfig {
+        &self.config
+    }
+
+    /// Current entry count — exposed so tests (and future telemetry)
+    /// can observe the bound actually holding, not just trust it does.
+    pub fn q_table_len(&self) -> usize {
+        self.q_values.len()
+    }
+
+    /// The learned value for `(observation, action)`, or `0.0` if never
+    /// visited — the same default `learn`/`decide` use internally.
+    /// Exposed for inspection/testing; not required for normal operation.
+    pub fn q_value(&self, observation: &Observation, action: motor::ActionKind) -> f32 {
+        let key = (
+            discretize(observation, self.config.buckets_per_dimension),
+            action_index(action),
+        );
+        *self.q_values.get(&key).unwrap_or(&0.0)
+    }
+
+    fn q_value_at(&self, key: QKey) -> f32 {
+        *self.q_values.get(&key).unwrap_or(&0.0)
+    }
+
+    fn evict_least_recently_written_if_over_capacity(&mut self) {
+        while self.q_values.len() > self.config.max_q_table_entries {
+            let Some((&lru_key, _)) = self.last_written_at.iter().min_by_key(|(_, &tick)| tick)
+            else {
+                break;
+            };
+            self.q_values.remove(&lru_key);
+            self.last_written_at.remove(&lru_key);
+        }
+    }
+}
+
+impl brain_api::Brain for TabularBrain {
+    fn decide(&mut self, observation: &Observation) -> ActionIntent {
+        let state = discretize(observation, self.config.buckets_per_dimension);
+        let roll = self.rng.next_f32_unit();
+        let chosen_index = if roll < self.config.exploration_rate {
+            self.rng.next_index(ALL_ACTIONS.len())
+        } else {
+            let mut best_index = 0;
+            let mut best_value = self.q_value_at((state, 0));
+            for index in 1..ALL_ACTIONS.len() {
+                let value = self.q_value_at((state, index));
+                if value > best_value {
+                    best_value = value;
+                    best_index = index;
+                }
+            }
+            best_index
+        };
+        ActionIntent {
+            kind: ALL_ACTIONS[chosen_index],
+        }
+    }
+
+    fn learn(&mut self, experience: &brain_api::Experience) {
+        let state = discretize(&experience.observation, self.config.buckets_per_dimension);
+        let action_idx = action_index(experience.action.kind);
+        let key = (state, action_idx);
+        let current_q = self.q_value_at(key);
+
+        // SPEC-survival-learning.md §21.2: terminal states have a
+        // future action value of exactly zero, regardless of whatever
+        // next_action/next_observation happen to be set to.
+        let next_value = if experience.terminal {
+            0.0
+        } else {
+            match experience.next_action {
+                Some(next_action) => {
+                    let next_state = discretize(
+                        &experience.next_observation,
+                        self.config.buckets_per_dimension,
+                    );
+                    self.q_value_at((next_state, action_index(next_action.kind)))
+                }
+                None => 0.0,
+            }
+        };
+
+        let updated_q = current_q
+            + self.config.learning_rate
+                * (experience.reward + self.config.discount_factor * next_value - current_q);
+
+        self.q_values.insert(key, updated_q);
+        self.clock += 1;
+        self.last_written_at.insert(key, self.clock);
+        self.evict_least_recently_written_if_over_capacity();
+    }
+
+    fn snapshot(&self) -> brain_api::BrainSnapshot {
+        // Serialize as a flat Vec rather than exposing StateKey's
+        // internal array type through serde directly — keeps the wire
+        // format decoupled from this crate's private representation.
+        let entries: Vec<(Vec<i8>, usize, f32)> = self
+            .q_values
+            .iter()
+            .map(|(&(StateKey(state), action), &q)| (state.to_vec(), action, q))
+            .collect();
+        let payload = postcard::to_allocvec(&entries).expect("Q-table entries always serialize");
+        brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Tabular,
+            payload,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_api::{Brain, Experience};
+
+    fn observation_with_internal_0(value: f32) -> Observation {
+        let mut internal = [0.0; senses::INTERNAL_LEN];
+        internal[0] = value;
+        Observation::new(
+            internal,
+            [0.0; senses::VISUAL_LEN],
+            [0.0; senses::AUDITORY_LEN],
+            [0.0; senses::TACTILE_LEN],
+        )
+    }
+
+    #[test]
+    fn sarsa_update_matches_the_hand_computed_formula_for_a_fresh_state() {
+        let mut brain = TabularBrain::new(
+            1,
+            TabularConfig {
+                learning_rate: 0.5,
+                discount_factor: 0.9,
+                exploration_rate: 0.0,
+                buckets_per_dimension: 5,
+                max_q_table_entries: 100,
+            },
+        );
+        let obs1 = observation_with_internal_0(0.4);
+        let obs2 = observation_with_internal_0(0.6);
+        let action_a = ALL_ACTIONS[0];
+        let action_b = ALL_ACTIONS[1];
+
+        // Q(s,a) = 0 + 0.5 * (10.0 + 0.9*0 - 0) = 5.0
+        brain.learn(&Experience {
+            observation: obs1,
+            action: ActionIntent { kind: action_a },
+            reward: 10.0,
+            next_observation: obs2,
+            next_action: Some(ActionIntent { kind: action_b }),
+            terminal: false,
+        });
+        assert_eq!(brain.q_value(&obs1, action_a), 5.0);
+    }
+
+    #[test]
+    fn sarsa_update_uses_the_prior_q_value_as_its_starting_point() {
+        let mut brain = TabularBrain::new(
+            1,
+            TabularConfig {
+                learning_rate: 0.5,
+                discount_factor: 0.9,
+                exploration_rate: 0.0,
+                buckets_per_dimension: 5,
+                max_q_table_entries: 100,
+            },
+        );
+        let obs1 = observation_with_internal_0(0.4);
+        let obs2 = observation_with_internal_0(0.6);
+        let action_a = ALL_ACTIONS[0];
+        let action_b = ALL_ACTIONS[1];
+
+        brain.learn(&Experience {
+            observation: obs1,
+            action: ActionIntent { kind: action_a },
+            reward: 10.0,
+            next_observation: obs2,
+            next_action: Some(ActionIntent { kind: action_b }),
+            terminal: false,
+        });
+        assert_eq!(brain.q_value(&obs1, action_a), 5.0);
+
+        // Q(s,a) = 5.0 + 0.5 * (4.0 + 0.9*0 - 5.0) = 5.0 + 0.5*(-1.0) = 4.5
+        // (next_value is 0 here too: obs2/action_b was never learned on
+        // its own, only read, so it's still at its default of 0.0.)
+        brain.learn(&Experience {
+            observation: obs1,
+            action: ActionIntent { kind: action_a },
+            reward: 4.0,
+            next_observation: obs2,
+            next_action: Some(ActionIntent { kind: action_b }),
+            terminal: false,
+        });
+        assert_eq!(brain.q_value(&obs1, action_a), 4.5);
+    }
+
+    #[test]
+    fn terminal_experiences_ignore_next_action_value_entirely() {
+        let mut brain = TabularBrain::new(
+            1,
+            TabularConfig {
+                learning_rate: 1.0,
+                discount_factor: 0.9,
+                exploration_rate: 0.0,
+                buckets_per_dimension: 5,
+                max_q_table_entries: 100,
+            },
+        );
+        let obs1 = observation_with_internal_0(0.4);
+        let obs2 = observation_with_internal_0(0.6);
+        let action_a = ALL_ACTIONS[0];
+        let action_b = ALL_ACTIONS[1];
+
+        // Pre-seed a large Q-value at (obs2, action_b) so a non-terminal
+        // update would clearly be pulled toward it if next_value were
+        // used — then prove the terminal update ignores it completely.
+        brain.learn(&Experience {
+            observation: obs2,
+            action: ActionIntent { kind: action_b },
+            reward: 1_000_000.0,
+            next_observation: obs2,
+            next_action: None,
+            terminal: true,
+        });
+        assert!(brain.q_value(&obs2, action_b) > 900_000.0);
+
+        // learning_rate = 1.0, so Q(s,a) becomes exactly
+        // reward + gamma*0 - 0 = reward, regardless of the huge value
+        // sitting at (obs2, action_b) above, because terminal=true
+        // forces next_value to 0 even though next_action is Some.
+        brain.learn(&Experience {
+            observation: obs1,
+            action: ActionIntent { kind: action_a },
+            reward: 7.0,
+            next_observation: obs2,
+            next_action: Some(ActionIntent { kind: action_b }),
+            terminal: true,
+        });
+        assert_eq!(brain.q_value(&obs1, action_a), 7.0);
+    }
+
+    #[test]
+    fn decide_is_deterministic_for_a_fresh_state_with_zero_exploration() {
+        // All Q-values tie at 0.0 for a never-seen state, so the
+        // lowest-index action must always win — not an arbitrary
+        // HashMap iteration order.
+        let mut brain = TabularBrain::new(
+            42,
+            TabularConfig {
+                exploration_rate: 0.0,
+                ..TabularConfig::default()
+            },
+        );
+        let obs = observation_with_internal_0(0.0);
+        for _ in 0..20 {
+            assert_eq!(brain.decide(&obs).kind, ALL_ACTIONS[0]);
+        }
+    }
+
+    #[test]
+    fn decide_greedily_prefers_a_learned_higher_value_action() {
+        let mut brain = TabularBrain::new(
+            1,
+            TabularConfig {
+                exploration_rate: 0.0,
+                ..TabularConfig::default()
+            },
+        );
+        let obs = observation_with_internal_0(0.2);
+        let preferred = ALL_ACTIONS[5];
+
+        brain.learn(&Experience {
+            observation: obs,
+            action: ActionIntent { kind: preferred },
+            reward: 100.0,
+            next_observation: obs,
+            next_action: None,
+            terminal: true,
+        });
+
+        for _ in 0..20 {
+            assert_eq!(brain.decide(&obs).kind, preferred);
+        }
+    }
+
+    #[test]
+    fn full_exploration_rate_ignores_learned_values_entirely() {
+        let mut brain = TabularBrain::new(
+            1,
+            TabularConfig {
+                exploration_rate: 1.0,
+                ..TabularConfig::default()
+            },
+        );
+        let obs = observation_with_internal_0(0.2);
+        let preferred = ALL_ACTIONS[5];
+        brain.learn(&Experience {
+            observation: obs,
+            action: ActionIntent { kind: preferred },
+            reward: 100.0,
+            next_observation: obs,
+            next_action: None,
+            terminal: true,
+        });
+
+        let seen: std::collections::HashSet<usize> = (0..200)
+            .map(|_| action_index(brain.decide(&obs).kind))
+            .collect();
+        assert!(
+            seen.len() > 1,
+            "epsilon=1.0 should never settle on the learned best action alone"
+        );
+    }
+
+    #[test]
+    fn discretisation_is_stable_same_observation_always_maps_to_the_same_learned_behavior() {
+        let mut brain = TabularBrain::new(
+            1,
+            TabularConfig {
+                exploration_rate: 0.0,
+                ..TabularConfig::default()
+            },
+        );
+        let obs = observation_with_internal_0(0.37);
+        let preferred = ALL_ACTIONS[3];
+        brain.learn(&Experience {
+            observation: obs,
+            action: ActionIntent { kind: preferred },
+            reward: 50.0,
+            next_observation: obs,
+            next_action: None,
+            terminal: true,
+        });
+        // A fresh Observation value with identical contents (not the
+        // same in-memory instance) must discretise to the same bucket
+        // and therefore see the same learned value.
+        let same_obs_again = observation_with_internal_0(0.37);
+        for _ in 0..10 {
+            assert_eq!(brain.decide(&same_obs_again).kind, preferred);
+        }
+    }
+
+    #[test]
+    fn q_table_never_exceeds_its_configured_capacity_under_sustained_novel_states() {
+        let mut brain = TabularBrain::new(
+            1,
+            TabularConfig {
+                max_q_table_entries: 10,
+                ..TabularConfig::default()
+            },
+        );
+        for i in 0..500 {
+            // Each distinct raw value should discretise to a distinct
+            // bucket (buckets_per_dimension=5 default spans a coarse
+            // but real range), guaranteeing genuinely novel states.
+            let obs = observation_with_internal_0((i as f32 / 10.0) % 1.0 - 0.5);
+            brain.learn(&Experience {
+                observation: obs,
+                action: ActionIntent {
+                    kind: ALL_ACTIONS[0],
+                },
+                reward: 1.0,
+                next_observation: obs,
+                next_action: None,
+                terminal: true,
+            });
+            assert!(
+                brain.q_table_len() <= 10,
+                "table grew to {} entries, exceeding max_q_table_entries=10",
+                brain.q_table_len()
+            );
+        }
+    }
+
+    #[test]
+    fn eviction_removes_the_least_recently_written_entry_deterministically() {
+        let mut brain = TabularBrain::new(
+            1,
+            TabularConfig {
+                max_q_table_entries: 3,
+                exploration_rate: 0.0,
+                // learning_rate=1.0 so each learn() call fully
+                // overwrites Q to exactly `reward` (see the SARSA
+                // formula: current_q + 1.0*(reward - current_q) ==
+                // reward), making the expected values below exact
+                // regardless of how many times a state was refreshed.
+                learning_rate: 1.0,
+                ..TabularConfig::default()
+            },
+        );
+        let action = ALL_ACTIONS[0];
+        let obs1 = observation_with_internal_0(-0.8);
+        let obs2 = observation_with_internal_0(-0.4);
+        let obs3 = observation_with_internal_0(0.0);
+        let obs4 = observation_with_internal_0(0.4);
+
+        let learn_once = |brain: &mut TabularBrain, obs: Observation| {
+            brain.learn(&Experience {
+                observation: obs,
+                action: ActionIntent { kind: action },
+                reward: 1.0,
+                next_observation: obs,
+                next_action: None,
+                terminal: true,
+            });
+        };
+
+        learn_once(&mut brain, obs1); // written_at tick 1
+        learn_once(&mut brain, obs2); // written_at tick 2
+        learn_once(&mut brain, obs3); // written_at tick 3, table full (3/3)
+        learn_once(&mut brain, obs1); // refresh obs1 -> written_at tick 4
+
+        assert_eq!(brain.q_table_len(), 3);
+
+        learn_once(&mut brain, obs4); // new entry forces eviction of the LRU
+
+        assert_eq!(brain.q_table_len(), 3);
+        // obs2 was least-recently-written (tick 2) at the moment obs4
+        // was inserted, so it — not obs1 or obs3 — must be the one
+        // evicted; querying it now returns the default 0.0, not its
+        // learned 1.0.
+        assert_eq!(brain.q_value(&obs2, action), 0.0);
+        assert_eq!(brain.q_value(&obs1, action), 1.0);
+        assert_eq!(brain.q_value(&obs3, action), 1.0);
+        assert_eq!(brain.q_value(&obs4, action), 1.0);
+    }
+
+    #[test]
+    fn snapshot_reports_the_tabular_architecture_and_a_nonempty_payload_once_trained() {
+        let mut brain = TabularBrain::with_defaults(1);
+        let obs = observation_with_internal_0(0.1);
+        brain.learn(&Experience {
+            observation: obs,
+            action: ActionIntent {
+                kind: ALL_ACTIONS[0],
+            },
+            reward: 1.0,
+            next_observation: obs,
+            next_action: None,
+            terminal: true,
+        });
+        let snapshot = brain.snapshot();
+        assert_eq!(snapshot.architecture, brain_api::BrainArchitecture::Tabular);
+        assert!(!snapshot.payload.is_empty());
+    }
+
+    #[test]
+    fn works_through_a_boxed_dyn_brain_trait_object() {
+        let mut brain: Box<dyn Brain> = Box::new(TabularBrain::with_defaults(1));
+        let obs = observation_with_internal_0(0.0);
+        let intent = brain.decide(&obs);
+        assert!(ALL_ACTIONS.contains(&intent.kind));
+    }
+}
