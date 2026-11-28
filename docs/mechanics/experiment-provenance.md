@@ -56,3 +56,37 @@ choose between. No swappable-implementation case exists (unlike
 implementations genuinely coexist). If a second, incompatible
 provenance scheme is ever needed side-by-side with this one, that's the
 signal to revisit.
+
+## B5.3 addition: the scientific comparison runner
+
+`applications/experiment-runner` consumes this crate's provenance
+struct to tag each comparison run (random vs. tabular SARSA), and adds
+its own small statistics module (`mean`, `sample_std_dev`,
+`welch_t_statistic` in `experiment_runner::lib`) — unit-tested against
+hand-computed values, not trusted on sight. `welch_t_statistic`
+deliberately returns the raw t-statistic, not a p-value: with only
+`DEFAULT_SEED_COUNT` (5) seeds, computing a p-value would imply more
+statistical power than this run actually has. Read it as a rough
+"|t| > ~2 is suggestive" signal, not a significance test.
+
+The runner also introduces `MetabolicConsequenceConfig`
+(`starvation_hunger_threshold`/`starvation_health_damage_per_tick`/
+`exhaustion_energy_threshold`/`exhaustion_health_damage_per_tick`,
+config fields with sensible defaults). This exists because
+`biology::BiologicalState` deliberately only exposes primitive
+adjusters (`adjust_hunger`, `adjust_health`, ...) with no built-in
+coupling between them — without this runner wiring sustained
+hunger/exhaustion to real health damage, nothing can ever die of
+starvation within a 5,000-tick run (lifespan is tens of thousands of
+ticks), which would make a *survival* comparison vacuous. This is
+scoped to `experiment-runner` only; `tests/integration`'s B5.2 capstone
+and `crates/biology/tests/checkpoint_b3_brain_loop.rs` share the same
+drift pattern without this coupling, which is fine for their purpose
+(proving the wiring survives many ticks without panicking), but worth
+knowing if either is ever repurposed for a survival-rate claim.
+
+See `docs/experiments/survival-learning-comparison.md` for what this
+produced: a real, measured, honestly-reported finding that current
+tabular SARSA performs *worse* than the random control under these
+parameters — not the hoped-for improvement, and not swept under the
+rug.

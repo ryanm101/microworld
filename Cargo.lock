@@ -389,6 +389,21 @@ dependencies = [
 [[package]]
 name = "experiment-runner"
 version = "0.1.0"
+dependencies = [
+ "biology",
+ "brain-api",
+ "brain-random",
+ "brain-tabular",
+ "ecology",
+ "experiment-api",
+ "genome",
+ "geography",
+ "identifiers",
+ "migration",
+ "motor",
+ "reproduction",
+ "senses",
+]
 
 [[package]]
 name = "fastrand"

@@ -4,3 +4,16 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+identifiers = { path = "../../crates/identifiers" }
+geography = { path = "../../crates/geography" }
+ecology = { path = "../../crates/ecology" }
+biology = { path = "../../crates/biology" }
+senses = { path = "../../crates/senses" }
+motor = { path = "../../crates/motor" }
+genome = { path = "../../crates/genome" }
+reproduction = { path = "../../crates/reproduction" }
+migration = { path = "../../crates/migration" }
+brain-api = { path = "../../crates/brain/api" }
+brain-random = { path = "../../crates/brain/random" }
+brain-tabular = { path = "../../crates/brain/tabular" }
+experiment-api = { path = "../../crates/experiment-api" }

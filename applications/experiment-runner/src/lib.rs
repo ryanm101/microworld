@@ -1,0 +1,744 @@
+//! B5.3: the scientific comparison between a random-action control and
+//! tabular SARSA. This crate is a *consumer* of the real simulation
+//! crates (geography/ecology/biology/senses/motor/migration/
+//! reproduction/genome/brain-*), the same ones `tests/integration`'s
+//! B5.2 capstone proves work at scale — it runs the same kind of real
+//! tick loop, just parameterized by seed and brain type, and measures
+//! outcomes instead of asserting invariants.
+//!
+//! Split from `main.rs` specifically so the statistics (the one part
+//! of this task with real, hand-verifiable logic) can be unit tested
+//! directly, per this project's TDD standard.
+
+use biology::{
+    calculate_reward, generate_founders, BiologicalDelta, BiologicalState, LifespanRange,
+    RewardWeights, Sex, Traits,
+};
+use brain_api::{Brain, Experience};
+use ecology::{ResourceKind, ResourcePool};
+use genome::MutationConfig;
+use geography::{generate_region, RegionMap, REGION_SIZE};
+use identifiers::{IndividualId, RegionId};
+use migration::{attempt_boundary_crossing, BoundaryConfig, RegionGridLayout};
+use motor::{evaluate_action, ActionError, ActionKind, LocalPosition};
+use reproduction::{can_conceive, give_birth, FertilityConfig, Pregnancy};
+use senses::Observation;
+use std::collections::HashMap;
+
+/// Default population shape — matches `SPEC-survival-learning.md`'s
+/// default (20 founders/region) and `tests/integration`'s B5.2 scale
+/// (6 regions, same as the 6-container infrastructure layout).
+pub const DEFAULT_REGION_COUNT: u64 = 6;
+pub const DEFAULT_FOUNDERS_PER_REGION: u32 = 20;
+/// Matches B5.2's chosen scale: long enough for a full gestation cycle
+/// (2,000 ticks) and repeated migration attempts, short enough to run
+/// 10 times (5 seeds x 2 brain types) in a few seconds in release mode.
+pub const DEFAULT_TICKS: u32 = 5_000;
+/// How many distinct world seeds to run per brain type by default.
+/// Five is deliberately modest — see `docs/experiments/
+/// survival-learning-comparison.md` for why this run doesn't claim
+/// more statistical power than five seeds can support.
+pub const DEFAULT_SEED_COUNT: u64 = 5;
+/// Arbitrary base offset so default experiment seeds don't collide
+/// with the specific seeds `tests/integration`'s B5.2 tests use
+/// (10, 11, 12) — purely to avoid confusion when reading logs/reports
+/// side by side, not a correctness requirement.
+pub const DEFAULT_SEED_BASE: u64 = 100;
+
+const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
+const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
+
+/// `biology::BiologicalState` deliberately exposes only primitive
+/// adjusters (`adjust_hunger`, `adjust_health`, ...) — it does not
+/// itself couple sustained hunger/energy depletion to health damage;
+/// that composition is left to the consumer (confirmed by reading
+/// `crates/biology/src/lib.rs`: `adjust_hunger`/`adjust_energy` only
+/// clamp to `[0, 1]`, nothing in that crate ever calls
+/// `adjust_health` from them). `tests/integration`'s B5.2 capstone
+/// and `crates/biology/tests/checkpoint_b3_brain_loop.rs` both reuse
+/// this same metabolic-drift pattern without adding that coupling —
+/// meaning in all of those, death is only ever possible via old age
+/// (lifespan is tens of thousands of ticks, far beyond their 5,000-tick
+/// runs) or an explicit `adjust_health` call elsewhere. That's harmless
+/// for proving "the wiring doesn't panic," but makes a *survival*
+/// comparison between brains meaningless without it: nothing can ever
+/// die of starvation for either brain type, so there is no survival
+/// signal to compare. Adding this coupling here, scoped to this crate
+/// only, is this task's responsibility, not a retroactive change to
+/// already-closed, already-verified B2-B4 test files.
+#[derive(Debug, Clone, Copy)]
+pub struct MetabolicConsequenceConfig {
+    /// Hunger at or above this level starts damaging health each tick.
+    pub starvation_hunger_threshold: f32,
+    pub starvation_health_damage_per_tick: f32,
+    /// Energy at or below this level starts damaging health each tick.
+    pub exhaustion_energy_threshold: f32,
+    pub exhaustion_health_damage_per_tick: f32,
+}
+
+impl Default for MetabolicConsequenceConfig {
+    fn default() -> Self {
+        Self {
+            starvation_hunger_threshold: 0.95,
+            starvation_health_damage_per_tick: 0.01,
+            exhaustion_energy_threshold: 0.05,
+            exhaustion_health_damage_per_tick: 0.01,
+        }
+    }
+}
+
+fn apply_metabolic_consequences(
+    biology: &mut BiologicalState,
+    config: &MetabolicConsequenceConfig,
+) {
+    if !biology.is_alive() {
+        return;
+    }
+    if biology.hunger() >= config.starvation_hunger_threshold {
+        let _ = biology.adjust_health(-config.starvation_health_damage_per_tick);
+    }
+    if biology.is_alive() && biology.energy() <= config.exhaustion_energy_threshold {
+        let _ = biology.adjust_health(-config.exhaustion_health_damage_per_tick);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrainKind {
+    Random,
+    Tabular,
+}
+
+impl BrainKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            BrainKind::Random => "random",
+            BrainKind::Tabular => "tabular-sarsa",
+        }
+    }
+
+    fn spawn(&self, seed: u64) -> Box<dyn Brain> {
+        match self {
+            BrainKind::Random => Box::new(brain_random::RandomBrain::new(seed)),
+            BrainKind::Tabular => Box::new(brain_tabular::TabularBrain::with_defaults(seed)),
+        }
+    }
+}
+
+/// Outcomes measured from one (seed, brain kind) run. Deliberately
+/// does not include anything from `experiment_api::ExperimentProvenance`
+/// — that crate records *setup*, this struct records *results*; see
+/// `docs/mechanics/experiment-provenance.md`.
+#[derive(Debug, Clone, Copy)]
+pub struct RunMetrics {
+    pub initial_population: u32,
+    /// Total individuals alive at the end, founders *and* newborns.
+    /// Kept for reference, but deliberately NOT what `survival_rate`
+    /// divides by — see that method's doc comment.
+    pub final_population: u32,
+    /// How many of the ORIGINAL founders (not newborns) are still
+    /// alive at the end of the run.
+    pub founders_alive_at_end: u32,
+    pub deaths: u32,
+    pub births: u32,
+    /// `None` if nobody died during the run (lifespan is then
+    /// unmeasurable, not zero — reported as such, not silently
+    /// defaulted to 0.0).
+    pub average_lifespan_ticks: Option<f64>,
+    pub migrations: u64,
+}
+
+impl RunMetrics {
+    /// Fraction of the *original founders* still alive at the end of
+    /// the run — the "survival rate" named in
+    /// `SPEC-survival-learning.md`'s Success Criterion 5. Deliberately
+    /// NOT `final_population / initial_population`: with reproduction
+    /// live, `final_population` includes newborns, which can make that
+    /// ratio exceed 100% even while founders are dying — a population
+    /// *growth* figure, not a *survival* figure. Founders are
+    /// identified by their id range (see `run_and_measure`'s id
+    /// allocation: founders come from `generate_founders`, newborns
+    /// start at `10_000_000`, well above any founder id for 6 regions
+    /// of 20).
+    pub fn survival_rate(&self) -> f64 {
+        f64::from(self.founders_alive_at_end) / f64::from(self.initial_population)
+    }
+
+    /// Births per founder — the "reproductive success" metric named in
+    /// the same criterion.
+    pub fn reproductive_success(&self) -> f64 {
+        f64::from(self.births) / f64::from(self.initial_population)
+    }
+}
+
+struct RegionRuntime {
+    map: RegionMap,
+    food: ResourcePool,
+}
+
+struct Pending {
+    observation: Observation,
+    action: motor::ActionIntent,
+    reward: f32,
+}
+
+struct Individual {
+    id: IndividualId,
+    region: RegionId,
+    position: LocalPosition,
+    traits: Traits,
+    biology: BiologicalState,
+    brain: Box<dyn Brain>,
+    pending: Option<Pending>,
+    pregnancy: Option<Pregnancy>,
+    generation: u32,
+    birth_tick: u64,
+    is_founder: bool,
+}
+
+/// Newborn ids are allocated starting here (see `run_and_measure`),
+/// comfortably above any founder id for 6 regions x 20 founders
+/// (`biology::founders` allocates `region * 1_000_000 + index`, capped
+/// well under this for any realistic region/founder count).
+const FIRST_NEWBORN_ID: u64 = 10_000_000;
+
+fn first_passable_tile(region: &RegionMap) -> LocalPosition {
+    for y in 0..REGION_SIZE {
+        for x in 0..REGION_SIZE {
+            if region.tile_at(x, y).terrain.is_passable() {
+                return LocalPosition { x, y };
+            }
+        }
+    }
+    panic!("a generated region must contain at least one passable tile");
+}
+
+fn sense(biology: &BiologicalState, food: &ResourcePool) -> Observation {
+    let mut internal = [0.0; senses::INTERNAL_LEN];
+    internal[0] = biology.health();
+    internal[1] = biology.hunger();
+    internal[2] = biology.thirst();
+    internal[3] = biology.energy();
+    let mut visual = [0.0; senses::VISUAL_LEN];
+    visual[0] = food.quantity() / food.capacity();
+    Observation::new(
+        internal,
+        visual,
+        [0.0; senses::AUDITORY_LEN],
+        [0.0; senses::TACTILE_LEN],
+    )
+}
+
+fn apply_tick_biology(
+    biology: &mut BiologicalState,
+    lifespan_ticks: f32,
+    action: motor::ActionIntent,
+    food: &mut ResourcePool,
+    metabolic_config: &MetabolicConsequenceConfig,
+) {
+    if !biology.is_alive() {
+        return;
+    }
+    let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
+    let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
+    if matches!(action.kind, ActionKind::Ingest) {
+        let consumed = food.consume(0.3);
+        if consumed > 0.0 {
+            let _ = biology.adjust_hunger(-consumed);
+        }
+    }
+    apply_metabolic_consequences(biology, metabolic_config);
+    if biology.is_alive() {
+        let _ = biology.advance_age(1.0, lifespan_ticks);
+    }
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Run one (seed, brain kind) experiment and measure outcomes. This is
+/// the same real wiring `tests/integration`'s B5.2 capstone proves
+/// works at scale (geography -> ecology -> biology -> senses -> motor
+/// -> brain, with migration and reproduction live) — written again
+/// here rather than imported, because B5.2's version lives in a test
+/// binary (not a library target) and is deliberately full of hard
+/// `assert!`s appropriate to a proof, not a measurement run. Both
+/// consume the same underlying crates; this is not a second
+/// implementation of the simulation rules themselves.
+#[allow(clippy::too_many_lines)]
+pub fn run_and_measure(
+    seed: u64,
+    brain_kind: BrainKind,
+    ticks: u32,
+    region_count: u64,
+    founders_per_region: u32,
+) -> RunMetrics {
+    let layout = RegionGridLayout::default();
+    let boundary_config = BoundaryConfig::default();
+    let fertility_config = FertilityConfig::default();
+    let mutation_config = MutationConfig::default();
+    let lifespan_range = LifespanRange::default();
+    let metabolic_config = MetabolicConsequenceConfig::default();
+
+    let mut regions: HashMap<RegionId, RegionRuntime> = HashMap::new();
+    let mut individuals: Vec<Individual> = Vec::new();
+
+    for index in 0..region_count {
+        let region_id = RegionId::new(index);
+        let map = generate_region(seed, region_id);
+        let start = first_passable_tile(&map);
+        regions.insert(
+            region_id,
+            RegionRuntime {
+                map,
+                food: ResourcePool::new(ResourceKind::Fruit, 50.0, 100.0, 0.05),
+            },
+        );
+        for founder in generate_founders(seed, region_id, founders_per_region) {
+            individuals.push(Individual {
+                id: founder.id,
+                region: region_id,
+                position: start,
+                traits: founder.traits,
+                biology: founder.biology,
+                brain: brain_kind.spawn(seed ^ founder.id.value().wrapping_mul(0x9E3779B97F4A7C15)),
+                pending: None,
+                pregnancy: None,
+                generation: 0,
+                birth_tick: 0,
+                is_founder: true,
+            });
+        }
+    }
+
+    let initial_population = individuals.len() as u32;
+    let mut next_individual_id: u64 = FIRST_NEWBORN_ID;
+    let mut deaths: u32 = 0;
+    let mut births: u32 = 0;
+    let mut migrations: u64 = 0;
+    let mut lifespan_sum: f64 = 0.0;
+    let mut lifespan_count: u64 = 0;
+
+    for tick in 0..ticks as u64 {
+        for region in regions.values_mut() {
+            region.food.regenerate();
+        }
+
+        for ind in individuals.iter_mut() {
+            if !ind.biology.is_alive() {
+                continue;
+            }
+            let observation = {
+                let region = regions.get(&ind.region).expect("region must exist");
+                sense(&ind.biology, &region.food)
+            };
+            let action = ind.brain.decide(&observation);
+
+            if let Some(prev) = ind.pending.take() {
+                ind.brain.learn(&Experience {
+                    observation: prev.observation,
+                    action: prev.action,
+                    reward: prev.reward,
+                    next_observation: observation,
+                    next_action: Some(action),
+                    terminal: false,
+                });
+            }
+
+            let before = ind.biology;
+
+            if let ActionKind::Move(direction) = action.kind {
+                let source_region = ind.region;
+                let eval = {
+                    let region = regions.get(&source_region).expect("region must exist");
+                    evaluate_action(action, true, ind.position, &region.map)
+                };
+                if let Err(ActionError::OutOfBounds) = eval {
+                    if let Some(destination_region) = layout.neighbor(source_region, direction) {
+                        let destination_map = &regions
+                            .get(&destination_region)
+                            .expect("neighbor region must exist")
+                            .map;
+                        if let Ok((new_region, new_position)) = attempt_boundary_crossing(
+                            &layout,
+                            &boundary_config,
+                            source_region,
+                            ind.position,
+                            direction,
+                            destination_map,
+                        ) {
+                            ind.region = new_region;
+                            ind.position = new_position;
+                            migrations += 1;
+                        }
+                    }
+                } else if let Ok(new_position) = eval {
+                    ind.position = new_position;
+                }
+            }
+
+            {
+                let region = regions.get_mut(&ind.region).expect("region must exist");
+                apply_tick_biology(
+                    &mut ind.biology,
+                    ind.traits.lifespan_ticks,
+                    action,
+                    &mut region.food,
+                    &metabolic_config,
+                );
+            }
+            let after = ind.biology;
+
+            let delta = BiologicalDelta::between(&before, &after);
+            let reward = calculate_reward(&delta, &RewardWeights::default());
+
+            if after.is_alive() {
+                ind.pending = Some(Pending {
+                    observation,
+                    action,
+                    reward,
+                });
+            } else {
+                ind.brain.learn(&Experience {
+                    observation,
+                    action,
+                    reward,
+                    next_observation: observation,
+                    next_action: None,
+                    terminal: true,
+                });
+                ind.pending = None;
+                deaths += 1;
+                lifespan_sum += (tick - ind.birth_tick) as f64;
+                lifespan_count += 1;
+            }
+        }
+
+        let region_ids: Vec<RegionId> = regions.keys().copied().collect();
+        for region_id in region_ids {
+            let eligible_females: Vec<usize> = individuals
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| {
+                    i.region == region_id
+                        && i.biology.sex() == Sex::Female
+                        && i.biology.is_alive()
+                        && !i.biology.is_pregnant()
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            for female_idx in eligible_females {
+                let father_idx = individuals.iter().enumerate().position(|(idx, i)| {
+                    idx != female_idx
+                        && i.region == region_id
+                        && i.biology.sex() == Sex::Male
+                        && i.biology.is_alive()
+                        && can_conceive(
+                            individuals[female_idx].biology.is_alive(),
+                            individuals[female_idx].biology.is_pregnant(),
+                            individuals[female_idx].traits.fertility,
+                            i.biology.is_alive(),
+                            i.traits.fertility,
+                            &fertility_config,
+                        )
+                        .is_ok()
+                });
+                if let Some(father_idx) = father_idx {
+                    let mother_id = individuals[female_idx].id;
+                    let father_id = individuals[father_idx].id;
+                    individuals[female_idx].biology.set_pregnant(true).ok();
+                    individuals[female_idx].pregnancy = Some(Pregnancy {
+                        mother: mother_id,
+                        father: father_id,
+                        conceived_tick: tick,
+                    });
+                }
+            }
+        }
+
+        let mut new_births: Vec<(
+            IndividualId,
+            RegionId,
+            BiologicalState,
+            Traits,
+            u32,
+            IndividualId,
+        )> = Vec::new();
+        for ind in &individuals {
+            let Some(pregnancy) = &ind.pregnancy else {
+                continue;
+            };
+            if !pregnancy.is_ready_to_give_birth(tick, &fertility_config) {
+                continue;
+            }
+            let Some(father) = individuals.iter().find(|i| i.id == pregnancy.father) else {
+                continue;
+            };
+            let child_id = IndividualId::new(next_individual_id);
+            next_individual_id += 1;
+            let mut birth_seed = seed ^ child_id.value();
+            let newborn = give_birth(
+                pregnancy,
+                tick,
+                &ind.traits,
+                &father.traits,
+                child_id,
+                ind.region,
+                ind.generation.max(father.generation) + 1,
+                &mutation_config,
+                &lifespan_range,
+                splitmix64(&mut birth_seed),
+                &fertility_config,
+            )
+            .expect("gestation readiness was just checked above");
+            new_births.push((
+                ind.id,
+                ind.region,
+                newborn.biology,
+                newborn.traits,
+                newborn.genealogy.generation,
+                newborn.id,
+            ));
+        }
+        for (mother_id, ..) in &new_births {
+            if let Some(mother) = individuals.iter_mut().find(|i| i.id == *mother_id) {
+                mother.pregnancy = None;
+                mother.biology.set_pregnant(false).ok();
+            }
+        }
+        for (_mother_id, region_id, biology_state, traits, generation, child_id) in new_births {
+            let start = first_passable_tile(&regions.get(&region_id).unwrap().map);
+            individuals.push(Individual {
+                id: child_id,
+                region: region_id,
+                position: start,
+                traits,
+                biology: biology_state,
+                brain: brain_kind.spawn(seed ^ child_id.value().wrapping_mul(0x9E3779B97F4A7C15)),
+                pending: None,
+                pregnancy: None,
+                generation,
+                birth_tick: tick,
+                is_founder: false,
+            });
+            births += 1;
+        }
+    }
+
+    let final_population = individuals.iter().filter(|i| i.biology.is_alive()).count() as u32;
+    let founders_alive_at_end = individuals
+        .iter()
+        .filter(|i| i.is_founder && i.biology.is_alive())
+        .count() as u32;
+
+    RunMetrics {
+        initial_population,
+        final_population,
+        founders_alive_at_end,
+        deaths,
+        births,
+        average_lifespan_ticks: (lifespan_count > 0).then(|| lifespan_sum / lifespan_count as f64),
+        migrations,
+    }
+}
+
+// --- Statistics -----------------------------------------------------
+//
+// The one part of this task with real, hand-verifiable logic, so it
+// gets unit tests per this project's TDD standard rather than being
+// trusted on sight.
+
+pub fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+/// Sample standard deviation (n-1 denominator). Returns 0.0 for fewer
+/// than 2 values rather than NaN/panicking — a single-sample "spread"
+/// is meaningfully zero for this report's purposes, not undefined.
+pub fn sample_std_dev(values: &[f64]) -> f64 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let m = mean(values);
+    let variance = values.iter().map(|v| (v - m).powi(2)).sum::<f64>() / (values.len() - 1) as f64;
+    variance.sqrt()
+}
+
+/// Welch's t-statistic for two independent samples of possibly
+/// unequal variance/size. Returns `None` if either sample has fewer
+/// than 2 points (no variance estimate possible) or if the pooled
+/// standard error is exactly zero (both samples are constant — the
+/// statistic is undefined, not infinite-strength evidence).
+///
+/// This is deliberately the full statistic, not a p-value: with only
+/// a handful of seeds, reporting a fabricated p-value would overstate
+/// the rigor this experiment actually has. See
+/// `docs/experiments/survival-learning-comparison.md` for how to read
+/// this number responsibly (rule of thumb: |t| > ~2 is suggestive with
+/// small samples, not proof).
+pub fn welch_t_statistic(sample_a: &[f64], sample_b: &[f64]) -> Option<f64> {
+    if sample_a.len() < 2 || sample_b.len() < 2 {
+        return None;
+    }
+    let mean_a = mean(sample_a);
+    let mean_b = mean(sample_b);
+    let var_a = sample_std_dev(sample_a).powi(2);
+    let var_b = sample_std_dev(sample_b).powi(2);
+    let n_a = sample_a.len() as f64;
+    let n_b = sample_b.len() as f64;
+    let standard_error = (var_a / n_a + var_b / n_b).sqrt();
+    if standard_error == 0.0 {
+        return None;
+    }
+    Some((mean_a - mean_b) / standard_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mean_of_known_values_matches_hand_calculation() {
+        assert!((mean(&[1.0, 2.0, 3.0, 4.0]) - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sample_std_dev_of_known_values_matches_hand_calculation() {
+        // [2, 4, 4, 4, 5, 5, 7, 9]: mean=5, sample variance=4.571428...,
+        // std dev ~= 2.1380899.
+        let values = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0];
+        let sd = sample_std_dev(&values);
+        assert!((sd - 2.1380899).abs() < 1e-6, "got {sd}");
+    }
+
+    #[test]
+    fn sample_std_dev_of_a_single_value_is_zero_not_nan() {
+        assert_eq!(sample_std_dev(&[42.0]), 0.0);
+    }
+
+    #[test]
+    fn welch_t_statistic_of_identical_samples_is_zero() {
+        let a = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let b = [1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(welch_t_statistic(&a, &b), Some(0.0));
+    }
+
+    #[test]
+    fn welch_t_statistic_is_positive_when_sample_a_mean_is_higher() {
+        let a = [10.0, 11.0, 12.0, 13.0, 14.0];
+        let b = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let t = welch_t_statistic(&a, &b).expect("both samples have variance");
+        assert!(t > 0.0, "expected positive t, got {t}");
+    }
+
+    #[test]
+    fn welch_t_statistic_is_none_with_fewer_than_two_points() {
+        assert_eq!(welch_t_statistic(&[1.0], &[1.0, 2.0, 3.0]), None);
+    }
+
+    #[test]
+    fn welch_t_statistic_is_none_when_both_samples_are_constant() {
+        // Zero variance on both sides -> zero standard error -> the
+        // statistic is undefined, not an infinitely strong signal.
+        assert_eq!(welch_t_statistic(&[5.0, 5.0], &[7.0, 7.0]), None);
+    }
+
+    #[test]
+    fn run_and_measure_produces_a_nonzero_population_for_a_short_tabular_run() {
+        let metrics = run_and_measure(DEFAULT_SEED_BASE, BrainKind::Tabular, 200, 2, 10);
+        assert_eq!(metrics.initial_population, 20);
+        assert!(
+            metrics.final_population > 0,
+            "population should not instantly go extinct"
+        );
+    }
+
+    #[test]
+    fn run_and_measure_produces_a_nonzero_population_for_a_short_random_run() {
+        let metrics = run_and_measure(DEFAULT_SEED_BASE, BrainKind::Random, 200, 2, 10);
+        assert_eq!(metrics.initial_population, 20);
+        assert!(
+            metrics.final_population > 0,
+            "population should not instantly go extinct"
+        );
+    }
+
+    #[test]
+    fn survival_rate_is_founders_alive_not_total_population() {
+        // 100 founders, 20 died, but 50 newborns pushed total headcount
+        // to 130 — survival_rate must reflect the founders (80%), not
+        // total_population/initial_population (130% — nonsensical as
+        // a "survival" figure).
+        let metrics = RunMetrics {
+            initial_population: 100,
+            final_population: 130,
+            founders_alive_at_end: 80,
+            deaths: 20,
+            births: 50,
+            average_lifespan_ticks: Some(500.0),
+            migrations: 3,
+        };
+        assert!((metrics.survival_rate() - 0.8).abs() < 1e-9);
+        assert!((metrics.reproductive_success() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sustained_starvation_eventually_kills_even_with_zero_other_damage() {
+        let mut state = BiologicalState::founder(Sex::Male);
+        let config = MetabolicConsequenceConfig::default();
+        state.adjust_hunger(1.0).unwrap(); // force to the starvation threshold
+        for _ in 0..200 {
+            if !state.is_alive() {
+                break;
+            }
+            apply_metabolic_consequences(&mut state, &config);
+        }
+        assert!(
+            !state.is_alive(),
+            "sustained hunger at the starvation threshold must eventually be fatal, \
+             otherwise 'survival' is unmeasurable regardless of brain quality"
+        );
+    }
+
+    #[test]
+    fn hunger_below_the_starvation_threshold_never_damages_health() {
+        let mut state = BiologicalState::founder(Sex::Male);
+        let config = MetabolicConsequenceConfig::default();
+        state
+            .adjust_hunger(config.starvation_hunger_threshold - 0.1)
+            .unwrap();
+        for _ in 0..1000 {
+            apply_metabolic_consequences(&mut state, &config);
+        }
+        assert_eq!(
+            state.health(),
+            1.0,
+            "health must be untouched below the threshold"
+        );
+        assert!(state.is_alive());
+    }
+
+    #[test]
+    fn regularly_fed_individuals_do_not_starve_over_a_full_run() {
+        // A brain that always eats should keep hunger low enough that
+        // starvation damage never triggers — proving the coupling is
+        // conditional on actually being hungry, not an unconditional
+        // health drain that would kill everyone regardless of behavior.
+        let mut state = BiologicalState::founder(Sex::Male);
+        let config = MetabolicConsequenceConfig::default();
+        for _ in 0..5_000 {
+            state.adjust_hunger(METABOLIC_HUNGER_PER_TICK).unwrap();
+            state.adjust_hunger(-0.3).unwrap(); // simulates a successful Ingest every tick
+            apply_metabolic_consequences(&mut state, &config);
+        }
+        assert!(
+            state.is_alive(),
+            "an individual that reliably eats should not starve"
+        );
+        assert_eq!(state.health(), 1.0);
+    }
+}

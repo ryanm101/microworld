@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers
+.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare
 
 build: build-linux build-esp32
 
@@ -37,3 +37,11 @@ demo:
 # over actual UDP + container DNS, not the in-process simulated network.
 demo-containers:
 	deployments/containers/demo.sh
+
+# B5.3 scientific comparison. `make experiment-compare` (no SEED): full
+# 5-seed random-vs-tabular-SARSA comparison, writes
+# docs/experiments/survival-learning-comparison.md. `make
+# experiment-compare SEED=<n>`: quick single-seed spot check printed
+# to stdout only, doesn't touch the report file.
+experiment-compare:
+	cargo run -p experiment-runner --release $(if $(SEED),-- --seed $(SEED))
