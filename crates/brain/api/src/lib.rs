@@ -70,6 +70,7 @@ pub struct Experience {
 pub enum BrainArchitecture {
     Random,
     Tabular,
+    Linear,
 }
 
 /// Opaque, architecture-tagged serialized brain state, suitable for

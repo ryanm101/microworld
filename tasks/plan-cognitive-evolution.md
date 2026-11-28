@@ -1,0 +1,98 @@
+# Implementation Plan: Genesis — Cognitive Evolution
+
+Covers `SPEC-cognitive-evolution.md`. Depends on `SPEC-survival-learning.md`
+(done — `Brain` trait in `crates/brain-api`, `TabularBrain`, the
+scientific comparison harness). Status: this pass implements only
+Phase C1 (linear architecture) as a vertical proof; C2–C8 are planned
+but not yet built.
+
+## Overview
+
+Let brain architecture itself vary and evolve instead of every
+individual running the same fixed tabular SARSA. Add linear/feed-forward/
+recurrent architectures behind the existing `Brain` trait, a heritable
+brain genome, NEAT-inspired structural mutation, a biological energy
+cost tied to brain complexity, lifetime architecture conversion, and a
+scientific comparison of `NATURAL_EVOLUTION` vs. fixed-tabular
+populations.
+
+## Architecture Decisions
+
+- Every new architecture implements the existing `brain_api::Brain`
+  trait exactly like `RandomBrain`/`TabularBrain` do — no parallel API.
+- `BrainArchitecture` (in `crates/brain-api`) gains one new variant per
+  architecture added (`Linear` first). This is a shared enum touched by
+  every brain crate; each phase below extends it by exactly one variant.
+- Config-struct-with-`Default`, `from_snapshot`/`snapshot` round-trip,
+  and a `docs/mechanics/brain-*.md` doc are the established pattern
+  (see `crates/brain/tabular`) — every new architecture follows it.
+- No cognitive-evolution crate may modify `crates/biology`'s mutator
+  logic directly for energy cost (Phase C6) without its own task —
+  not touched in this pass.
+
+## Task List
+
+### Phase C1 — Linear architecture (this pass)
+- [x] C1.1 `brain-linear`: per-action linear value approximation
+      (`Q(s,a) = w[a]·s + b[a]`), on-policy gradient update, epsilon-greedy
+      exploration, config struct, snapshot/restore, mechanics doc.
+
+**Checkpoint C1 (done):** `brain-linear` implements `Brain`; produces
+only legal actions; learns via gradient update on real `Experience`;
+round-trips through `snapshot`/`from_snapshot`.
+
+### Phase C2 — Feed-forward architecture (not started)
+- [ ] C2.1 `brain-feed-forward`: multilayer feed-forward, tanh
+      activation, per SPEC §21.5 (64 inputs, configurable hidden width,
+      16 action outputs), backprop-based learning.
+
+### Phase C3 — Recurrent architecture (not started)
+- [ ] C3.1 `brain-recurrent`: fixed reservoir + trainable output layer
+      (SPEC §21.7's initial approach), online update of the output
+      layer only.
+
+### Phase C4 — Brain genome (not started)
+- [ ] C4.1 Brain genome representation (architecture, learning
+      algorithm, neuron/connection genes, learning_rate, discount_factor,
+      exploration_rate, memory_capacity, plasticity) — likely a new
+      module, `crates/genome`'s existing trait-genome vs. this brain
+      genome are distinct concerns per SPEC §24.3; decide placement
+      (new `crates/genome/src/brain.rs` module vs. standalone) in C4.
+
+### Phase C5 — Structural mutation (not started)
+- [ ] C5.1 `crates/evolution`: NEAT-inspired add/remove neuron/
+      connection, change-activation/learning-rate/memory-capacity genes,
+      operating on the Phase C4 genome representation.
+
+### Phase C6 — Cognitive energy cost (not started)
+- [ ] C6.1 Biological energy cost as a function of neuron count/
+      connections/learning operations/memory capacity (SPEC §24.8),
+      wired into `crates/biology`'s existing metabolic-consequence
+      mechanic (added during Phase B's B5.3 hardening) as an additional
+      drain, not a replacement.
+
+### Phase C7 — Lifetime architecture conversion (not started)
+- [ ] C7.1 Explicit, versioned brain-swap operation: preserve existing
+      brain, instantiate new architecture, transfer compatible memory,
+      distill policy, validate, activate.
+
+### Phase C8 — Scientific comparison (not started)
+- [ ] C8.1 `NATURAL_EVOLUTION` vs. fixed-tabular population comparison,
+      reusing `experiment-api`/`experiment-runner`'s pattern from
+      Phase B, reporting cognitive diversity/complexity metrics (not a
+      single intelligence score, per SPEC §35.2).
+
+**Checkpoint C8 (= spec done):** all of `SPEC-cognitive-evolution.md`'s
+7 Success Criteria pass.
+
+## Risks and Mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Brain genome (C4) design decided too early, before C2/C3 exist, locks in wrong shape | Medium | Build C2/C3 first; C4 only needs to describe architectures that already exist and are understood |
+| Energy cost (C6) double-counts with the existing metabolic-consequence mechanic | Medium | C6 must read `docs/mechanics/biology.md`'s existing starvation/exhaustion mechanic before adding a second drain path |
+| Parameter memory (Success Criterion 7) never gets measured until too late | Medium | Measure per-architecture parameter memory as each architecture lands (C1–C3), not deferred to the end |
+
+## Open Questions
+- Exact placement of the brain genome (new module vs. standalone crate) — resolve at the start of C4.
+- Whether C5's structural mutation needs its own crate (`crates/evolution`, already scaffolded) or should live inside the genome module — current scaffold assumes a separate crate; revisit if C4/C5 turn out tightly coupled enough to merge.
