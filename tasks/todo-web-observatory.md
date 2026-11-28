@@ -100,16 +100,39 @@ started.
 
 ---
 
-## W3 — Observatory API
-*(tasks to be detailed when W2 lands — API surface depends on the
-collector's actual archive shape)*
+## W3 — Observatory API — **done**
 
-- [ ] W3.1 Axum REST read endpoints
-- [ ] W3.2 WebSocket live relay
-- [ ] W3.3 Separately authenticated admin router
+- [x] W3.1 Axum REST read endpoints — `GET /worlds/:id/status`
+      (latest row, 404 if none), `GET /worlds/:id/clock/history?limit=N`
+      (default 100, clamped to [1,1000]). `400` on a malformed
+      `:world_id`. Verified against real Postgres rows.
+- [x] W3.2 WebSocket live relay — `GET /worlds/:id/ws` relays every
+      MQTT message published on `genesis/{id}/...` to the connected
+      client as a binary frame, filtered by world id. Verified against
+      a real message published to real Mosquitto and received over a
+      real WebSocket connection — not mocked.
+- [x] W3.3 Separately authenticated admin router — `/admin/ping`
+      placeholder shell, bearer-token auth applied via `route_layer`
+      directly on the admin sub-router before merging, so an
+      observation request structurally never passes through it.
+      Verified: observation route reachable with zero auth (a 404 is
+      not a 401), admin route rejects with no/wrong token and succeeds
+      with the correct one — against a live server.
+
+Tests: 10 unit (`admin`/`observation` modules) + 5 integration
+(`tests/observatory_api_integration.rs`, real Postgres + real
+Mosquitto + real WebSocket client, gated behind
+`GENESIS_OBSERVABILITY_INTEGRATION=1`). Docs:
+`docs/mechanics/observatory-api.md`.
+
+**Scope note:** the admin auth scheme is a single static bearer token
+(a placeholder proving the structural separation, not a real
+credential system) and no real admin command handlers exist yet
+(those belong to `genesis-cli`'s domain, not duplicated here) — see
+the doc's "Not configurable, deliberately" note.
 
 ## W4 — Frontend
-*(tasks to be detailed when W3 lands)*
+*(tasks to be detailed when W4 starts)*
 
 - [ ] W4.1 World/regional/individual/cognitive views
 - [ ] W4.2 Historical replay UI

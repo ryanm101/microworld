@@ -76,14 +76,18 @@ malformed payloads are rejected before publish, not silently sent;
       Mosquitto/Postgres installed)
 - [ ] W2.3 Real Mosquitto+Postgres wiring — **blocked**, needs approval
 
-### W3 — Observatory API
-- [ ] W3.1 Axum REST read endpoints over the collector's archive
-- [ ] W3.2 WebSocket live telemetry relay
-- [ ] W3.3 Separately authenticated admin router (pause/resume/step/
-      checkpoint/backup/restore/upgrade/replace-node/add-region) —
-      read-only observation router must be structurally incapable of
-      reaching these handlers (different auth middleware, not just a
-      permission check)
+### W3 — Observatory API — **done**
+- [x] W3.1 Axum REST read endpoints over the collector's archive
+- [x] W3.2 WebSocket live telemetry relay
+- [x] W3.3 Separately authenticated admin router shell — real auth
+      boundary proven live (route_layer applied pre-merge, `AdminState`
+      holds no DB/MQTT handle); real pause/resume/etc. handlers remain
+      `genesis-cli`'s domain, not duplicated here. See
+      `tasks/todo-web-observatory.md` and `docs/mechanics/observatory-api.md`
+      for full detail.
+
+**Checkpoint W3 (done):** 10 unit + 5 real-container-backed integration
+tests passing. Human review pending before starting W4.
 
 ### W4 — Frontend (Svelte/PixiJS)
 - [ ] W4.1 World/regional/individual/cognitive views
