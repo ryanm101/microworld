@@ -81,6 +81,33 @@ mod tests {
     }
 
     #[test]
+    fn an_ack_envelope_round_trips_and_verifies_like_any_other() {
+        let mut envelope = sample_envelope();
+        envelope.message_type = MessageType::Ack;
+        envelope.checksum = 0;
+        // Recompute via the public API: construct fresh through `new` so
+        // the checksum reflects the changed message_type, rather than
+        // reaching into a private field.
+        let envelope = Envelope::new(
+            envelope.world_id,
+            envelope.source_node_id,
+            envelope.destination_node_id,
+            envelope.source_incarnation,
+            envelope.message_id,
+            MessageType::Ack,
+            envelope.sequence_number,
+            envelope.simulation_tick,
+            envelope.fragment_index,
+            envelope.fragment_count,
+            envelope.payload,
+        );
+        let bytes = postcard::to_allocvec(&envelope).unwrap();
+        let decoded: Envelope = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, envelope);
+        assert!(decoded.verify().is_ok());
+    }
+
+    #[test]
     fn deserializing_truncated_envelope_bytes_fails_with_an_error() {
         let envelope = sample_envelope();
         let mut bytes = postcard::to_allocvec(&envelope).unwrap();

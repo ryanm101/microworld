@@ -54,14 +54,16 @@ Tasks are recorded with full detail in `tasks/todo.md`. Index below.
 ELF binary (done). Phase A1 complete, pending human review before A2.
 
 #### A2 — Transport
-- [ ] A2.1 Define `Transport` trait in `platform-api`
-- [ ] A2.2 Implement Linux UDP transport
-- [ ] A2.3 Implement simulated fault-injecting transport
-- [ ] A2.4 Implement fragmentation & reassembly
-- [ ] A2.5 Implement acknowledgement/retransmission/dedup/bounded queues
+- [x] A2.1 Define `Transport` trait in `platform-api`
+- [x] A2.2 Implement Linux UDP transport
+- [x] A2.3 Implement simulated fault-injecting transport
+- [x] A2.4 Implement fragmentation & reassembly
+- [x] A2.5 Implement acknowledgement/retransmission/dedup/bounded queues
 
-**Checkpoint A2:** N-node message exchange survives configured packet
-loss/duplication/reordering in a deterministic seeded test.
+**Checkpoint A2 (done):** N-node message exchange survives configured
+packet loss/duplication/reordering in a deterministic seeded test.
+43 tests passing across `platform-api`/`platforms-linux`/`transport`.
+Human review pending before starting A3.
 
 #### A3 — Consensus
 - [ ] A3.1 openraft storage trait implementation

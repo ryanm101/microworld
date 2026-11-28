@@ -7,13 +7,14 @@ use crate::checksum::crc32;
 /// shape or its semantics change in an incompatible way.
 pub const PROTOCOL_VERSION: u16 = 1;
 
-/// Placeholder message type set. Concrete variants land as each
-/// subsystem (consensus, tick authorization, migration, ...) is built;
-/// this is intentionally minimal for task A1.3.
+/// Concrete variants land as each subsystem (consensus, tick
+/// authorization, migration, ...) is built. `Ack` lands with A2.5's
+/// reliable-delivery layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageType {
     Management,
     Application,
+    Ack,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

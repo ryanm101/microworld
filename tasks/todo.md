@@ -148,25 +148,35 @@ envelope's `fragment_index`/`fragment_count`; reassemble on receipt.
 **Files:** `crates/transport/src/fragment.rs`
 **Estimated scope:** M
 
-#### Task A2.5: Acknowledgement, retransmission, dedup, bounded queues
+#### Task A2.5: Acknowledgement, retransmission, dedup, bounded queues — **DONE**
 **Description:** Application-level reliable delivery on top of A2.2–A2.4:
 ack/retransmit, duplicate detection via `message_id`, bounded receive
 queues with backpressure.
 **Acceptance criteria:**
-- [ ] Under configured packet loss (A2.3), a message is eventually
+- [x] Under configured packet loss (A2.3), a message is eventually
       delivered exactly once
-- [ ] Duplicate packets do not cause duplicate application-level
+- [x] Duplicate packets do not cause duplicate application-level
       processing
-- [ ] Receive queue never grows unbounded under sustained load
+- [x] Receive queue never grows unbounded under sustained load
 **Verification:**
-- [ ] `cargo test -p transport -- reliable`
+- [x] `cargo test -p transport -- reliable` (4 passing: zero-loss
+      delivery with pending-outbound cleared on ack, exactly-once
+      delivery under 40% loss via retry, a forced duplicate redelivery
+      suppressed at the app layer, and inbound-queue capacity never
+      exceeded under sustained load with eventual full delivery once
+      drained — backpressure withholds acks rather than dropping data,
+      so nothing is permanently lost). Added `MessageType::Ack` to
+      `protocol` (test-first) to support this layer.
 **Dependencies:** A2.4
 **Files:** `crates/transport/src/reliable.rs`
 **Estimated scope:** M
 
 ### Checkpoint A2
-- [ ] N-node message exchange survives configured packet loss/
-      duplication/reordering in a deterministic seeded test
+- [x] N-node message exchange survives configured packet loss/
+      duplication/reordering in a deterministic seeded test (covered
+      across A2.3's simulated-network tests and A2.5's reliable-channel
+      tests, which run two nodes under loss/duplication/latency and a
+      virtual clock)
 - [ ] Review with human before proceeding to A3
 
 ---
