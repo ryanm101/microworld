@@ -725,30 +725,47 @@ update rule, configurable exploration/learning rate/discount.
 **Files:** `crates/brain/tabular/src/*.rs`
 **Estimated scope:** M
 
-#### Task B3.3: Reward calculation
+#### Task B3.3: Reward calculation — **DONE**
 **Description:** Reward from biological state deltas only (nutrition/
 hydration/health/pain/energy), no civilisation-objective rewards.
 **Acceptance criteria:**
-- [ ] Reward weights are configurable and versioned
-- [ ] No reward term references anything outside biological state deltas
+- [x] Reward weights are configurable and versioned (`RewardWeights`,
+      `REWARD_MODEL_VERSION`)
+- [x] No reward term references anything outside biological state deltas
+      — enforced at the type level: `calculate_reward` only takes a
+      `BiologicalDelta`, which can only be constructed from two
+      `BiologicalState` snapshots via `BiologicalDelta::between`
 **Verification:**
-- [ ] `cargo test -p biology -- reward`
+- [x] `cargo test -p biology -- reward` (6 tests passing, incl. a
+      cross-talk test proving each weight scales only its own term)
 **Dependencies:** B2.1
-**Files:** `crates/biology/src/reward.rs`
+**Files:** `crates/biology/src/reward.rs`,
+`docs/mechanics/reward.md` (new)
 **Estimated scope:** S
 
-#### Task B3.4: `memory` crate
+#### Task B3.4: `memory` crate — **DONE**
 **Description:** Working memory, basic associative memory (sensory
 signature → outcome), bounded spatial memory.
 **Acceptance criteria:**
-- [ ] Memory capacity is bounded and heritable-capacity-ready (field
-      exists even if not yet wired to genome)
-- [ ] Oldest/weakest entries are evicted deterministically on overflow
+- [x] Memory capacity is bounded and heritable-capacity-ready — every
+      type takes a `*Config` struct with a `capacity` field at
+      construction (not wired to genome yet, but the field exists)
+- [x] Oldest/weakest entries are evicted deterministically on overflow
+      (working memory: oldest-first FIFO; associative/spatial: lowest
+      strength/salience, tie-broken by oldest `last_used`/`last_visited`
+      tick, then lowest insertion index)
 **Verification:**
-- [ ] `cargo test -p memory`
+- [x] `cargo test -p memory` (15 tests passing, incl. capacity-bound,
+      reinforcement-not-duplication, deterministic-eviction, and
+      decay-makes-an-entry-evict-first cases)
 **Dependencies:** B2.2
-**Files:** `crates/memory/src/*.rs`
+**Files:** `crates/memory/src/*.rs`, `docs/mechanics/memory.md` (new)
 **Estimated scope:** M
+
+Both tasks also retrofitted with the standing hardening requirements
+from the start (mechanics docs above; configurable weights/capacities
+rather than hardcoded constants; interface-design audited and declined
+for both — reasoning recorded in each mechanics doc).
 
 ### Checkpoint B3
 - [ ] Both brain types run against real biology/ecology; reward signal
