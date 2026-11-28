@@ -796,29 +796,46 @@ for both — reasoning recorded in each mechanics doc).
 
 ### B4 — Generations & Geography
 
-#### Task B4.1: `genome` crate
+#### Task B4.1: `genome` crate — **DONE**
 **Description:** Trait genes, sexual recombination, random mutation.
 **Acceptance criteria:**
-- [ ] Given a fixed seed, recombination/mutation output is deterministic
-- [ ] Mutated genomes stay within valid trait bounds
+- [x] Given a fixed seed, recombination/mutation output is deterministic
+- [x] Mutated genomes stay within valid trait bounds
 **Verification:**
-- [ ] `cargo test -p genome`
+- [x] `cargo test -p genome` (10 tests, incl. negative cases: zero
+      mutation rate never changes a gene regardless of perturbation
+      size; mutated genes never drift past `max_perturbation`)
 **Dependencies:** B2.1
-**Files:** `crates/genome/src/*.rs`
+**Files:** `crates/genome/src/lib.rs`, `docs/mechanics/genome.md`
 **Estimated scope:** M
+**Design note:** `Genome` is isomorphic to `biology::Traits`
+(`from_traits`/`to_traits` is a lossless bijection) — no separate
+genotype storage exists; any individual's current phenotype already
+serves as a genome source. Configurable via `MutationConfig`
+(`mutation_rate`, `max_perturbation`). No new trait introduced
+(audited — see doc).
 
-#### Task B4.2: `reproduction` crate
+#### Task B4.2: `reproduction` crate — **DONE**
 **Description:** Fertility, gestation, birth, genealogy tracking.
 **Acceptance criteria:**
-- [ ] Offspring inherit recombined/mutated traits via B4.1
-- [ ] Offspring start with empty acquired memory (B3.4 state), not
-      copied from parents
-- [ ] Genealogy survives serialization round-trip
+- [x] Offspring inherit recombined/mutated traits via B4.1
+- [x] Offspring start with empty acquired memory (B3.4 state), not
+      copied from parents — proven two ways: `give_birth`'s signature
+      has no parameter of any memory type (structural, not an
+      inference), and a test constructs real `memory` crate instances
+      the way a caller would and confirms they start empty
+- [x] Genealogy survives serialization round-trip
 **Verification:**
-- [ ] `cargo test -p reproduction`
+- [x] `cargo test -p reproduction` (13 tests, incl. negative cases: dead/
+      already-pregnant/below-fertility-threshold parents all rejected;
+      birth attempted before gestation completes is rejected)
 **Dependencies:** B4.1, B3.4
-**Files:** `crates/reproduction/src/*.rs`
+**Files:** `crates/reproduction/src/lib.rs`, `docs/mechanics/reproduction.md`
 **Estimated scope:** M
+**Known gap, not this task's job:** no energy/resource cost is charged
+for pregnancy/birth yet (SPEC §25 says reproduction should consume
+biological resources) — flagged in the mechanics doc as an honest
+follow-up, not silently done.
 
 #### Task B4.3: `migration` crate — **DONE**
 **Description:** Boundary-crossing legality, cross-border sensory
@@ -852,19 +869,41 @@ management state machine), `docs/mechanics/migration.md`
 extension and two-sided coordinator are counted — documented here
 rather than silently absorbed)
 
-#### Task B4.4: Checkpoint schema extension
+#### Task B4.4: Checkpoint schema extension — **DONE**
 **Description:** Extend A5.2's checkpoint format to include individual/
 brain/genome/memory state, additive and versioned.
 **Acceptance criteria:**
-- [ ] A full population (biology+brain+genome+memory) round-trips
-      through checkpoint/restore identically
-- [ ] Schema version bump is explicit; old infra-only checkpoints remain
-      distinguishable from population-inclusive ones
+- [x] A full population (biology+brain+genome+memory) round-trips
+      through checkpoint/restore identically — proven with a genuinely
+      *trained* `TabularBrain` (not an empty default) and populated
+      associative/spatial memory; restored brain's Q-values and memory
+      predictions are asserted equal to the original, not just "bytes
+      exist"
+- [x] Schema version bump is explicit; old infra-only checkpoints remain
+      distinguishable from population-inclusive ones — `Checkpoint`'s
+      own Rust shape is unchanged; `schema_version` (1 = infra-only raw
+      bytes, 2 = `RegionalPayload`-wrapped) is the discriminator, not
+      payload-sniffing. A Phase-A-style checkpoint built via the
+      untouched `Checkpoint::new` still decodes correctly under the new
+      code (regression test included).
 **Verification:**
-- [ ] `cargo test -p persistence -- checkpoint_population`
+- [x] `cargo test -p persistence -- checkpoint_population` (passes; 23
+      total tests in the crate, 0 failing)
 **Dependencies:** A5.2, B4.2, B3.2
-**Files:** `crates/persistence/src/checkpoint.rs` (extended)
-**Estimated scope:** M
+**Files:** `crates/persistence/src/checkpoint.rs` (extended),
+`crates/brain/tabular/src/lib.rs` (added `TabularBrain::from_snapshot`
+— the real restore path; a snapshot alone with nothing to decode it
+back into a working brain wasn't a genuine round-trip),
+`crates/memory/src/{associative,spatial,working}.rs` (added
+serde support — the data containers, not just their configs, needed it),
+`docs/mechanics/checkpoint-population.md`
+**Estimated scope:** M (landed as M+; needed a real brain restore path
+and memory serde support, not just the checkpoint wrapper itself)
+**Follow-up for whoever picks up migration integration:** B4.3's
+migration transfer currently moves an opaque `Vec<u8>` payload
+(decoupled from any concrete struct, since B4.4 was concurrently in
+flight). `IndividualRecord` now exists — wiring migration to actually
+serialize/deserialize through it is a real follow-up, not done here.
 
 ### B5 — Proof
 

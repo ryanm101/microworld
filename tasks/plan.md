@@ -216,8 +216,15 @@ only ever proposes illegal moves. 300+ tests passing workspace-wide.
 Human review pending before starting B4.
 
 #### B4 — Generations & Geography
-- [ ] B4.1 `genome` crate: trait genes, recombination, mutation
-- [ ] B4.2 `reproduction` crate: fertility, gestation, birth, genealogy
+- [x] B4.1 `genome` crate: trait genes, recombination, mutation. Genome
+      is isomorphic to `biology::Traits` (no separate genotype
+      storage); uniform-crossover recombination + bounded uniform
+      mutation, both deterministic given a seed. 10 tests.
+- [x] B4.2 `reproduction` crate: fertility, gestation, birth, genealogy.
+      `give_birth`'s signature structurally cannot accept a parent's
+      acquired memory/brain state — there's no parameter for it. 13
+      tests. Energy/resource cost for reproduction is a documented,
+      not-yet-done follow-up.
 - [x] B4.3 `migration` crate: boundary legality (grid-neighbor adjacency
       + terrain passability at the crossing point), migration
       transaction lifecycle extending A3.3's management state machine
@@ -225,8 +232,21 @@ Human review pending before starting B4.
       coordinator proven correct under real network partition/heal via
       A2.3's fault injection. 13 tests, implemented concurrently
       alongside B4.1/B4.2/B4.4 in a non-overlapping file scope.
-- [ ] B4.4 Checkpoint schema extension: individual/brain/genome/memory
-      state (extends A5.2)
+- [x] B4.4 Checkpoint schema extension: individual/brain/genome/memory
+      state (extends A5.2), additive via `schema_version` (1 = infra-
+      only, unchanged; 2 = `RegionalPayload`-wrapped), so every Phase A
+      checkpoint remains decodable unmodified. Required adding a real
+      `TabularBrain::from_snapshot` restore path (a snapshot nobody can
+      decode back into a working brain isn't a real round-trip) and
+      serde support on the memory crate's actual data containers (not
+      just their configs). Proven with a genuinely trained brain +
+      populated memory, not empty defaults. 23 tests in `persistence`.
+
+**Checkpoint B4 cross-cutting follow-up:** B4.3's migration transfer
+moves an opaque `Vec<u8>` individual payload, decoupled from B4.4's
+`IndividualRecord` (built concurrently). Wiring migration to actually
+(de)serialize through `IndividualRecord` is real integration work for
+whoever picks up B5, not done as part of either B4.3 or B4.4.
 
 #### B5 — Proof
 - [ ] B5.1 `experiment-api`: seeded harness, provenance recording
