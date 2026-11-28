@@ -7,9 +7,11 @@
 //! ignore it will find the state genuinely unchanged.
 
 mod founders;
+mod reward;
 mod traits;
 
 pub use founders::{generate_founders, generate_founders_with, Founder};
+pub use reward::{calculate_reward, BiologicalDelta, RewardWeights, REWARD_MODEL_VERSION};
 pub use traits::{LifespanRange, Traits};
 
 /// An individual's biological sex.
