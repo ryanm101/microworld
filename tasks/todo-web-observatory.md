@@ -6,54 +6,59 @@ Index in `tasks/plan-web-observatory.md`. Spec: `SPEC-web-observatory.md`.
 
 ## W1 — Telemetry foundation
 
-#### Task W1.1: Topic structure + `TelemetryMessage` wire types
+#### Task W1.1: Topic structure + `TelemetryMessage` wire types — **DONE**
 **Description:** `genesis/{world_id}/world/status` and
 `genesis/{world_id}/world/clock` topics + matching `serde`/`postcard`
 message types. Region/Individual/History topics deferred to when a
 collector exists to consume them meaningfully.
 **Acceptance criteria:**
-- [ ] Message round-trips through postcard byte-for-byte
-- [ ] Topic string helper produces the exact `genesis/{world_id}/...`
+- [x] Message round-trips through postcard byte-for-byte
+- [x] Topic string helper produces the exact `genesis/{world_id}/...`
       format from the source spec's §33.3 convention
-**Verification:** `cargo test -p telemetry`
-**Dependencies:** None (reads `consensus`'s public status types by
-value/copy only — no dependency edge back to `consensus` itself)
+**Verification:** `cargo test -p telemetry` (9 tests passing)
+**Dependencies:** None. `TelemetryLifecycleState` is an independent
+mirror of `consensus::LifecycleState`'s variants, not a reuse — this
+crate has no dependency edge to `consensus` at all (see Checkpoint W1).
 **Files:** `crates/telemetry/src/{topic,message}.rs`
 **Estimated scope:** S
 
-#### Task W1.2: `TelemetrySink` trait + bounded in-memory test double
+#### Task W1.2: `TelemetrySink` trait + bounded in-memory test double — **DONE**
 **Description:** `trait TelemetrySink { fn publish(&mut self, topic: &str, payload: &[u8]) -> Result<(), TelemetryError>; }`, mirroring `Transport`/`Storage`. `InMemorySink` test double for use until a real MQTT client is wired (W2.3).
 **Acceptance criteria:**
-- [ ] Oversized payload (over a configured max) is rejected before
+- [x] Oversized payload (over a configured max) is rejected before
       publish, not silently sent
-- [ ] `InMemorySink` records exactly what was published, for test
+- [x] `InMemorySink` records exactly what was published, for test
       assertions
-**Verification:** `cargo test -p telemetry`
+**Verification:** `cargo test -p telemetry` (included in the 9 above)
 **Dependencies:** W1.1
 **Files:** `crates/telemetry/src/sink.rs`
 **Estimated scope:** S
 
-#### Task W1.3: Minimal emission hook in `region-node`
+#### Task W1.3: Minimal emission hook in `region-node` — **DONE**
 **Description:** `region-node` calls a `TelemetrySink` (an `InMemorySink`
 for now — no real broker exists) to emit `WorldStatus`/`WorldClock` on
 relevant transitions. Minimal, clearly-scoped addition — does not change
 `region-node`'s actual consensus/tick logic.
 **Acceptance criteria:**
-- [ ] A running node emits a `WorldClock` message when its tick advances
-- [ ] Telemetry emission failure (sink full/rejecting) does not crash or
+- [x] A running node emits a `WorldClock` message when its tick advances
+- [x] Telemetry emission failure (sink full/rejecting) does not crash or
       block the node's real tick progression — read Boundaries: the
-      observatory must never gate simulation progression
-**Verification:** `cargo test -p region-node -- telemetry`
+      observatory must never gate simulation progression (proven with a
+      sink that always rejects; `emit_telemetry` has no error path for
+      a caller to even observe, let alone propagate)
+**Verification:** `cargo test -p region-node` (10 tests passing, 3 new)
 **Dependencies:** W1.2
-**Files:** `applications/region-node/src/main.rs` (minimal addition)
+**Files:** `applications/region-node/src/main.rs`,
+`applications/region-node/Cargo.toml` (new `telemetry` dependency)
 **Estimated scope:** S
 
-### Checkpoint W1
-- [ ] Telemetry types round-trip; oversized/malformed payloads rejected
+### Checkpoint W1 — done
+- [x] Telemetry types round-trip; oversized/malformed payloads rejected
       before publish
-- [ ] `crates/telemetry` has zero dependency on `crates/consensus`
+- [x] `crates/telemetry` has zero dependency on `crates/consensus`
       (`cargo tree -p telemetry` shows no `consensus` edge) — the
       read-only boundary is enforced by dependency graph, not convention
+- [x] Telemetry emission failure never blocks tick progression
 - [ ] Telemetry emission failure never blocks tick progression
 
 ---
