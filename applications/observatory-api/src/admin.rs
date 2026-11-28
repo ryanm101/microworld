@@ -14,12 +14,13 @@
 
 use axum::{
     extract::{Request, State},
-    http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
     Router,
 };
+
+use crate::error::ApiError;
 
 #[derive(Debug, Clone)]
 pub struct AdminState {
@@ -42,7 +43,10 @@ async fn require_admin_token(
 
     match presented {
         Some(token) if token == state.expected_token => next.run(req).await,
-        _ => StatusCode::UNAUTHORIZED.into_response(),
+        // Same {"error": {"code", "message"}} JSON shape every other
+        // error path in this crate uses — an empty 401 body would be
+        // the one inconsistent error response in the whole API.
+        _ => ApiError::Unauthorized.into_response(),
     }
 }
 
@@ -118,6 +122,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_unauthorized_response_has_the_same_json_error_shape_as_other_routes() {
+        use axum::body::to_bytes;
+
+        let app = router(test_state());
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/admin/ping")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .expect("401 body must be the shared JSON error shape, not empty/plain-text");
+        assert_eq!(value["error"]["code"], "UNAUTHORIZED");
+        assert!(value["error"]["message"].is_string());
     }
 
     #[tokio::test]

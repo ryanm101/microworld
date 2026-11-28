@@ -131,6 +131,20 @@ credential system) and no real admin command handlers exist yet
 (those belong to `genesis-cli`'s domain, not duplicated here) — see
 the doc's "Not configurable, deliberately" note.
 
+**Hardening pass (`api-and-interface-design` skill):** found and fixed
+three real gaps. (1) Error responses were three different shapes
+across observation/replay/admin (plain text, empty body, and a
+misreported field name) — unified into one `error.rs` module, one
+`{"error": {"code", "message"}}` shape everywhere. (2) Clock-history
+had no way to page past the first `limit` rows — added keyset
+pagination (`before_id`/`next_cursor`). (3) Verified naming
+consistency (`snake_case` throughout, documented as the deliberate
+choice over `camelCase`). Also found and fixed a real test-isolation
+bug the new pagination test exposed: `unique_world_id()`'s
+millisecond-bucket alone could collide between concurrently-run tests
+— same bug class as the earlier MQTT client-id collision, fixed the
+same way (atomic counter).
+
 ## W4 — Frontend
 
 #### Task W4.1: First real slice — `web/observatory` (Svelte 5 + TS + Vite + PixiJS) — **DONE (first slice)**

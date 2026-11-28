@@ -10,17 +10,28 @@ use observatory_api::{
     admin::AdminState, build_app, observation::ObservationState, replay::ReplayState, ApiConfig,
 };
 use rumqttc::{AsyncClient, MqttOptions, QoS};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
+/// A millisecond-bucketed id alone collides when `cargo test` runs
+/// multiple `#[tokio::test]` functions concurrently (its default) and
+/// two happen to call this within the same millisecond — exactly the
+/// class of bug already found and fixed for MQTT client ids in
+/// `telemetry::unique_client_id`. An atomic counter composed with the
+/// time bucket is cheap insurance against that, same fix shape.
+static WORLD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn unique_world_id() -> u64 {
+    let n = WORLD_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     800_000
         + (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis()
             % 100_000) as u64
+        + n * 1_000_000
 }
 
 async fn start_test_server() -> (String, ApiConfig, u64, tempfile::TempDir) {
@@ -123,7 +134,83 @@ async fn rest_endpoints_return_real_rows_from_postgres() {
         .unwrap();
     assert_eq!(history_resp.status(), 200);
     let history_body: serde_json::Value = history_resp.json().await.unwrap();
-    assert_eq!(history_body[0]["authorized_tick"], 42);
+    assert_eq!(history_body["data"][0]["authorized_tick"], 42);
+}
+
+#[tokio::test]
+async fn clock_history_pagination_fetches_a_disjoint_next_page_via_before_id() {
+    if std::env::var("GENESIS_OBSERVABILITY_INTEGRATION").as_deref() != Ok("1") {
+        eprintln!(
+            "skipping: set GENESIS_OBSERVABILITY_INTEGRATION=1 after `make observability-up`"
+        );
+        return;
+    }
+
+    let (base_url, config, world_id, _checkpoint_dir) = start_test_server().await;
+
+    let (seed_client, seed_conn) =
+        tokio_postgres::connect(&config.database_url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = seed_conn.await;
+    });
+    // Five distinct ticks, inserted in order, so insertion order (the
+    // `id` cursor) and `authorized_tick` order agree.
+    for tick in [10, 20, 30, 40, 50] {
+        seed_client
+            .execute(
+                "INSERT INTO world_clock_history (world_id, authorized_tick) VALUES ($1, $2)",
+                &[&(world_id as i64), &(tick as i64)],
+            )
+            .await
+            .unwrap();
+    }
+
+    let http = reqwest::Client::new();
+
+    let page1: serde_json::Value = http
+        .get(format!(
+            "{base_url}/worlds/{world_id}/clock/history?limit=2"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let page1_ticks: Vec<i64> = page1["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["authorized_tick"].as_i64().unwrap())
+        .collect();
+    assert_eq!(page1_ticks, vec![50, 40], "most recent first, page size 2");
+    let cursor = page1["next_cursor"]
+        .as_i64()
+        .expect("a full page must carry a next_cursor");
+
+    let page2: serde_json::Value = http
+        .get(format!(
+            "{base_url}/worlds/{world_id}/clock/history?limit=2&before_id={cursor}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let page2_ticks: Vec<i64> = page2["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["authorized_tick"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        page2_ticks,
+        vec![30, 20],
+        "the second page must be strictly older and disjoint from the first"
+    );
 }
 
 #[tokio::test]

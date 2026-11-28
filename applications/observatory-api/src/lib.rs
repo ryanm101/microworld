@@ -13,6 +13,7 @@
 
 pub mod admin;
 pub mod config;
+pub mod error;
 pub mod mqtt_relay;
 pub mod observation;
 pub mod replay;

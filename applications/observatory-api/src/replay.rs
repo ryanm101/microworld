@@ -23,7 +23,7 @@ use axum::{
 use serde::Serialize;
 use std::path::PathBuf;
 
-use crate::observation::ApiError;
+use crate::error::{parse_u64, ApiError};
 
 #[derive(Debug, Clone)]
 pub struct ReplayState {
@@ -62,11 +62,6 @@ fn checkpoint_path(
         .join(format!("tick-{tick}.bin"))
 }
 
-fn parse_u64(raw: &str, what: &'static str) -> Result<u64, ApiError> {
-    raw.parse::<u64>()
-        .map_err(|_| ApiError::InvalidWorldId(format!("{what} '{raw}' is not a valid id/tick")))
-}
-
 async fn get_replay_snapshot(
     Path((world_id_raw, region_id_raw, tick_raw)): Path<(String, String, String)>,
     State(state): State<ReplayState>,
@@ -77,7 +72,9 @@ async fn get_replay_snapshot(
 
     let path = checkpoint_path(&state.checkpoint_dir, world_id, region_id, tick);
     let checkpoint =
-        persistence::load_checkpoint_readonly(&path).map_err(|_| ApiError::NotFound(world_id))?;
+        persistence::load_checkpoint_readonly(&path).map_err(|_| ApiError::NotFound {
+            resource: "checkpoint",
+        })?;
 
     let population = checkpoint.decode_population().ok().map(|payload| {
         payload

@@ -2,7 +2,26 @@
 
 Read-only REST + WebSocket relay over the observatory's Postgres archive
 and MQTT broker, plus a separately-authenticated admin router shell.
-Describes the code as it exists today (W3).
+Describes the code as it exists today (W3, hardened against the
+`api-and-interface-design` skill's checklist in a follow-up pass).
+
+## Error responses (`src/error.rs`)
+
+Every error from every router (observation, replay, admin) is the same
+shape:
+
+```json
+{"error": {"code": "NOT_FOUND", "message": "no world found for the given id(s)"}}
+```
+
+`code` is one of `INVALID_PARAMETER` (400), `NOT_FOUND` (404),
+`UNAUTHORIZED` (401), `INTERNAL_ERROR` (500 — the real error is logged
+server-side via `eprintln!`, never put in the response body). Before
+this pass, `observation.rs` returned plain-text bodies, `admin.rs`'s
+401 returned an empty body, and `replay.rs` misreported which field
+was invalid via a repurposed `InvalidWorldId` variant — three different
+shapes for three error paths. There's one `ApiError` enum and one
+`parse_u64(raw, field)` helper now, used everywhere.
 
 ## What's actually implemented
 
@@ -11,10 +30,19 @@ Describes the code as it exists today (W3).
 - `GET /worlds/:world_id/status` — latest row from `world_status_history`
   for that world, by `received_at DESC LIMIT 1`. `404` if none exist,
   `400` if `:world_id` isn't a valid non-negative integer.
-- `GET /worlds/:world_id/clock/history?limit=N` — rows from
-  `world_clock_history`, newest first. `limit` defaults to 100, clamped
-  to `[1, 1000]` regardless of what's requested — there is no way to
-  request an unbounded result set.
+- `GET /worlds/:world_id/clock/history?limit=N&before_id=M` — keyset-
+  paginated rows from `world_clock_history`, newest first. `limit`
+  defaults to 100, clamped to `[1, 1000]`. Response is
+  `{"data": [{"id", "authorized_tick"}, ...], "next_cursor": <id>|null}`
+  — pass `next_cursor` back as `before_id` to fetch the next (older)
+  page; `next_cursor` is `null` once a page comes back shorter than
+  `limit` (the signal that there's nothing older left). The cursor is
+  the row's own `id` (a `BIGSERIAL`, guaranteed unique and strictly
+  insertion-ordered) rather than `authorized_tick` or `received_at` —
+  simulation ticks aren't an ingestion sequence, and two rows could
+  theoretically share a timestamp. Before this pass the endpoint
+  returned a bare array capped at `limit`, with no way to fetch
+  anything past the first page.
 - `GET /worlds/:world_id/ws` — WebSocket upgrade. Every message
   published to the real MQTT broker on `genesis/{world_id}/...` is
   relayed to the connected client as a binary frame, verbatim (the raw
@@ -54,6 +82,16 @@ and forwards every `(topic, payload)` pair into the `broadcast` channel
 `observation::router` relays from. Read-only — this task has no
 `publish` call anywhere.
 
+## Naming convention
+
+All JSON field/query-param names are `snake_case` (`world_id`,
+`authorized_tick`, `before_id`), matching Rust/`serde`'s default and
+this entire codebase's wire-format convention (`crates/protocol`,
+`crates/telemetry`, every checkpoint type) — kept deliberately
+consistent rather than switching to `camelCase` partway through just
+because it's the more common REST-API convention elsewhere. There is
+no mixed casing anywhere in this API's request or response shapes.
+
 ## How to tweak this
 
 | Behavior | Where |
@@ -91,6 +129,16 @@ with a mocked `tower::ServiceExt::oneshot` request (`admin.rs`).
 
 Integration tests (`tests/observatory_api_integration.rs`, gated behind
 `GENESIS_OBSERVABILITY_INTEGRATION=1`, requires `make observability-up`
-first): real Postgres reads, a real message published to real Mosquitto
-relayed over a real WebSocket connection, and the admin-vs-observation
-auth boundary against a live server — not mocks.
+first): real Postgres reads, real keyset pagination across two pages,
+a real message published to real Mosquitto relayed over a real
+WebSocket connection, and the admin-vs-observation auth boundary
+against a live server — not mocks.
+
+**Test-isolation note:** `cargo test` runs these `#[tokio::test]`
+functions concurrently by default. `unique_world_id()` combines a
+millisecond time bucket with an atomic counter — the time bucket alone
+collided when two tests happened to start in the same millisecond
+(caught by this pass's new pagination test stealing another test's
+rows), the same bug *class* already found and fixed for MQTT client
+ids in `telemetry::unique_client_id`. Any new test here needs a
+genuinely unique id, not just "probably unique."

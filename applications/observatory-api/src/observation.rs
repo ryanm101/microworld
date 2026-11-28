@@ -12,14 +12,15 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::StatusCode,
-    response::{IntoResponse, Response},
+    response::Response,
     routing::get,
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::broadcast;
+
+use crate::error::{parse_u64, ApiError};
 
 #[derive(Debug, Clone)]
 pub struct ObservationState {
@@ -28,38 +29,8 @@ pub struct ObservationState {
     pub telemetry_relay: broadcast::Sender<(String, Vec<u8>)>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum ApiError {
-    #[error("'{0}' is not a valid world id")]
-    InvalidWorldId(String),
-    #[error("no status recorded for world {0}")]
-    NotFound(u64),
-    #[error("database error: {0}")]
-    Database(#[from] tokio_postgres::Error),
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let status = match &self {
-            ApiError::InvalidWorldId(_) => StatusCode::BAD_REQUEST,
-            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
-            // Internal detail is logged server-side, never leaked to the client.
-            ApiError::Database(e) => {
-                eprintln!("observatory-api: database error: {e}");
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-        };
-        let message = match &self {
-            ApiError::Database(_) => "internal error".to_string(),
-            other => other.to_string(),
-        };
-        (status, message).into_response()
-    }
-}
-
 fn parse_world_id(raw: &str) -> Result<u64, ApiError> {
-    raw.parse::<u64>()
-        .map_err(|_| ApiError::InvalidWorldId(raw.to_string()))
+    parse_u64(raw, "world_id")
 }
 
 #[derive(Debug, Serialize)]
@@ -81,7 +52,7 @@ async fn get_world_status(
             &[&(world_id as i64)],
         )
         .await?
-        .ok_or(ApiError::NotFound(world_id))?;
+        .ok_or(ApiError::NotFound { resource: "world" })?;
     Ok(Json(WorldStatusResponse {
         world_id,
         lifecycle: row.get(0),
@@ -91,6 +62,15 @@ async fn get_world_status(
 #[derive(Debug, Deserialize)]
 struct HistoryParams {
     limit: Option<i64>,
+    /// Keyset-pagination cursor: when present, only rows strictly
+    /// older (lower `id`) than this are returned. `id` (not
+    /// `authorized_tick` or `received_at`) is used as the cursor
+    /// because it's the one column guaranteed unique and strictly
+    /// insertion-ordered — a timestamp could theoretically collide,
+    /// and `authorized_tick` is simulation data, not an ingestion
+    /// sequence. Fetch the next page with
+    /// `?before_id=<next_cursor from the previous response>`.
+    before_id: Option<i64>,
 }
 
 const DEFAULT_HISTORY_LIMIT: i64 = 100;
@@ -98,34 +78,68 @@ const MAX_HISTORY_LIMIT: i64 = 1000;
 
 #[derive(Debug, Serialize)]
 pub struct ClockHistoryEntry {
+    pub id: i64,
     pub authorized_tick: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClockHistoryResponse {
+    pub data: Vec<ClockHistoryEntry>,
+    /// Pass as `before_id` to fetch the next (older) page. `None` once
+    /// the oldest recorded tick has been reached.
+    pub next_cursor: Option<i64>,
 }
 
 async fn get_world_clock_history(
     Path(world_id_raw): Path<String>,
     Query(params): Query<HistoryParams>,
     State(state): State<ObservationState>,
-) -> Result<Json<Vec<ClockHistoryEntry>>, ApiError> {
+) -> Result<Json<ClockHistoryResponse>, ApiError> {
     let world_id = parse_world_id(&world_id_raw)?;
     let limit = params
         .limit
         .unwrap_or(DEFAULT_HISTORY_LIMIT)
         .clamp(1, MAX_HISTORY_LIMIT);
-    let rows = state
-        .db
-        .query(
-            "SELECT authorized_tick FROM world_clock_history \
-             WHERE world_id = $1 ORDER BY received_at DESC LIMIT $2",
-            &[&(world_id as i64), &limit],
-        )
-        .await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|r| ClockHistoryEntry {
-                authorized_tick: r.get(0),
-            })
-            .collect(),
-    ))
+    let rows = match params.before_id {
+        Some(before_id) => {
+            state
+                .db
+                .query(
+                    "SELECT id, authorized_tick FROM world_clock_history \
+                     WHERE world_id = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
+                    &[&(world_id as i64), &before_id, &limit],
+                )
+                .await?
+        }
+        None => {
+            state
+                .db
+                .query(
+                    "SELECT id, authorized_tick FROM world_clock_history \
+                     WHERE world_id = $1 ORDER BY id DESC LIMIT $2",
+                    &[&(world_id as i64), &limit],
+                )
+                .await?
+        }
+    };
+    let data: Vec<ClockHistoryEntry> = rows
+        .into_iter()
+        .map(|r| ClockHistoryEntry {
+            id: r.get(0),
+            authorized_tick: r.get(1),
+        })
+        .collect();
+    // Returning exactly `limit` rows doesn't prove more exist, but it's
+    // the standard keyset-pagination heuristic: the client re-requests
+    // with this cursor and gets an empty `data` (next_cursor: None)
+    // once truly exhausted, which is cheap and always correct, just
+    // potentially one extra round trip at the very end.
+    let next_cursor = if data.len() as i64 == limit {
+        data.last().map(|e| e.id)
+    } else {
+        None
+    };
+    Ok(Json(ClockHistoryResponse { data, next_cursor }))
 }
 
 async fn ws_handler(
@@ -199,7 +213,10 @@ mod tests {
 
     #[test]
     fn history_limit_defaults_when_absent() {
-        let params = HistoryParams { limit: None };
+        let params = HistoryParams {
+            limit: None,
+            before_id: None,
+        };
         let limit = params
             .limit
             .unwrap_or(DEFAULT_HISTORY_LIMIT)
@@ -211,6 +228,7 @@ mod tests {
     fn history_limit_is_clamped_to_the_maximum() {
         let params = HistoryParams {
             limit: Some(999_999),
+            before_id: None,
         };
         let limit = params
             .limit
@@ -221,11 +239,50 @@ mod tests {
 
     #[test]
     fn history_limit_is_clamped_to_a_minimum_of_one() {
-        let params = HistoryParams { limit: Some(0) };
+        let params = HistoryParams {
+            limit: Some(0),
+            before_id: None,
+        };
         let limit = params
             .limit
             .unwrap_or(DEFAULT_HISTORY_LIMIT)
             .clamp(1, MAX_HISTORY_LIMIT);
         assert_eq!(limit, 1);
+    }
+
+    #[test]
+    fn next_cursor_is_the_oldest_returned_id_when_a_full_page_comes_back() {
+        let data = [
+            ClockHistoryEntry {
+                id: 10,
+                authorized_tick: 100,
+            },
+            ClockHistoryEntry {
+                id: 9,
+                authorized_tick: 99,
+            },
+        ];
+        let limit = 2i64;
+        let next_cursor = if data.len() as i64 == limit {
+            data.last().map(|e| e.id)
+        } else {
+            None
+        };
+        assert_eq!(next_cursor, Some(9));
+    }
+
+    #[test]
+    fn next_cursor_is_none_when_fewer_rows_than_the_limit_come_back() {
+        let data = [ClockHistoryEntry {
+            id: 10,
+            authorized_tick: 100,
+        }];
+        let limit = 2i64;
+        let next_cursor = if data.len() as i64 == limit {
+            data.last().map(|e| e.id)
+        } else {
+            None
+        };
+        assert_eq!(next_cursor, None);
     }
 }
