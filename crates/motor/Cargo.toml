@@ -1,0 +1,12 @@
+[package]
+name = "motor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+geography = { path = "../geography" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+identifiers = { path = "../identifiers" }

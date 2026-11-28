@@ -12,6 +12,7 @@ members = [
     "crates/ecology",
     "crates/biology",
     "crates/senses",
+    "crates/motor",
     "platforms/linux",
     "applications/genesis-cli",
     "applications/region-node",

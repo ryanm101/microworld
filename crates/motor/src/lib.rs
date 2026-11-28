@@ -1,0 +1,231 @@
+//! Primitive motor actions and world-side legality enforcement.
+//!
+//! A brain (or, for now, a test) can *propose* any [`ActionIntent`] it
+//! likes. Whether that action is physically possible is decided here,
+//! by the world, from world state — never by trusting whatever proposed
+//! the action. There is deliberately no `HUNT`/`BUILD`/`TRADE`-style
+//! high-level action: only primitives that the world can evaluate
+//! directly against geography and the actor's own aliveness.
+
+use geography::{RegionMap, REGION_SIZE};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Direction {
+    North,
+    South,
+    East,
+    West,
+}
+
+impl Direction {
+    fn delta(self) -> (i64, i64) {
+        match self {
+            Direction::North => (0, -1),
+            Direction::South => (0, 1),
+            Direction::East => (1, 0),
+            Direction::West => (-1, 0),
+        }
+    }
+}
+
+/// The primitive action set (SPEC-survival-learning.md §20). `Grasp`/
+/// `Release`/`Ingest` carry no payload yet — they'll gain inventory/
+/// resource targets once the `motor` crate is wired into a tick loop
+/// with real inventories and ecology, which is beyond B2's scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ActionKind {
+    Move(Direction),
+    Rotate(Direction),
+    Grasp,
+    Release,
+    Ingest,
+    Rest,
+    NoOp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ActionIntent {
+    pub kind: ActionKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ActionError {
+    #[error("a dead individual cannot act")]
+    IndividualIsDead,
+    #[error("target position is outside the region's bounds")]
+    OutOfBounds,
+    #[error("destination terrain is impassable")]
+    ImpassableTerrain,
+}
+
+/// Position within a single region's local grid (distinct from
+/// `geography::GlobalPosition`, which is cross-region).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalPosition {
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Evaluate whether `intent` is legal for an actor at `position` within
+/// `region`, given whether the actor is currently alive. On success for
+/// a `Move`, returns the resulting position; every other legal action
+/// leaves position unchanged.
+pub fn evaluate_action(
+    intent: ActionIntent,
+    actor_is_alive: bool,
+    position: LocalPosition,
+    region: &RegionMap,
+) -> Result<LocalPosition, ActionError> {
+    if !actor_is_alive {
+        return Err(ActionError::IndividualIsDead);
+    }
+
+    match intent.kind {
+        ActionKind::Move(direction) => {
+            let (dx, dy) = direction.delta();
+            let new_x = position.x as i64 + dx;
+            let new_y = position.y as i64 + dy;
+            if new_x < 0 || new_y < 0 || new_x >= REGION_SIZE as i64 || new_y >= REGION_SIZE as i64
+            {
+                return Err(ActionError::OutOfBounds);
+            }
+            let (new_x, new_y) = (new_x as u32, new_y as u32);
+            let destination = region.tile_at(new_x, new_y);
+            if !destination.terrain.is_passable() {
+                return Err(ActionError::ImpassableTerrain);
+            }
+            Ok(LocalPosition { x: new_x, y: new_y })
+        }
+        // Rotation, grasping, releasing, ingesting, resting, and doing
+        // nothing don't change position, and (beyond being alive) have
+        // no further world-side legality constraint at this stage —
+        // deeper legality (is there something to grasp, is there food
+        // present to ingest) depends on inventory/ecology state that
+        // this crate doesn't own.
+        ActionKind::Rotate(_)
+        | ActionKind::Grasp
+        | ActionKind::Release
+        | ActionKind::Ingest
+        | ActionKind::Rest
+        | ActionKind::NoOp => Ok(position),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use identifiers::RegionId;
+
+    fn find_position_with_terrain(region: &RegionMap, passable: bool) -> LocalPosition {
+        for y in 0..REGION_SIZE {
+            for x in 0..REGION_SIZE {
+                if region.tile_at(x, y).terrain.is_passable() == passable {
+                    return LocalPosition { x, y };
+                }
+            }
+        }
+        panic!("no tile with passable={passable} found in this generated region");
+    }
+
+    #[test]
+    fn moving_onto_impassable_terrain_is_rejected_by_the_world() {
+        let region = geography::generate_region(1, RegionId::new(0));
+        let impassable = find_position_with_terrain(&region, false);
+
+        // Approach from whichever adjacent side is in-bounds.
+        let (from, direction) = if impassable.x > 0 {
+            (
+                LocalPosition {
+                    x: impassable.x - 1,
+                    y: impassable.y,
+                },
+                Direction::East,
+            )
+        } else {
+            (
+                LocalPosition {
+                    x: impassable.x + 1,
+                    y: impassable.y,
+                },
+                Direction::West,
+            )
+        };
+
+        let result = evaluate_action(
+            ActionIntent {
+                kind: ActionKind::Move(direction),
+            },
+            true,
+            from,
+            &region,
+        );
+        assert_eq!(result, Err(ActionError::ImpassableTerrain));
+    }
+
+    #[test]
+    fn moving_onto_passable_terrain_succeeds_and_updates_position() {
+        let region = geography::generate_region(1, RegionId::new(0));
+        // Find two adjacent passable tiles, scanning east-west pairs.
+        for y in 0..REGION_SIZE {
+            for x in 0..REGION_SIZE - 1 {
+                let a = region.tile_at(x, y).terrain.is_passable();
+                let b = region.tile_at(x + 1, y).terrain.is_passable();
+                if a && b {
+                    let result = evaluate_action(
+                        ActionIntent {
+                            kind: ActionKind::Move(Direction::East),
+                        },
+                        true,
+                        LocalPosition { x, y },
+                        &region,
+                    );
+                    assert_eq!(result, Ok(LocalPosition { x: x + 1, y }));
+                    return;
+                }
+            }
+        }
+        panic!("no adjacent passable pair found to test movement");
+    }
+
+    #[test]
+    fn a_dead_individual_cannot_act_regardless_of_the_action_or_terrain() {
+        let region = geography::generate_region(1, RegionId::new(0));
+        let position = LocalPosition { x: 5, y: 5 };
+        for kind in [
+            ActionKind::Move(Direction::North),
+            ActionKind::Rotate(Direction::North),
+            ActionKind::Grasp,
+            ActionKind::Release,
+            ActionKind::Ingest,
+            ActionKind::Rest,
+            ActionKind::NoOp,
+        ] {
+            let result = evaluate_action(ActionIntent { kind }, false, position, &region);
+            assert_eq!(result, Err(ActionError::IndividualIsDead));
+        }
+    }
+
+    #[test]
+    fn moving_past_the_region_edge_is_out_of_bounds() {
+        let region = geography::generate_region(1, RegionId::new(0));
+        let result = evaluate_action(
+            ActionIntent {
+                kind: ActionKind::Move(Direction::North),
+            },
+            true,
+            LocalPosition { x: 0, y: 0 },
+            &region,
+        );
+        assert_eq!(result, Err(ActionError::OutOfBounds));
+    }
+
+    #[test]
+    fn rest_and_no_op_are_always_legal_for_a_living_individual_and_never_move_it() {
+        let region = geography::generate_region(1, RegionId::new(0));
+        let position = LocalPosition { x: 10, y: 10 };
+        for kind in [ActionKind::Rest, ActionKind::NoOp] {
+            let result = evaluate_action(ActionIntent { kind }, true, position, &region);
+            assert_eq!(result, Ok(position));
+        }
+    }
+}

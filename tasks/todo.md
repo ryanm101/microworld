@@ -626,16 +626,20 @@ temperature/fertility/pregnancy), inherited trait struct, death.
 **Files:** `crates/senses/src/lib.rs`
 **Estimated scope:** S
 
-#### Task B2.3: `motor` crate
+#### Task B2.3: `motor` crate — **DONE**
 **Description:** Primitive action set (MOVE/ROTATE/GRASP/RELEASE/
 INGEST/REST/NO_OP) with world-side legality checks.
 **Acceptance criteria:**
-- [ ] An illegal action (e.g. move into impassable terrain) is rejected
-      by the world, not the brain
+- [x] An illegal action (e.g. move into impassable terrain) is rejected
+      by the world, not the brain (`evaluate_action` is the sole
+      authority; found an impassable tile in a real generated region
+      and asserted the move onto it is rejected)
 **Verification:**
-- [ ] `cargo test -p motor`
+- [x] `cargo test -p motor` (5 passing: impassable-terrain rejection,
+      legal-move position update, dead-individual rejection across
+      every action kind, out-of-bounds rejection, rest/no-op no-move)
 **Dependencies:** B2.1, B1.1
-**Files:** `crates/motor/src/*.rs`
+**Files:** `crates/motor/src/lib.rs`
 **Estimated scope:** S
 
 #### Task B2.4: Founder generation
