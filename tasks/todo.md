@@ -899,11 +899,16 @@ serde support — the data containers, not just their configs, needed it),
 `docs/mechanics/checkpoint-population.md`
 **Estimated scope:** M (landed as M+; needed a real brain restore path
 and memory serde support, not just the checkpoint wrapper itself)
-**Follow-up for whoever picks up migration integration:** B4.3's
-migration transfer currently moves an opaque `Vec<u8>` payload
-(decoupled from any concrete struct, since B4.4 was concurrently in
-flight). `IndividualRecord` now exists — wiring migration to actually
-serialize/deserialize through it is a real follow-up, not done here.
+**Follow-up CLOSED:** `crates/migration/tests/interrupted_migration_fault_injection.rs`
+now builds a real `IndividualRecord` (trained brain, populated memory,
+genealogy), serializes it via `postcard`, and verifies field-for-field
+and behavioral (`q_value`) equality after transfer, plus a negative
+test for a truncated/empty payload failing decode cleanly. Production
+`MigrationCoordinator` stays payload-agnostic by design; only
+`migration`'s dev-dependencies gained a (dev-only) dependency on
+`persistence`/`biology`/`reproduction`/`brain-api`/`brain-tabular`/
+`memory`/`senses` to construct the test fixture. 14 tests in
+`migration`, full workspace clean.
 
 ### B5 — Proof
 

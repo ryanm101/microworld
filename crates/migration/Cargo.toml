@@ -18,3 +18,10 @@ tokio = { version = "1", features = ["sync"] }
 protocol = { path = "../protocol" }
 postcard.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+persistence = { path = "../persistence" }
+biology = { path = "../biology" }
+reproduction = { path = "../reproduction" }
+brain-api = { path = "../brain/api" }
+brain-tabular = { path = "../brain/tabular" }
+memory = { path = "../memory" }
+senses = { path = "../senses" }

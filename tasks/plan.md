@@ -242,11 +242,20 @@ Human review pending before starting B4.
       just their configs). Proven with a genuinely trained brain +
       populated memory, not empty defaults. 23 tests in `persistence`.
 
-**Checkpoint B4 cross-cutting follow-up:** B4.3's migration transfer
-moves an opaque `Vec<u8>` individual payload, decoupled from B4.4's
-`IndividualRecord` (built concurrently). Wiring migration to actually
-(de)serialize through `IndividualRecord` is real integration work for
-whoever picks up B5, not done as part of either B4.3 or B4.4.
+**Checkpoint B4 cross-cutting follow-up — CLOSED:** `migration`'s tests
+now build a real `IndividualRecord` (trained `TabularBrain`, populated
+associative/spatial memory, real genealogy), serialize it with
+`postcard` — the same wire format `persistence::Checkpoint` uses — and
+assert the destination's bytes decode back into a field-for-field and
+behaviorally (`q_value`) identical individual. The production
+`MigrationCoordinator` API deliberately stays payload-agnostic
+(`&[u8]`/`Vec<u8>`) — `migration` has no structural dependency on
+`persistence`; only its dev-dependencies gained one, to prove the two
+crates compose correctly without coupling them. Added a negative test:
+a truncated/empty `IndividualRecord` payload fails `postcard` decoding
+cleanly (`Err`, no panic), distinct from transport-level corruption
+(already caught by A1.3's envelope checksum). 14 tests in `migration`
+(was 13), all passing; full workspace build/test/lint clean.
 
 #### B5 — Proof
 - [ ] B5.1 `experiment-api`: seeded harness, provenance recording

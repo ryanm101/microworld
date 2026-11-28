@@ -692,14 +692,21 @@ dependencies = [
 name = "migration"
 version = "0.1.0"
 dependencies = [
+ "biology",
+ "brain-api",
+ "brain-tabular",
  "consensus",
  "geography",
  "identifiers",
+ "memory",
  "motor",
  "openraft",
+ "persistence",
  "platform-api",
  "postcard",
  "protocol",
+ "reproduction",
+ "senses",
  "thiserror 2.0.21",
  "tokio",
  "transport",

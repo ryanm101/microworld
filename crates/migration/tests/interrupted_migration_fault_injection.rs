@@ -17,10 +17,141 @@
 mod support;
 
 use consensus::MigrationTransactionState;
-use identifiers::{IncarnationId, NodeId, WorldId};
+use identifiers::{IncarnationId, IndividualId, NodeId, RegionId, WorldId};
 use migration::{MigrationCoordinator, SourceOutcome};
+use persistence::IndividualRecord;
 use support::{new_network, single_node_cluster};
 use transport::{ReliableChannel, ReliableChannelConfig, SimulatedTransport};
+
+/// A real individual — trained brain, populated memory, real genealogy —
+/// serialized the same way `persistence::Checkpoint` serializes one
+/// (`postcard`), so migration genuinely moves the production payload
+/// shape rather than an arbitrary placeholder string. This closes the
+/// gap both B4.3 and B4.4 flagged: the coordinator's `&[u8]`/`Vec<u8>`
+/// signature is deliberately payload-agnostic (it doesn't need to know
+/// what's inside — that's `persistence`'s concern, not `migration`'s),
+/// but the *tests* exercising it were using opaque bytes instead of a
+/// real `IndividualRecord`. `migration` still has no production
+/// dependency on `persistence`; this is dev-only, proving the two
+/// crates compose correctly without coupling them structurally.
+fn real_individual_payload() -> Vec<u8> {
+    use brain_api::Brain;
+
+    let mut brain = brain_tabular::TabularBrain::with_defaults(7);
+    let action = brain_api::ALL_ACTIONS[0];
+    for i in 0..5 {
+        let mut internal = [0.0; senses::INTERNAL_LEN];
+        internal[0] = i as f32 * 0.1;
+        let obs = senses::Observation::new(
+            internal,
+            [0.0; senses::VISUAL_LEN],
+            [0.0; senses::AUDITORY_LEN],
+            [0.0; senses::TACTILE_LEN],
+        );
+        brain.learn(&brain_api::Experience {
+            observation: obs,
+            action: motor::ActionIntent { kind: action },
+            reward: i as f32,
+            next_observation: obs,
+            next_action: None,
+            terminal: true,
+        });
+    }
+
+    let mut associative =
+        memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default());
+    associative.observe([1.0; 8], 0.5, 10);
+    let mut spatial = memory::SpatialMemory::new(memory::SpatialMemoryConfig::default());
+    spatial.remember((3, 4), 0.7, 11);
+
+    let individual = IndividualRecord {
+        id: IndividualId::new(42),
+        region: RegionId::new(0),
+        traits: biology::Traits::new(0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 60_000.0, 0.6),
+        biology: biology::BiologicalState::founder(biology::Sex::Male),
+        genealogy: Some(reproduction::Genealogy {
+            individual: IndividualId::new(42),
+            parent_a: IndividualId::new(1),
+            parent_b: IndividualId::new(2),
+            generation: 1,
+        }),
+        brain: brain.snapshot(),
+        associative_memory: associative,
+        spatial_memory: spatial,
+    };
+
+    postcard::to_allocvec(&individual).expect("IndividualRecord always serializes")
+}
+
+/// Asserts `bytes` deserializes back into exactly the same individual
+/// `real_individual_payload()` built: same identity/genealogy/biology,
+/// and — behavioral proof, not just byte presence, same standard B4.4
+/// held itself to — a brain reconstructed from the restored snapshot
+/// reproduces the same learned Q-values as the original.
+fn assert_matches_real_individual(bytes: &[u8]) {
+    use brain_api::Brain;
+
+    let restored: IndividualRecord =
+        postcard::from_bytes(bytes).expect("a fault-free transfer must decode cleanly");
+
+    assert_eq!(restored.id, IndividualId::new(42));
+    assert_eq!(restored.region, RegionId::new(0));
+    assert_eq!(
+        restored.genealogy,
+        Some(reproduction::Genealogy {
+            individual: IndividualId::new(42),
+            parent_a: IndividualId::new(1),
+            parent_b: IndividualId::new(2),
+            generation: 1,
+        })
+    );
+    assert_eq!(restored.biology.health(), 1.0);
+
+    let restored_brain = brain_tabular::TabularBrain::from_snapshot(
+        &restored.brain,
+        999,
+        brain_tabular::TabularConfig::default(),
+    )
+    .unwrap();
+    let original_brain = {
+        let mut b = brain_tabular::TabularBrain::with_defaults(7);
+        let action = brain_api::ALL_ACTIONS[0];
+        for i in 0..5 {
+            let mut internal = [0.0; senses::INTERNAL_LEN];
+            internal[0] = i as f32 * 0.1;
+            let obs = senses::Observation::new(
+                internal,
+                [0.0; senses::VISUAL_LEN],
+                [0.0; senses::AUDITORY_LEN],
+                [0.0; senses::TACTILE_LEN],
+            );
+            b.learn(&brain_api::Experience {
+                observation: obs,
+                action: motor::ActionIntent { kind: action },
+                reward: i as f32,
+                next_observation: obs,
+                next_action: None,
+                terminal: true,
+            });
+        }
+        b
+    };
+    for i in 0..5 {
+        let mut internal = [0.0; senses::INTERNAL_LEN];
+        internal[0] = i as f32 * 0.1;
+        let obs = senses::Observation::new(
+            internal,
+            [0.0; senses::VISUAL_LEN],
+            [0.0; senses::AUDITORY_LEN],
+            [0.0; senses::TACTILE_LEN],
+        );
+        assert_eq!(
+            restored_brain.q_value(&obs, brain_api::ALL_ACTIONS[0]),
+            original_brain.q_value(&obs, brain_api::ALL_ACTIONS[0]),
+            "restored brain must have learned exactly what the original did"
+        );
+    }
+}
 
 fn channel_config() -> ReliableChannelConfig {
     ReliableChannelConfig {
@@ -76,7 +207,7 @@ async fn a_migration_with_no_faults_completes_and_delivers_the_payload_intact() 
         destination_node,
         message_id: 777,
     };
-    let payload = b"serialized biology+brain+genome+memory bytes".to_vec();
+    let payload = real_individual_payload();
 
     let mut received_payload = None;
     let mut finalised = false;
@@ -111,6 +242,11 @@ async fn a_migration_with_no_faults_completes_and_delivers_the_payload_intact() 
         Some(payload.as_slice()),
         "the destination must receive the exact bytes the source sent"
     );
+    assert_matches_real_individual(
+        received_payload
+            .as_deref()
+            .expect("payload must have arrived"),
+    );
     let final_state = cluster.management_state();
     assert_eq!(
         final_state.migrations[&1].state,
@@ -140,7 +276,7 @@ async fn an_interrupted_migration_never_duplicates_or_loses_the_individual() {
         destination_node,
         message_id: 777,
     };
-    let payload = b"serialized biology+brain+genome+memory bytes".to_vec();
+    let payload = real_individual_payload();
 
     // Drive many ticks while partitioned. The payload can never arrive,
     // so the transaction must never advance past the point where the
@@ -216,6 +352,11 @@ async fn an_interrupted_migration_never_duplicates_or_loses_the_individual() {
         "the migration must complete once connectivity is restored, not stay stuck forever"
     );
     assert_eq!(received_payload.as_deref(), Some(payload.as_slice()));
+    assert_matches_real_individual(
+        received_payload
+            .as_deref()
+            .expect("payload must have arrived after healing"),
+    );
     let final_state = cluster.management_state();
     assert_eq!(
         final_state.migrations[&1].state,
@@ -241,7 +382,7 @@ async fn retrying_drive_source_repeatedly_is_safe_and_does_not_duplicate_the_tra
         message_id: 1,
     };
     let mut source_channel = payload_channel(NodeId::new(10), &net);
-    let payload = b"x".to_vec();
+    let payload = real_individual_payload();
 
     for _ in 0..10 {
         let state = cluster.management_state();
@@ -260,5 +401,30 @@ async fn retrying_drive_source_repeatedly_is_safe_and_does_not_duplicate_the_tra
     assert_eq!(
         state.migrations[&5].state,
         MigrationTransactionState::SourceFrozen
+    );
+}
+
+#[test]
+fn a_corrupted_individual_record_is_rejected_at_decode_not_silently_accepted() {
+    // Transport-level corruption is already caught by A1.3's envelope
+    // checksum (proven in `protocol`'s own tests) before a payload ever
+    // reaches `drive_destination`. This test is about a different,
+    // equally real failure mode: the payload-*semantic* layer. Even if
+    // truncated/malformed bytes somehow arrived intact as far as the
+    // transport is concerned, decoding them back into an
+    // `IndividualRecord` must fail cleanly (`Err`), never panic and
+    // never silently produce a wrong-but-valid-looking individual.
+    let good_bytes = real_individual_payload();
+
+    let truncated = &good_bytes[..good_bytes.len() - 4];
+    assert!(
+        postcard::from_bytes::<IndividualRecord>(truncated).is_err(),
+        "truncated individual bytes must fail to decode, not panic or decode wrong"
+    );
+
+    let empty: [u8; 0] = [];
+    assert!(
+        postcard::from_bytes::<IndividualRecord>(&empty).is_err(),
+        "an empty payload must be rejected cleanly"
     );
 }
