@@ -4,4 +4,5 @@
 //! concerns tracked in `crates/biology` and `crates/brain/*`
 //! respectively — see `docs/mechanics/evolution-mutation.md`.
 
+pub mod lifetime_conversion;
 pub mod structural_mutation;

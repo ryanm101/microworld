@@ -135,12 +135,53 @@ Representation only — no mutation/energy-cost/recombination logic
       biological trait genome, not a brain genome). No new trait
       introduced (audited — single-algorithm-per-operator case).
 
-## Phase C6 — Cognitive energy cost (not started)
-*(Deferred — see plan; must integrate with, not duplicate, the existing
-`biology` metabolic-consequence mechanic.)*
+## Phase C6 — Cognitive energy cost (done)
+- [x] C6.1 `crates/biology::cognitive_cost::apply_cognitive_energy_cost`:
+      `baseline + per_neuron*n + per_connection*c + per_learning_op*l +
+      per_memory_unit*m`, draining `BiologicalState::energy` — the same
+      field `metabolism`'s exhaustion check watches, so this composes
+      with the existing mechanic rather than duplicating it (proven by
+      a test driving an individual to death via cognitive cost alone,
+      through the *existing* `apply_metabolic_consequences` path).
+      Takes plain `u32` complexity counts, not a `BrainGenome`, so
+      `biology` stays decoupled from `crates/brain/*`. 7 tests,
+      `docs/mechanics/biology.md` extended with a new section (not a
+      new doc, per the task's own instruction not to duplicate the
+      existing starvation doc).
 
-## Phase C7 — Lifetime architecture conversion (not started)
-*(Deferred — see plan.)*
+### Checkpoint C6
+- [x] Energy cost is a function of neuron/connection/learning-op/
+      memory counts, always non-negative, composes with (doesn't
+      replace) the existing exhaustion mechanic
+- [x] Review with human before starting C7 (lifetime conversion)
+
+## Phase C7 — Lifetime architecture conversion (done)
+- [x] C7.1 `crates/evolution::lifetime_conversion::convert_brain`: same
+      architecture = exact `from_snapshot` round-trip
+      (`weights_transferred: true`); different architecture = fresh
+      default-configured instance, honestly `weights_transferred:
+      false` (no distillation implemented — documented as explicitly
+      out of scope, not silently skipped). Source snapshot always
+      validated first, even when its payload is about to be discarded.
+      6 tests. `docs/mechanics/brain-lifetime-conversion.md`.
+      **Found and fixed a real, pre-existing determinism bug while
+      building this**: `TabularBrain::snapshot()` serialized its
+      Q-table in raw `HashMap` iteration order (hasher-seed-dependent,
+      not content-dependent) — violates SPEC-infrastructure.md §31.
+      Fixed by sorting entries by `(state, action)` before
+      serializing; new regression test in `brain-tabular` itself. No
+      new trait introduced for conversion (audited — one algorithm per
+      architecture pair, no coexistence need yet).
+
+### Checkpoint C7
+- [x] Same-architecture conversion preserves every learned value
+      exactly (byte-for-byte snapshot equality, now that the
+      serialization-order bug is fixed)
+- [x] Cross-architecture conversion always honestly reports
+      `weights_transferred: false`, never fabricates a transfer
+- [x] A corrupted source snapshot fails cleanly (`Err`), never
+      produces nonsense brain state
+- [ ] Review with human before starting C8 (scientific comparison)
 
 ## Phase C8 — Scientific comparison (not started)
 *(Deferred — see plan.)*

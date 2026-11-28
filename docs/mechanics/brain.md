@@ -77,6 +77,21 @@ than `max_q_table_entries`, the entry with the *smallest* last-written
 tick is evicted — a real least-recently-written policy, not a cap that
 silently stops accepting new entries or an unbounded `Vec`.
 
+**`snapshot()` determinism (fixed during cognitive-evolution C7).** The
+Q-table's internal storage is a `HashMap`, whose iteration order
+depends on a per-instance random hasher seed, not just its contents.
+`snapshot()` sorts entries by `(state, action)` before serializing —
+**never** by the `f32` Q-value itself, which has no total order
+(NaN) — so two brains with identical learned content always produce
+byte-identical checkpoint payloads, regardless of the order their
+entries were learned in or which process/instance built the HashMap.
+This was a real, latent gap (caught by a new test,
+`snapshot_bytes_are_deterministic_regardless_of_q_table_insertion_order`)
+that violated SPEC-infrastructure.md §31's "no hash-map iteration
+order dependence" principle until fixed — found while verifying
+cognitive-evolution's C7 same-architecture conversion round-trip, not
+specific to that feature.
+
 ## Configuration
 
 `TabularConfig` (all fields public, all used):

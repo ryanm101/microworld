@@ -108,6 +108,44 @@ sits well inside the stable plateau before it, not at its edge).
 `docs/experiments/survival-learning-comparison.md` reports the *result*
 of running at that calibration, not the calibration reasoning itself.
 
+### `CognitiveEnergyCostConfig` — brain complexity's energy cost (added for SPEC-cognitive-evolution.md §24.8)
+
+```rust
+pub struct CognitiveEnergyCostConfig {
+    pub baseline_cost: f32,                    // default 0.0001
+    pub per_neuron_cost: f32,                  // default 0.00002
+    pub per_connection_cost: f32,               // default 0.00001
+    pub per_learning_operation_cost: f32,       // default 0.00005
+    pub per_memory_capacity_unit_cost: f32,     // default 0.0000001
+}
+```
+
+`cognitive_cost::apply_cognitive_energy_cost(&mut state, neuron_count,
+active_connection_count, learning_operations, memory_capacity, &config)`
+drains `energy` by a weighted sum of those four complexity counts plus
+the flat baseline. This is the **same `energy` field** the exhaustion
+check above already watches — a complex brain doesn't get its own
+death path, it just burns energy faster, which composes with
+`apply_metabolic_consequences`'s existing exhaustion-to-health-damage
+coupling exactly like any other energy drain would (proven by
+`cognitive_cost`'s `sustained_cognitive_cost_alone_can_drive_an_individual_to_exhaustion`
+test — cognition alone, with zero other activity, is fatal through the
+*existing* mechanism, not a new one).
+
+This module deliberately takes plain `u32` counts, not a
+`brain_genome::BrainGenome`, so `crates/biology` never depends on
+`crates/brain/*` — the caller (whichever tick loop actually runs a
+brain) is responsible for extracting `neuron_genes.len()`, the count of
+*enabled* connections, etc. from its own genome/architecture. Per-tick
+cost is in simulated energy units only, by design — nothing here reads
+wall-clock time or anything hardware-dependent, so replacing the
+physical silicon a brain runs on cannot change this number, per the
+spec's explicit principle.
+
+To make complex brains more/less expensive: raise/lower the relevant
+`per_*_cost` coefficient. To make *any* brain, even a trivial one, cost
+something just for existing: raise `baseline_cost`.
+
 ### Not configurable (hardcoded, on purpose, for now)
 
 - The ten normalized trait fields always clamp to `[0.0, 1.0]` — this

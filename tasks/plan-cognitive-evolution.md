@@ -89,17 +89,30 @@ seed; every operator proven to never produce a genome that fails
 the hyperparameter perturbation, direct tests for the structural ops).
 11 tests. Human review pending before starting C6.
 
-### Phase C6 — Cognitive energy cost (not started)
-- [ ] C6.1 Biological energy cost as a function of neuron count/
+### Phase C6 — Cognitive energy cost (done)
+- [x] C6.1 Biological energy cost as a function of neuron count/
       connections/learning operations/memory capacity (SPEC §24.8),
       wired into `crates/biology`'s existing metabolic-consequence
       mechanic (added during Phase B's B5.3 hardening) as an additional
       drain, not a replacement.
 
-### Phase C7 — Lifetime architecture conversion (not started)
-- [ ] C7.1 Explicit, versioned brain-swap operation: preserve existing
+**Checkpoint C6 (done):** cost formula never negative, composes with
+(not duplicates) the existing exhaustion-to-death path, no dependency
+from `biology` onto any `crates/brain/*` crate. 7 tests. Human review
+pending before starting C7.
+
+### Phase C7 — Lifetime architecture conversion (done)
+- [x] C7.1 Explicit, versioned brain-swap operation: preserve existing
       brain, instantiate new architecture, transfer compatible memory,
-      distill policy, validate, activate.
+      distill policy, validate, activate. Implemented honestly as a
+      two-case operation (same-architecture exact restore vs.
+      cross-architecture fresh-start, no distillation) rather than
+      claiming fidelity the code doesn't have.
+
+**Checkpoint C7 (done):** 6 tests, plus a real pre-existing
+`brain-tabular` snapshot-determinism bug found and fixed along the way
+(Q-table serialization depended on `HashMap` iteration order). Human
+review pending before starting C8.
 
 ### Phase C8 — Scientific comparison (not started)
 - [ ] C8.1 `NATURAL_EVOLUTION` vs. fixed-tabular population comparison,

@@ -244,11 +244,20 @@ impl brain_api::Brain for TabularBrain {
         // Serialize as a flat Vec rather than exposing StateKey's
         // internal array type through serde directly — keeps the wire
         // format decoupled from this crate's private representation.
-        let entries: Vec<(Vec<i8>, usize, f32)> = self
+        let mut entries: Vec<(Vec<i8>, usize, f32)> = self
             .q_values
             .iter()
             .map(|(&(StateKey(state), action), &q)| (state.to_vec(), action, q))
             .collect();
+        // `q_values` is a HashMap: its iteration order depends on a
+        // per-instance random hasher seed, not just its contents. Two
+        // brains with identical learned state (built via a different
+        // sequence of `learn()` calls) must still produce identical
+        // snapshot bytes — sorting by the key (state, action), never
+        // by the f32 Q-value itself (which has no total order), makes
+        // the byte output a pure function of content, not insertion
+        // history or hasher randomness.
+        entries.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         let payload = postcard::to_allocvec(&entries).expect("Q-table entries always serialize");
         brain_api::BrainSnapshot {
             architecture: brain_api::BrainArchitecture::Tabular,
@@ -662,5 +671,68 @@ mod tests {
         let snapshot = brain.snapshot();
         let restored = TabularBrain::from_snapshot(&snapshot, 1, TabularConfig::default()).unwrap();
         assert_eq!(restored.q_table_len(), 0);
+    }
+
+    #[test]
+    fn snapshot_bytes_are_deterministic_regardless_of_q_table_insertion_order() {
+        // `q_values` is a HashMap — iteration order depends on its
+        // hasher's per-instance random seed, not just its contents.
+        // Two brains that learn the exact same entries in a different
+        // order must still produce byte-identical snapshots, or
+        // checkpoint output would silently depend on hash-map
+        // iteration order (forbidden by this project's determinism
+        // principle, SPEC-infrastructure.md §31).
+        //
+        // Each observation below varies a *different* internal index
+        // (not just the magnitude of index 0), guaranteeing 10
+        // genuinely distinct discretized states regardless of bucket
+        // width — so this test isolates serialization order from
+        // learning order. (A single shared state visited with
+        // different experiences in a different sequence would
+        // legitimately learn a different Q-value — that's correct
+        // SARSA behavior, not a determinism bug, and is not what this
+        // test is checking.)
+        let mut forward = TabularBrain::with_defaults(1);
+        let mut reversed = TabularBrain::with_defaults(1);
+        let action = ALL_ACTIONS[0];
+        let observations: Vec<Observation> = (0..senses::INTERNAL_LEN)
+            .map(|i| {
+                let mut internal = [0.0; senses::INTERNAL_LEN];
+                internal[i] = 0.9;
+                Observation::new(
+                    internal,
+                    [0.0; senses::VISUAL_LEN],
+                    [0.0; senses::AUDITORY_LEN],
+                    [0.0; senses::TACTILE_LEN],
+                )
+            })
+            .collect();
+
+        for (i, &obs) in observations.iter().enumerate() {
+            forward.learn(&Experience {
+                observation: obs,
+                action: ActionIntent { kind: action },
+                reward: i as f32,
+                next_observation: obs,
+                next_action: None,
+                terminal: true,
+            });
+        }
+        for (i, &obs) in observations.iter().enumerate().rev() {
+            reversed.learn(&Experience {
+                observation: obs,
+                action: ActionIntent { kind: action },
+                reward: i as f32,
+                next_observation: obs,
+                next_action: None,
+                terminal: true,
+            });
+        }
+
+        assert_eq!(
+            forward.snapshot().payload,
+            reversed.snapshot().payload,
+            "snapshot bytes must not depend on the order entries were learned in"
+        );
     }
 }

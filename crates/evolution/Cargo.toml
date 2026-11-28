@@ -6,3 +6,13 @@ version.workspace = true
 [dependencies]
 brain-api = { path = "../brain/api" }
 brain-genome = { path = "../brain/genome" }
+brain-random = { path = "../brain/random" }
+brain-tabular = { path = "../brain/tabular" }
+brain-linear = { path = "../brain/linear" }
+brain-feed-forward = { path = "../brain/feed_forward" }
+brain-recurrent = { path = "../brain/recurrent" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+motor = { path = "../motor" }
+senses = { path = "../senses" }

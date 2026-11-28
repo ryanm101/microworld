@@ -12,12 +12,16 @@
 //! which does. Callers running a tick loop should call it once per
 //! tick per individual; see `docs/mechanics/biology.md`.
 
+mod cognitive_cost;
 mod founders;
 mod metabolism;
 mod processing;
 mod reward;
 mod traits;
 
+pub use cognitive_cost::{
+    apply_cognitive_energy_cost, cognitive_energy_cost, CognitiveEnergyCostConfig,
+};
 pub use founders::{generate_founders, generate_founders_with, Founder};
 pub use metabolism::{apply_metabolic_consequences, MetabolicConfig};
 pub use processing::apply_processing_cost;
