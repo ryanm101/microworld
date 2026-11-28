@@ -912,17 +912,28 @@ test for a truncated/empty payload failing decode cleanly. Production
 
 ### B5 — Proof
 
-#### Task B5.1: `experiment-api`
+#### Task B5.1: `experiment-api` — **DONE**
 **Description:** Seeded experiment harness; records provenance (world
 seed, config, brain implementation version, reward config).
 **Acceptance criteria:**
-- [ ] Two runs with identical seed/config produce identical provenance
-      records
+- [x] Two runs with identical seed/config produce identical provenance
+      records (`identical_seed_and_config_produce_identical_provenance`,
+      direct `PartialEq`, not a hash/digest comparison)
 **Verification:**
-- [ ] `cargo test -p experiment-api`
+- [x] `cargo test -p experiment-api` (6 passing: identical-provenance,
+      differing-seed, differing-architecture, live reward-model-version
+      capture, postcard round-trip, region-seed-order preservation)
 **Dependencies:** Checkpoint B3
-**Files:** `crates/experiment-api/src/*.rs`
+**Files:** `crates/experiment-api/{Cargo.toml,src/lib.rs}`,
+`docs/mechanics/experiment-provenance.md`
 **Estimated scope:** S
+**Note:** `reward_model_version` is read live from
+`biology::REWARD_MODEL_VERSION`, not duplicated — can't silently drift.
+No new trait introduced (data-recording concern, not a swappable
+algorithm); mutation-config/hardware-platform/experiment-identifier
+fields named in the source material are explicitly not yet implemented
+— add them when B5.3 or later work actually needs to compare across
+them, per `docs/mechanics/experiment-provenance.md`.
 
 #### Task B5.2: Population integration test
 **Description:** 20 founders/region, run for N ticks, assert no panics
