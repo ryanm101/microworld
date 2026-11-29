@@ -16,7 +16,7 @@ use biology::{
     BiologicalState, MetabolicConfig, RewardWeights,
 };
 use brain_api::{Brain, Experience};
-use ecology::ResourcePool;
+use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use motor::{evaluate_action, ActionIntent, ActionKind, Direction, LocalPosition};
 use senses::Observation;
@@ -28,16 +28,33 @@ use senses::Observation;
 const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
 
-/// This test's only new "mechanic": `Ingest` draws from one shared
-/// per-region food pool and reduces hunger proportionally to how much
-/// was actually available. This is deliberately minimal — real spatial
-/// resource placement (per-tile pools, geography-aware foraging) is a
-/// future task, not something this checkpoint needs to invent.
+/// How many tiles away a forager can sense a food patch. Matches
+/// `applications/experiment-runner/src/cognitive_evolution_experiment.rs`'s
+/// value — real hunter-gatherer foraging (SPEC-survival-learning.md
+/// §14.2/§17): food is perceived by relative direction/distance/
+/// abundance, never a region-wide semantic quantity, and is only
+/// reachable by actually moving to it.
+const FOOD_SENSING_RANGE: u32 = 12;
+
+/// How much energy one unit of consumed food restores, in addition to
+/// the equivalent hunger reduction. This is the previously-missing
+/// energy-restoration mechanic (see
+/// `docs/experiments/learning-signal-diagnosis.md`)
+/// — `Ingest` succeeding at a real food patch must restore energy, not
+/// just hunger, or finding food never actually helps an individual
+/// survive longer regardless of brain quality.
+const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
+
+/// Real hunter-gatherer foraging (`ecology::ForagingGrid`): `Ingest`
+/// only succeeds if the individual is standing on an actual food patch
+/// at its current tile — a region-wide shared pool is no longer the
+/// mechanic.
 fn apply_tick(
     biology: &mut BiologicalState,
     lifespan_ticks: f32,
     action: ActionIntent,
-    food: &mut ResourcePool,
+    position: LocalPosition,
+    food: &mut ForagingGrid,
 ) {
     if !biology.is_alive() {
         return;
@@ -48,12 +65,12 @@ fn apply_tick(
     let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
 
     if matches!(action.kind, ActionKind::Ingest) {
-        let consumed = food.consume(0.3);
+        let consumed = food.consume_at(position.x, position.y, 0.3);
         if consumed > 0.0 {
             let _ = biology.adjust_hunger(-consumed);
+            let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
         }
     }
-    food.regenerate();
 
     apply_metabolic_consequences(biology, &MetabolicConfig::default());
 
@@ -62,16 +79,22 @@ fn apply_tick(
     }
 }
 
-fn sense(biology: &BiologicalState, food: &ResourcePool) -> Observation {
+fn sense(biology: &BiologicalState, forage_signal: Option<ForageSignal>) -> Observation {
     let mut internal = [0.0; senses::INTERNAL_LEN];
     internal[0] = biology.health();
     internal[1] = biology.hunger();
     internal[2] = biology.thirst();
     internal[3] = biology.energy();
     let mut visual = [0.0; senses::VISUAL_LEN];
-    // A continuous sensed magnitude (fraction of the pool remaining),
-    // not a semantic "food_nearby: bool" shortcut.
-    visual[0] = food.quantity() / food.capacity();
+    // Relative direction/distance/abundance of the nearest sensed food
+    // patch — never a semantic "food_nearby: bool" shortcut, and
+    // `None` (all zeros) if nothing is within sensing range.
+    if let Some(signal) = forage_signal {
+        visual[0] = signal.direction_x;
+        visual[1] = signal.direction_y;
+        visual[2] = signal.distance_fraction;
+        visual[3] = signal.abundance_fraction;
+    }
     Observation::new(
         internal,
         visual,
@@ -126,7 +149,7 @@ fn run_population(
         let founders = generate_founders(seed, region_id, founders_per_region);
         let start = first_passable_tile(&region_map);
 
-        let mut food = ResourcePool::new(ecology::ResourceKind::Fruit, 50.0, 100.0, 0.05);
+        let mut food = ForagingGrid::generate(&region_map, &ForagingConfig::default(), seed);
         let mut individuals: Vec<Individual> = founders
             .iter()
             .enumerate()
@@ -140,11 +163,14 @@ fn run_population(
             .collect();
 
         for _tick in 0..ticks {
+            food.regenerate_all();
             for ind in individuals.iter_mut() {
                 if !ind.biology.is_alive() {
                     continue;
                 }
-                let observation = sense(&ind.biology, &food);
+                let forage_signal =
+                    food.nearest_within(ind.position.x, ind.position.y, FOOD_SENSING_RANGE);
+                let observation = sense(&ind.biology, forage_signal);
                 assert!(
                     observation.is_compatible_encoding(),
                     "observation must always be the current encoding version"
@@ -172,7 +198,13 @@ fn run_population(
                 if let Ok(new_position) = evaluate_action(action, true, ind.position, &region_map) {
                     ind.position = new_position;
                 }
-                apply_tick(&mut ind.biology, ind.lifespan_ticks, action, &mut food);
+                apply_tick(
+                    &mut ind.biology,
+                    ind.lifespan_ticks,
+                    action,
+                    ind.position,
+                    &mut food,
+                );
                 let after = ind.biology;
 
                 let delta = BiologicalDelta::between(&before, &after);
@@ -203,7 +235,10 @@ fn run_population(
                 assert!((0.0..=1.0).contains(&ind.biology.health()));
                 assert!(ind.position.x < REGION_SIZE && ind.position.y < REGION_SIZE);
             }
-            assert!(food.quantity() >= 0.0 && food.quantity() <= food.capacity());
+            // Per-patch quantity/capacity bounds are `ForagingGrid`'s
+            // own invariant, already proven by its unit tests in
+            // `crates/ecology/src/foraging.rs` — nothing new to assert
+            // here now that food is per-tile rather than one pool.
         }
 
         assert_eq!(individuals.len(), founders_per_region as usize);
@@ -224,21 +259,43 @@ fn random_control_brain_runs_against_real_biology_ecology_motor_without_panickin
     });
 }
 
+/// Generate a `ForagingGrid` for `region` and return it together with
+/// the coordinates of a tile it actually placed a patch on. Scans
+/// deterministically (same pattern as `ecology::foraging`'s own tests)
+/// rather than assuming `(0, 0)` has food, since placement is
+/// probabilistic.
+fn grid_with_a_guaranteed_patch(region: &RegionMap, seed: u64) -> (ForagingGrid, LocalPosition) {
+    for y in 0..REGION_SIZE {
+        for x in 0..REGION_SIZE {
+            let mut probe = ForagingGrid::generate(region, &ForagingConfig::default(), seed);
+            if probe.consume_at(x, y, 1_000.0) > 0.0 {
+                let grid = ForagingGrid::generate(region, &ForagingConfig::default(), seed);
+                return (grid, LocalPosition { x, y });
+            }
+        }
+    }
+    panic!("no seed/region combination placed any patch — ForagingConfig::default() changed?");
+}
+
 #[test]
 fn eating_when_hungry_produces_a_measurably_higher_reward_than_not_eating() {
     // Direct, non-stochastic proof that reward tracks a real biological
     // consequence of a real action, using the real reward module — not
     // dependent on either brain's exploration behavior to happen to eat.
+    let region_id = identifiers::RegionId::new(0);
+    let region_map = generate_region(50, region_id);
+    let (mut food, patch_position) = grid_with_a_guaranteed_patch(&region_map, 50);
+
     let mut hungry_ate = BiologicalState::founder(biology::Sex::Female);
     hungry_ate.adjust_hunger(0.5).unwrap();
     let before_ate = hungry_ate;
-    let mut food = ResourcePool::new(ecology::ResourceKind::Fruit, 50.0, 100.0, 0.05);
     apply_tick(
         &mut hungry_ate,
         100_000.0,
         ActionIntent {
             kind: ActionKind::Ingest,
         },
+        patch_position,
         &mut food,
     );
     let reward_ate = calculate_reward(
@@ -249,13 +306,23 @@ fn eating_when_hungry_produces_a_measurably_higher_reward_than_not_eating() {
     let mut hungry_rested = BiologicalState::founder(biology::Sex::Female);
     hungry_rested.adjust_hunger(0.5).unwrap();
     let before_rested = hungry_rested;
-    let mut no_food = ResourcePool::new(ecology::ResourceKind::Fruit, 0.0, 100.0, 0.0);
+    // An empty-looking grid (same region, but a config placing nothing)
+    // stands in for "no food here" — a position with no patch at all.
+    let mut no_food = ForagingGrid::generate(
+        &region_map,
+        &ForagingConfig {
+            placement_probability: 0.0,
+            ..ForagingConfig::default()
+        },
+        50,
+    );
     apply_tick(
         &mut hungry_rested,
         100_000.0,
         ActionIntent {
             kind: ActionKind::NoOp,
         },
+        patch_position,
         &mut no_food,
     );
     let reward_rested = calculate_reward(
@@ -267,6 +334,82 @@ fn eating_when_hungry_produces_a_measurably_higher_reward_than_not_eating() {
         reward_ate > reward_rested,
         "eating with food available ({reward_ate}) must score higher than resting with none \
          ({reward_rested}) — reward must reflect the real biological consequence"
+    );
+}
+
+#[test]
+fn ingest_with_no_food_patch_at_the_current_tile_restores_neither_hunger_nor_energy() {
+    let region_id = identifiers::RegionId::new(0);
+    let region_map = generate_region(50, region_id);
+    let mut empty = ForagingGrid::generate(
+        &region_map,
+        &ForagingConfig {
+            placement_probability: 0.0,
+            ..ForagingConfig::default()
+        },
+        50,
+    );
+
+    let mut biology = BiologicalState::founder(biology::Sex::Female);
+    biology.adjust_hunger(0.5).unwrap();
+    biology.adjust_energy(-0.5).unwrap();
+    let before = biology;
+
+    apply_tick(
+        &mut biology,
+        100_000.0,
+        ActionIntent {
+            kind: ActionKind::Ingest,
+        },
+        LocalPosition { x: 0, y: 0 },
+        &mut empty,
+    );
+
+    // Only the passive per-tick drift should have moved these fields —
+    // no restoration from an `Ingest` that found nothing to eat.
+    assert!(
+        (biology.hunger() - (before.hunger() + METABOLIC_HUNGER_PER_TICK)).abs() < 1e-6,
+        "hunger must only reflect passive drift, not a phantom restoration"
+    );
+    assert!(
+        (biology.energy() - (before.energy() - METABOLIC_ENERGY_PER_TICK)).abs() < 1e-6,
+        "energy must only reflect passive drift, not a phantom restoration"
+    );
+}
+
+#[test]
+fn ingest_at_a_real_food_patch_restores_both_hunger_and_energy() {
+    let region_id = identifiers::RegionId::new(0);
+    let region_map = generate_region(50, region_id);
+    let (mut food, patch_position) = grid_with_a_guaranteed_patch(&region_map, 50);
+
+    let mut biology = BiologicalState::founder(biology::Sex::Female);
+    biology.adjust_hunger(0.5).unwrap();
+    biology.adjust_energy(-0.5).unwrap();
+    let before = biology;
+
+    apply_tick(
+        &mut biology,
+        100_000.0,
+        ActionIntent {
+            kind: ActionKind::Ingest,
+        },
+        patch_position,
+        &mut food,
+    );
+
+    assert!(
+        biology.hunger() < before.hunger(),
+        "hunger must decrease after eating real food ({} -> {})",
+        before.hunger(),
+        biology.hunger()
+    );
+    assert!(
+        biology.energy() > before.energy(),
+        "energy must be restored after eating real food ({} -> {}) — this is the \
+         previously-missing energy-restoration mechanic",
+        before.energy(),
+        biology.energy()
     );
 }
 
