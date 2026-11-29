@@ -16,7 +16,7 @@ use biology::{
     BiologicalState, LifespanRange, MetabolicConfig, RewardWeights, Sex, Traits,
 };
 use brain_api::{Brain, BrainSnapshot, Experience};
-use ecology::{ResourceKind, ResourcePool};
+use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
 use genome::MutationConfig;
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use identifiers::{IndividualId, RegionId};
@@ -54,9 +54,21 @@ const TICKS: u32 = 5_000;
 const METABOLIC_HUNGER_PER_TICK: f32 = 0.0004;
 const METABOLIC_ENERGY_PER_TICK: f32 = 0.0002;
 
+/// How many tiles away a forager can sense a food patch — real
+/// hunter-gatherer foraging (`ecology::ForagingGrid`), same sensing
+/// range `cognitive_evolution_experiment.rs` uses.
+const FOOD_SENSING_RANGE: u32 = 12;
+
+/// Energy restored per unit of food actually consumed at a real patch —
+/// the restoration side of the energy budget (previously missing
+/// entirely here: energy only ever drained, Ingest only ever restored
+/// hunger). See `cognitive_evolution_experiment.rs`'s identically-named
+/// constant for the calibration rationale.
+const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
+
 struct RegionRuntime {
     map: RegionMap,
-    food: ResourcePool,
+    food: ForagingGrid,
 }
 
 struct Pending {
@@ -88,14 +100,19 @@ fn first_passable_tile(region: &RegionMap) -> LocalPosition {
     panic!("a generated region must contain at least one passable tile");
 }
 
-fn sense(biology: &BiologicalState, food: &ResourcePool) -> Observation {
+fn sense(biology: &BiologicalState, forage_signal: Option<ForageSignal>) -> Observation {
     let mut internal = [0.0; senses::INTERNAL_LEN];
     internal[0] = biology.health();
     internal[1] = biology.hunger();
     internal[2] = biology.thirst();
     internal[3] = biology.energy();
     let mut visual = [0.0; senses::VISUAL_LEN];
-    visual[0] = food.quantity() / food.capacity();
+    if let Some(signal) = forage_signal {
+        visual[0] = signal.direction_x;
+        visual[1] = signal.direction_y;
+        visual[2] = signal.distance_fraction;
+        visual[3] = signal.abundance_fraction;
+    }
     Observation::new(
         internal,
         visual,
@@ -104,16 +121,20 @@ fn sense(biology: &BiologicalState, food: &ResourcePool) -> Observation {
     )
 }
 
-/// Passive drift plus `Ingest` consumption. Unlike
-/// `checkpoint_b3_brain_loop.rs` (one shared food pool, regenerated
-/// once per *individual* per tick — harmless there at small scale, but
-/// sloppy), this run regenerates each region's food pool exactly once
-/// per tick, in the main loop, not here — see `run_population`.
+/// Passive drift plus `Ingest` consumption. Real hunter-gatherer
+/// foraging (`ecology::ForagingGrid`): `Ingest` only yields anything if
+/// there is an actual food patch at the individual's *current* tile —
+/// reaching food requires having navigated there via `Move` first, it
+/// is never ambiently available. Unlike the pre-foraging shared-pool
+/// model, this also restores `energy`, not just `hunger` — the
+/// previously-missing energy-restoration mechanic. Regeneration happens
+/// once per region per tick, in the main loop — see `run_population`.
 fn apply_tick_biology(
     biology: &mut BiologicalState,
     lifespan_ticks: f32,
     action: ActionIntent,
-    food: &mut ResourcePool,
+    position: LocalPosition,
+    food: &mut ForagingGrid,
 ) {
     if !biology.is_alive() {
         return;
@@ -121,9 +142,10 @@ fn apply_tick_biology(
     let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
     let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
     if matches!(action.kind, ActionKind::Ingest) {
-        let consumed = food.consume(0.3);
+        let consumed = food.consume_at(position.x, position.y, 0.3);
         if consumed > 0.0 {
             let _ = biology.adjust_hunger(-consumed);
+            let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
         }
     }
     apply_metabolic_consequences(biology, &MetabolicConfig::default());
@@ -164,13 +186,8 @@ fn run_population(seed: u64, brain_factory: impl Fn(u64) -> Box<dyn Brain>) -> P
         let region_id = RegionId::new(index);
         let map = generate_region(seed, region_id);
         let start = first_passable_tile(&map);
-        regions.insert(
-            region_id,
-            RegionRuntime {
-                map,
-                food: ResourcePool::new(ResourceKind::Fruit, 50.0, 100.0, 0.05),
-            },
-        );
+        let food = ForagingGrid::generate(&map, &ForagingConfig::default(), seed ^ index);
+        regions.insert(region_id, RegionRuntime { map, food });
 
         for founder in generate_founders(seed, region_id, FOUNDERS_PER_REGION) {
             individuals.push(Individual {
@@ -196,7 +213,7 @@ fn run_population(seed: u64, brain_factory: impl Fn(u64) -> Box<dyn Brain>) -> P
 
     for tick in 0..TICKS as u64 {
         for region in regions.values_mut() {
-            region.food.regenerate();
+            region.food.regenerate_all();
         }
 
         for ind in individuals.iter_mut() {
@@ -206,7 +223,11 @@ fn run_population(seed: u64, brain_factory: impl Fn(u64) -> Box<dyn Brain>) -> P
 
             let observation = {
                 let region = regions.get(&ind.region).expect("region must exist");
-                sense(&ind.biology, &region.food)
+                let forage_signal =
+                    region
+                        .food
+                        .nearest_within(ind.position.x, ind.position.y, FOOD_SENSING_RANGE);
+                sense(&ind.biology, forage_signal)
             };
             assert!(
                 observation.is_compatible_encoding(),
@@ -272,6 +293,7 @@ fn run_population(seed: u64, brain_factory: impl Fn(u64) -> Box<dyn Brain>) -> P
                     &mut ind.biology,
                     ind.traits.lifespan_ticks,
                     action,
+                    ind.position,
                     &mut region.food,
                 );
             }
@@ -304,11 +326,11 @@ fn run_population(seed: u64, brain_factory: impl Fn(u64) -> Box<dyn Brain>) -> P
             assert!(ind.position.x < REGION_SIZE && ind.position.y < REGION_SIZE);
         }
 
-        for region in regions.values() {
-            assert!(
-                region.food.quantity() >= 0.0 && region.food.quantity() <= region.food.capacity()
-            );
-        }
+        // Per-patch resource non-negativity/capacity bounds are already
+        // proven by `ecology::ForagingGrid`'s own test suite
+        // (`repeated_consumption_without_regeneration_drives_a_patch_to_zero_and_it_stays_there`
+        // etc.) — no region-wide quantity to re-check here now that food
+        // is per-tile rather than one pool.
 
         // Conception pass: for each region, at most one new pregnancy
         // per eligible unpregnant female per tick, deterministic given
