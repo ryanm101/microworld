@@ -12,6 +12,9 @@
 
 pub mod cognitive_evolution_experiment;
 pub mod communication_experiment;
+pub mod communication_influence_experiment;
+pub mod cooperation_experiment;
+pub mod technology_experiment;
 
 use biology::{
     apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,
@@ -177,6 +180,10 @@ struct Individual {
     generation: u32,
     birth_tick: u64,
     is_founder: bool,
+    /// Where this individual has found food before. Written on every
+    /// successful `Ingest`, read every tick to bias its own next
+    /// `Observation` — see `docs/mechanics/spatial-memory-wiring.md`.
+    spatial_memory: memory::SpatialMemory,
 }
 
 /// Newborn ids are allocated starting here (see `run_and_measure`),
@@ -202,12 +209,42 @@ fn first_passable_tile(region: &RegionMap) -> LocalPosition {
 /// serves both.
 const SMELL_RANGE_FRACTION: f32 = 0.25;
 
-fn sense(biology: &BiologicalState, forage_signal: Option<ForageSignal>) -> Observation {
+/// The real-vs-remembered equivalent of `ForageSignal`: direction (unit
+/// vector) and salience toward the single most-salient location in an
+/// individual's `SpatialMemory`, or `None` on an empty memory. Pure and
+/// hand-testable, per `docs/mechanics/spatial-memory-wiring.md`'s
+/// `internal[4..7]` convention — slot 4/5 = direction_x/y, slot 6 =
+/// salience, matching the already-proven isolated wiring in
+/// `tests/integration/tests/spatial_memory_biases_movement.rs`.
+fn spatial_memory_signal(
+    position: LocalPosition,
+    memory: &memory::SpatialMemory,
+) -> Option<(f32, f32, f32)> {
+    let (location, salience) = memory.strongest()?;
+    let dx = (location.0 - position.x as i32) as f32;
+    let dy = (location.1 - position.y as i32) as f32;
+    let distance = (dx * dx + dy * dy).sqrt();
+    if distance < f32::EPSILON {
+        return Some((0.0, 0.0, salience));
+    }
+    Some((dx / distance, dy / distance, salience))
+}
+
+fn sense(
+    biology: &BiologicalState,
+    forage_signal: Option<ForageSignal>,
+    spatial_signal: Option<(f32, f32, f32)>,
+) -> Observation {
     let mut internal = [0.0; senses::INTERNAL_LEN];
     internal[0] = biology.health();
     internal[1] = biology.hunger();
     internal[2] = biology.thirst();
     internal[3] = biology.energy();
+    if let Some((dx, dy, salience)) = spatial_signal {
+        internal[4] = dx;
+        internal[5] = dy;
+        internal[6] = salience;
+    }
     let mut visual = [0.0; senses::VISUAL_LEN];
     let mut smell = [0.0; senses::SMELL_LEN];
     if let Some(signal) = forage_signal {
@@ -230,6 +267,9 @@ fn sense(biology: &BiologicalState, forage_signal: Option<ForageSignal>) -> Obse
     )
 }
 
+/// Returns the amount of food actually consumed this tick (0.0 if none
+/// — dead, no `Ingest`, or no patch at this position), so the caller
+/// can decide whether this location is now worth remembering.
 fn apply_tick_biology(
     biology: &mut BiologicalState,
     lifespan_ticks: f32,
@@ -237,14 +277,15 @@ fn apply_tick_biology(
     position: LocalPosition,
     food: &mut ForagingGrid,
     metabolic_config: &MetabolicConfig,
-) {
+) -> f32 {
     if !biology.is_alive() {
-        return;
+        return 0.0;
     }
     let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
     let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
+    let mut consumed = 0.0;
     if matches!(action.kind, ActionKind::Ingest) {
-        let consumed = food.consume_at(position.x, position.y, 0.3);
+        consumed = food.consume_at(position.x, position.y, 0.3);
         if consumed > 0.0 {
             let _ = biology.adjust_hunger(-consumed);
             let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
@@ -254,6 +295,7 @@ fn apply_tick_biology(
     if biology.is_alive() {
         let _ = biology.advance_age(1.0, lifespan_ticks);
     }
+    consumed
 }
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -310,6 +352,7 @@ pub fn run_and_measure(
                 generation: 0,
                 birth_tick: 0,
                 is_founder: true,
+                spatial_memory: memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
             });
         }
     }
@@ -337,7 +380,8 @@ pub fn run_and_measure(
                     region
                         .food
                         .nearest_within(ind.position.x, ind.position.y, FOOD_SENSING_RANGE);
-                sense(&ind.biology, forage_signal)
+                let spatial_signal = spatial_memory_signal(ind.position, &ind.spatial_memory);
+                sense(&ind.biology, forage_signal, spatial_signal)
             };
             let action = ind.brain.decide(&observation);
 
@@ -384,7 +428,7 @@ pub fn run_and_measure(
                 }
             }
 
-            {
+            let consumed = {
                 let region = regions.get_mut(&ind.region).expect("region must exist");
                 apply_tick_biology(
                     &mut ind.biology,
@@ -393,6 +437,13 @@ pub fn run_and_measure(
                     ind.position,
                     &mut region.food,
                     &metabolic_config,
+                )
+            };
+            if consumed > 0.0 {
+                ind.spatial_memory.remember(
+                    (ind.position.x as i32, ind.position.y as i32),
+                    consumed,
+                    tick,
                 );
             }
             let after = ind.biology;
@@ -544,6 +595,9 @@ pub fn run_and_measure(
                 generation,
                 birth_tick: tick,
                 is_founder: false,
+                // Newborns start with empty acquired memory, same hard
+                // rule as every other memory type in this project.
+                spatial_memory: memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
             });
             births += 1;
         }
@@ -668,6 +722,43 @@ mod tests {
     }
 
     #[test]
+    fn spatial_memory_signal_on_an_empty_memory_is_none() {
+        let empty = memory::SpatialMemory::new(memory::SpatialMemoryConfig::default());
+        assert_eq!(
+            spatial_memory_signal(LocalPosition { x: 0, y: 0 }, &empty),
+            None
+        );
+    }
+
+    #[test]
+    fn spatial_memory_signal_points_toward_the_remembered_location_hand_computed() {
+        // 3-4-5 right triangle: from (0,0), a location at (3,4) is
+        // distance 5 away, so the unit direction is (0.6, 0.8) exactly.
+        let mut mem = memory::SpatialMemory::new(memory::SpatialMemoryConfig::default());
+        mem.remember((3, 4), 0.7, 0);
+        let (dx, dy, salience) =
+            spatial_memory_signal(LocalPosition { x: 0, y: 0 }, &mem).expect("memory is non-empty");
+        assert!((dx - 0.6).abs() < 1e-6, "dx = {dx}");
+        assert!((dy - 0.8).abs() < 1e-6, "dy = {dy}");
+        assert!((salience - 0.7).abs() < 1e-6, "salience = {salience}");
+    }
+
+    #[test]
+    fn spatial_memory_signal_standing_on_the_remembered_location_is_zero_vector_not_nan() {
+        let mut mem = memory::SpatialMemory::new(memory::SpatialMemoryConfig::default());
+        mem.remember((5, 5), 0.9, 0);
+        let (dx, dy, salience) =
+            spatial_memory_signal(LocalPosition { x: 5, y: 5 }, &mem).expect("memory is non-empty");
+        assert_eq!(dx, 0.0);
+        assert_eq!(dy, 0.0);
+        assert!(
+            !dx.is_nan() && !dy.is_nan(),
+            "zero distance must not divide by zero into NaN"
+        );
+        assert!((salience - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
     fn run_and_measure_produces_a_nonzero_population_for_a_short_tabular_run() {
         let metrics = run_and_measure(DEFAULT_SEED_BASE, BrainKind::Tabular, 200, 2, 10);
         assert_eq!(metrics.initial_population, 20);
@@ -720,7 +811,7 @@ mod tests {
         // DEFAULT_TICKS's doc comment) — that's the real, intended
         // behavior, not a reason to use a longer window here. Tabular
         // reliably produces deaths well within this window instead.
-        let metrics = run_and_measure(DEFAULT_SEED_BASE, BrainKind::Tabular, DEFAULT_TICKS, 2, 10);
+        let metrics = run_and_measure(DEFAULT_SEED_BASE, BrainKind::Tabular, DEFAULT_TICKS, 6, 10); // 6 regions: RegionGridLayout::default() hardcodes a fixed 6-region/3-column topology regardless of region_count, so fewer regions risks a "neighbor region must exist" panic the moment any individual reaches an edge the layout believes has a neighbor that was never created (a real, pre-existing limitation, out of scope here).
         assert!(
             metrics.deaths > 0,
             "expected at least one death from starvation/exhaustion within {} ticks \
@@ -820,5 +911,78 @@ mod tests {
             before.energy(),
             biology.energy()
         );
+    }
+
+    #[test]
+    fn successful_foraging_is_remembered_and_biases_the_signal_once_the_individual_moves_away() {
+        // The full wiring chain this task closes: apply_tick_biology's
+        // real `consumed` return value feeds spatial_memory.remember(),
+        // and spatial_memory_signal() (fed into every real Observation
+        // via `sense()`) then points back to that location from
+        // elsewhere in the region — not just the two pieces tested in
+        // isolation above and in `crates/memory`'s own test suite.
+        let region_id = RegionId::new(0);
+        let map = generate_region(50, region_id);
+        let (mut food, patch_position) = grid_with_a_guaranteed_patch(&map, 50);
+
+        let mut biology = BiologicalState::founder(Sex::Female);
+        biology.adjust_hunger(0.5).unwrap();
+        let mut spatial_memory = memory::SpatialMemory::new(memory::SpatialMemoryConfig::default());
+
+        // Nothing remembered yet — no bias before any foraging happens.
+        assert_eq!(
+            spatial_memory_signal(LocalPosition { x: 0, y: 0 }, &spatial_memory),
+            None
+        );
+
+        let consumed = apply_tick_biology(
+            &mut biology,
+            100_000.0,
+            motor::ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            patch_position,
+            &mut food,
+            &MetabolicConfig::default(),
+        );
+        assert!(consumed > 0.0, "the guaranteed patch must yield food");
+        spatial_memory.remember(
+            (patch_position.x as i32, patch_position.y as i32),
+            consumed,
+            0,
+        );
+
+        // Move away, then check the signal points back to the patch —
+        // the real "return to a previously beneficial location" bias.
+        let elsewhere = LocalPosition {
+            x: (patch_position.x + 5) % REGION_SIZE,
+            y: (patch_position.y + 5) % REGION_SIZE,
+        };
+        let (dx, dy, salience) = spatial_memory_signal(elsewhere, &spatial_memory)
+            .expect("the patch must now be remembered");
+        assert!(
+            salience > 0.0,
+            "salience must reflect the real consumed amount"
+        );
+        // Direction must point from `elsewhere` back toward the patch,
+        // not an arbitrary vector — same sign as the true displacement
+        // on each axis (zero displacement on an axis allows either
+        // sign/zero, since the unit vector still has to normalize).
+        let true_dx = patch_position.x as i32 - elsewhere.x as i32;
+        let true_dy = patch_position.y as i32 - elsewhere.y as i32;
+        if true_dx != 0 {
+            assert_eq!(
+                dx.signum(),
+                true_dx.signum() as f32,
+                "dx must point back toward the patch, not away from it"
+            );
+        }
+        if true_dy != 0 {
+            assert_eq!(
+                dy.signum(),
+                true_dy.signum() as f32,
+                "dy must point back toward the patch, not away from it"
+            );
+        }
     }
 }
