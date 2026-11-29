@@ -308,6 +308,30 @@ and the ESP32 cross-compile all clean. **Human sign-off still
 pending** — this is the MVP completion
 gate, left for the user.
 
+**Update, 2026-11-29 — re-run under real hunter-gatherer foraging:**
+the result above was measured under the same shared-per-region-pool
+confound later root-caused and fixed (see
+`docs/experiments/learning-signal-diagnosis.md`
+for full history). `ecology::ForagingGrid` (terrain-aware per-tile food
+patches, real energy restoration on `Ingest`) is now wired into
+`checkpoint_b3_brain_loop.rs` and this crate's `run_and_measure`.
+Re-run at the same `DEFAULT_TICKS`/seeds: founder survival rate is now
+**statistically indistinguishable** between conditions (random
+32.2% ± 7.2%, tabular 34.3% ± 9.9%, Welch's t = 0.40 — no clear
+separation), a dramatic change from the old 100%/8.2% confounded
+result. A narrower, secondary effect persists: tabular's average
+lifespan among those who died is measurably lower (638.2 vs. 686.6
+ticks, t = -5.20) — a specific, smaller claim than "performs worse,"
+not swept into either "no difference" or a blanket negative verdict.
+Also found and fixed while re-running this: the report generator had a
+**hardcoded verdict paragraph** that asserted "tabular SARSA is
+performing measurably worse" regardless of what the real statistics
+said — it would have kept asserting that false claim against the new
+numbers if not caught. Replaced with `render_verdict`, a pure function
+deriving the verdict from the actual computed t-statistics, with 5 unit
+tests pinning its branching (null result / survival-significant /
+lifespan-only-significant), committed separately from the data re-run.
+
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |
