@@ -516,3 +516,98 @@ async fn individual_detail_returns_real_data_and_404s_for_an_unknown_individual_
     let bytes_after = std::fs::read(&checkpoint_path).unwrap();
     assert_eq!(bytes_before, bytes_after);
 }
+
+#[tokio::test]
+async fn cognitive_summary_reports_real_learned_state_from_a_genuinely_trained_brain() {
+    if std::env::var("GENESIS_OBSERVABILITY_INTEGRATION").as_deref() != Ok("1") {
+        eprintln!(
+            "skipping: set GENESIS_OBSERVABILITY_INTEGRATION=1 after `make observability-up`"
+        );
+        return;
+    }
+    use brain_api::Brain;
+    use identifiers::{CheckpointId, IndividualId, RegionId, WorldId};
+
+    let (base_url, _config, world_id, checkpoint_dir) = start_test_server().await;
+
+    let region_id = 5u64;
+    let tick = 101u64;
+    let region_dir = checkpoint_dir
+        .path()
+        .join(format!("world-{world_id}"))
+        .join(format!("region-{region_id}"));
+    std::fs::create_dir_all(&region_dir).unwrap();
+    let checkpoint_path = region_dir.join(format!("tick-{tick}.bin"));
+
+    // A genuinely trained brain, not an untrained default — this is the
+    // whole point: the endpoint must report real learned values, not
+    // just successfully decode an empty Q-table.
+    let mut brain = brain_tabular::TabularBrain::new(0, Default::default());
+    let observation = senses::Observation::zeroed();
+    brain.learn(&brain_api::Experience {
+        observation,
+        action: motor::ActionIntent {
+            kind: brain_api::ALL_ACTIONS[0],
+        },
+        reward: 7.5,
+        next_observation: observation,
+        next_action: None,
+        terminal: true,
+    });
+
+    let individual = persistence::IndividualRecord {
+        id: IndividualId::new(1),
+        region: RegionId::new(region_id),
+        traits: biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 10_000.0, 0.5),
+        biology: biology::BiologicalState::founder(biology::Sex::Female),
+        genealogy: None,
+        brain: brain.snapshot(),
+        associative_memory: memory::AssociativeMemory::new(Default::default()),
+        spatial_memory: memory::SpatialMemory::new(Default::default()),
+    };
+    let checkpoint = persistence::Checkpoint::new_with_population(
+        CheckpointId::new(44),
+        WorldId::new(world_id),
+        tick,
+        vec![7, 8, 9],
+        vec![individual],
+    );
+    let bytes_before = checkpoint.to_bytes();
+    std::fs::write(&checkpoint_path, &bytes_before).unwrap();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!(
+            "{base_url}/worlds/{world_id}/replay/{region_id}/{tick}/individuals/1/cognitive"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["architecture"], "Tabular");
+    // Real learned state, not a placeholder: at least one entry, and a
+    // nonzero magnitude for the action actually trained above.
+    assert!(body["learned_entries"].as_u64().unwrap() > 0);
+    let per_action = body["per_action"].as_array().unwrap();
+    assert!(!per_action.is_empty());
+    assert!(per_action
+        .iter()
+        .any(|a| a["max_abs"].as_f64().unwrap() > 0.0));
+
+    // Negative case: an unknown individual is a clean 404.
+    let missing = http
+        .get(format!(
+            "{base_url}/worlds/{world_id}/replay/{region_id}/{tick}/individuals/999/cognitive"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    // Reading the cognitive summary must not have touched the
+    // checkpoint file on disk at all — same non-mutation discipline as
+    // every other replay endpoint.
+    let bytes_after = std::fs::read(&checkpoint_path).unwrap();
+    assert_eq!(bytes_before, bytes_after);
+}
