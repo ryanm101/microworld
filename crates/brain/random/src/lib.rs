@@ -78,6 +78,7 @@ mod tests {
             [0.0; senses::VISUAL_LEN],
             [0.0; senses::AUDITORY_LEN],
             [0.0; senses::TACTILE_LEN],
+            [0.0; senses::SMELL_LEN],
         );
         for _ in 0..50 {
             assert_eq!(brain_a.decide(&obs_a).kind, brain_b.decide(&obs_b).kind);

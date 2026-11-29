@@ -189,6 +189,12 @@ fn random_signature(rng_state: &mut u64) -> [f32; SIGNATURE_DIM] {
     out
 }
 
+/// Smell is shorter-range than sight: only a signal within this
+/// fraction of the forage-sensing range is close enough to register
+/// in the smell channel too, even though the same single grid query
+/// serves both.
+const SMELL_RANGE_FRACTION: f32 = 0.25;
+
 fn build_observation(
     biology: &biology::BiologicalState,
     forage_signal: Option<ForageSignal>,
@@ -200,17 +206,29 @@ fn build_observation(
     internal[2] = biology.thirst();
     internal[3] = biology.energy();
     let mut visual = [0.0; senses::VISUAL_LEN];
+    let mut smell = [0.0; senses::SMELL_LEN];
     if let Some(signal) = forage_signal {
         visual[0] = signal.direction_x;
         visual[1] = signal.direction_y;
         visual[2] = signal.distance_fraction;
         visual[3] = signal.abundance_fraction;
+        if signal.distance_fraction <= SMELL_RANGE_FRACTION {
+            smell[0] = signal.direction_x;
+            smell[1] = signal.direction_y;
+            smell[2] = signal.abundance_fraction;
+        }
     }
     let mut auditory = [0.0; senses::AUDITORY_LEN];
     if let Some(sig) = auditory_signature {
         auditory[0..SIGNATURE_DIM].copy_from_slice(&sig);
     }
-    Observation::new(internal, visual, auditory, [0.0; senses::TACTILE_LEN])
+    Observation::new(
+        internal,
+        visual,
+        auditory,
+        [0.0; senses::TACTILE_LEN],
+        smell,
+    )
 }
 
 /// Runs one (seed, condition) communication experiment and measures

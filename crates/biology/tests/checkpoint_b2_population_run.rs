@@ -72,6 +72,7 @@ fn twenty_founders_per_region_sense_and_act_for_many_ticks_without_panicking() {
                     [0.0; senses::VISUAL_LEN],
                     [0.0; senses::AUDITORY_LEN],
                     [0.0; senses::TACTILE_LEN],
+                    [0.0; senses::SMELL_LEN],
                 );
                 assert!(observation.is_compatible_encoding());
 

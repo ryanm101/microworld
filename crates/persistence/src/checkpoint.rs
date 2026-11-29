@@ -413,6 +413,7 @@ mod tests {
                 [0.0; senses::VISUAL_LEN],
                 [0.0; senses::AUDITORY_LEN],
                 [0.0; senses::TACTILE_LEN],
+                [0.0; senses::SMELL_LEN],
             );
             brain.learn(&brain_api::Experience {
                 observation: obs,
@@ -496,6 +497,7 @@ mod tests {
                 [0.0; senses::VISUAL_LEN],
                 [0.0; senses::AUDITORY_LEN],
                 [0.0; senses::TACTILE_LEN],
+                [0.0; senses::SMELL_LEN],
             );
             assert_eq!(
                 restored_brain.q_value(&obs, action),

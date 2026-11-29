@@ -11,13 +11,19 @@
 
 /// Bump this whenever the encoding's meaning or layout changes, so a
 /// brain trained against one version is never silently fed another.
-pub const ENCODING_VERSION: u16 = 1;
+pub const ENCODING_VERSION: u16 = 2;
 
 pub const INTERNAL_LEN: usize = 8;
-pub const VISUAL_LEN: usize = 32;
+/// Reduced from 32 to 28 when `smell` was added, to keep the total
+/// sensory budget at the spec'd 64 values rather than growing it.
+pub const VISUAL_LEN: usize = 28;
 pub const AUDITORY_LEN: usize = 16;
 pub const TACTILE_LEN: usize = 8;
-pub const TOTAL_LEN: usize = INTERNAL_LEN + VISUAL_LEN + AUDITORY_LEN + TACTILE_LEN;
+/// Near-range chemical-signature detection — shorter range than
+/// vision, non-semantic (no "food_nearby" shortcut) like every other
+/// channel here. See `docs/mechanics/senses.md`.
+pub const SMELL_LEN: usize = 4;
+pub const TOTAL_LEN: usize = INTERNAL_LEN + VISUAL_LEN + AUDITORY_LEN + TACTILE_LEN + SMELL_LEN;
 
 /// All values are normalized to -1.0..=1.0 (direction/sign carries
 /// meaning — e.g. relative bearing — so this isn't 0.0..=1.0).
@@ -28,6 +34,7 @@ pub struct Observation {
     visual: [f32; VISUAL_LEN],
     auditory: [f32; AUDITORY_LEN],
     tactile: [f32; TACTILE_LEN],
+    smell: [f32; SMELL_LEN],
 }
 
 fn clamp_array<const N: usize>(values: [f32; N]) -> [f32; N] {
@@ -40,6 +47,7 @@ impl Observation {
         visual: [f32; VISUAL_LEN],
         auditory: [f32; AUDITORY_LEN],
         tactile: [f32; TACTILE_LEN],
+        smell: [f32; SMELL_LEN],
     ) -> Self {
         Self {
             encoding_version: ENCODING_VERSION,
@@ -47,6 +55,7 @@ impl Observation {
             visual: clamp_array(visual),
             auditory: clamp_array(auditory),
             tactile: clamp_array(tactile),
+            smell: clamp_array(smell),
         }
     }
 
@@ -56,6 +65,7 @@ impl Observation {
             [0.0; VISUAL_LEN],
             [0.0; AUDITORY_LEN],
             [0.0; TACTILE_LEN],
+            [0.0; SMELL_LEN],
         )
     }
 
@@ -83,6 +93,10 @@ impl Observation {
         &self.tactile
     }
 
+    pub fn smell(&self) -> &[f32; SMELL_LEN] {
+        &self.smell
+    }
+
     /// Every value across all four channels, in a fixed order. Used by
     /// the structural "this is exactly N floats, nothing else" test, and
     /// by any brain implementation that just wants one flat input slice.
@@ -92,6 +106,7 @@ impl Observation {
             .chain(self.visual.iter())
             .chain(self.auditory.iter())
             .chain(self.tactile.iter())
+            .chain(self.smell.iter())
             .copied()
     }
 }
@@ -129,9 +144,36 @@ mod tests {
             [0.0; VISUAL_LEN],
             [0.0; AUDITORY_LEN],
             [0.0; TACTILE_LEN],
+            [0.0; SMELL_LEN],
         );
         assert_eq!(obs.internal()[0], 1.0);
         assert_eq!(obs.internal()[1], -1.0);
+    }
+
+    #[test]
+    fn smell_values_are_clamped_the_same_as_every_other_channel() {
+        let mut smell = [0.0; SMELL_LEN];
+        smell[0] = 50.0;
+        smell[1] = -50.0;
+        let obs = Observation::new(
+            [0.0; INTERNAL_LEN],
+            [0.0; VISUAL_LEN],
+            [0.0; AUDITORY_LEN],
+            [0.0; TACTILE_LEN],
+            smell,
+        );
+        assert_eq!(obs.smell()[0], 1.0);
+        assert_eq!(obs.smell()[1], -1.0);
+    }
+
+    #[test]
+    fn smell_carries_no_semantic_shortcut_only_raw_normalized_values() {
+        // Structural, not just a design intention: the type of `smell`
+        // is `[f32; SMELL_LEN]`, same as every other channel — there is
+        // no way to construct a `food_nearby: bool`-style field here.
+        let obs = Observation::zeroed();
+        let smell: &[f32; SMELL_LEN] = obs.smell();
+        assert!(smell.iter().all(|v| (-1.0..=1.0).contains(v)));
     }
 
     #[test]

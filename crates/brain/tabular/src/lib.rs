@@ -279,6 +279,7 @@ mod tests {
             [0.0; senses::VISUAL_LEN],
             [0.0; senses::AUDITORY_LEN],
             [0.0; senses::TACTILE_LEN],
+            [0.0; senses::SMELL_LEN],
         )
     }
 
@@ -704,6 +705,7 @@ mod tests {
                     [0.0; senses::VISUAL_LEN],
                     [0.0; senses::AUDITORY_LEN],
                     [0.0; senses::TACTILE_LEN],
+                    [0.0; senses::SMELL_LEN],
                 )
             })
             .collect();

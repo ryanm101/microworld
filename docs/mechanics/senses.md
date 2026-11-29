@@ -5,31 +5,42 @@ as it exists today.
 
 ## What's actually implemented
 
-`Observation` is exactly four fixed-length `f32` arrays, nothing else:
+`Observation` is exactly five fixed-length `f32` arrays, nothing else:
 
 | Channel     | Length | Constant        |
 |-------------|--------|------------------|
 | `internal`  | 8      | `INTERNAL_LEN`   |
-| `visual`    | 32     | `VISUAL_LEN`     |
+| `visual`    | 28     | `VISUAL_LEN`     |
 | `auditory`  | 16     | `AUDITORY_LEN`   |
 | `tactile`   | 8      | `TACTILE_LEN`    |
+| `smell`     | 4      | `SMELL_LEN`      |
 
 Total: 64 (`TOTAL_LEN`), matching SPEC-survival-learning.md's proposed
-budget. Every value is clamped to `-1.0..=1.0` on construction
-(`Observation::new`) — negative values are meaningful (e.g. relative
-bearing), so this is not a `0.0..=1.0` range like most of `biology`'s
-fields.
+budget — `VISUAL_LEN` was reduced from 32 to 28 when `smell` was added,
+to keep the total at 64 rather than growing the budget. Every value is
+clamped to `-1.0..=1.0` on construction (`Observation::new`) — negative
+values are meaningful (e.g. relative bearing), so this is not a
+`0.0..=1.0` range like most of `biology`'s fields.
 
 `Observation` carries an `encoding_version: u16` field
-(`ENCODING_VERSION`, currently `1`), checked via
+(`ENCODING_VERSION`, currently `2` — bumped from `1` when `smell` was
+added, since the channel layout changed), checked via
 `is_compatible_encoding()`. There is no field anywhere capable of
 holding a semantic shortcut (`food_nearby: bool`, `enemy_detected: bool`,
 etc.) — every field is `f32` or `[f32; N]`, by construction.
 
-`all_values()` returns every one of the 64 floats, in channel order, as
-a flat iterator — useful for a brain implementation that just wants one
-input slice, and used by this crate's own tests to assert the "exactly
-64 values" structural guarantee.
+`all_values()` returns every one of the 64 floats, in channel order
+(internal, visual, auditory, tactile, smell), as a flat iterator —
+useful for a brain implementation that just wants one input slice, and
+used by this crate's own tests to assert the "exactly 64 values"
+structural guarantee.
+
+`smell` is near-range chemical-signature detection, distinct from
+`visual` mainly in that its real callers (see below) only populate it
+when a sensed source is closer than a shorter threshold than vision
+uses — it is not occlusion-aware (this project's geography has no
+line-of-sight-blocking model yet to make "can smell through a hill but
+not see it" a meaningful distinction), just shorter-range.
 
 ## Configuration
 
@@ -65,14 +76,19 @@ different scheme" detection. No trait candidate here.
 
 ## Example consumer: encoding a foraging signal into `visual`
 
-This crate itself stays a pure data container — populating `visual[]`
-is always the calling tick loop's job (see `crates/communication`'s
-signal propagation for the same pattern). `applications/experiment-
-runner`'s cognitive-evolution experiment is the current reference
-example for real hunter-gatherer foraging: it calls
-`ecology::ForagingGrid::nearest_within(x, y, range)` and, if it returns
-a signal, writes `direction_x`/`direction_y`/`distance_fraction`/
-`abundance_fraction` into `visual[0..4]` — never a semantic
-`food_nearby: bool`, just the same kind of relative-direction/distance
-values every other sense in this project uses. See
+This crate itself stays a pure data container — populating `visual[]`/
+`smell[]` is always the calling tick loop's job (see
+`crates/communication`'s signal propagation for the same pattern).
+Every tick loop in this project (`checkpoint_b3_brain_loop.rs`, B5.2's
+`population.rs`, and every `experiment-runner` experiment) calls
+`ecology::ForagingGrid::nearest_within(x, y, range)` once and, if it
+returns a signal, writes `direction_x`/`direction_y`/
+`distance_fraction`/`abundance_fraction` into `visual[0..4]` — never a
+semantic `food_nearby: bool`, just the same kind of relative-direction/
+distance values every other sense in this project uses. The *same*
+signal, if its `distance_fraction` is within a shorter
+`SMELL_RANGE_FRACTION` (currently `0.25`, defined per-caller — not a
+constant in this crate) of the sensing range, also populates
+`smell[0..3]` (direction_x/direction_y/abundance) — one grid query
+serves both channels, rather than querying twice at two ranges. See
 `docs/mechanics/ecology.md`'s "Terrain-aware foraging" section.

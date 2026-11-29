@@ -318,7 +318,8 @@ mod tests {
         let visual = [value; senses::VISUAL_LEN];
         let auditory = [value; senses::AUDITORY_LEN];
         let tactile = [value; senses::TACTILE_LEN];
-        Observation::new(internal, visual, auditory, tactile)
+        let smell = [value; senses::SMELL_LEN];
+        Observation::new(internal, visual, auditory, tactile, smell)
     }
 
     fn zero_init_config(hidden_size: usize, learning_rate: f32) -> FeedForwardConfig {

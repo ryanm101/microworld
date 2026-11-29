@@ -79,6 +79,11 @@ fn apply_tick(
     }
 }
 
+/// Smell is shorter-range than sight: only a signal within this
+/// fraction of the forage-sensing range is close enough to register
+/// in the smell channel too.
+const SMELL_RANGE_FRACTION: f32 = 0.25;
+
 fn sense(biology: &BiologicalState, forage_signal: Option<ForageSignal>) -> Observation {
     let mut internal = [0.0; senses::INTERNAL_LEN];
     internal[0] = biology.health();
@@ -86,6 +91,7 @@ fn sense(biology: &BiologicalState, forage_signal: Option<ForageSignal>) -> Obse
     internal[2] = biology.thirst();
     internal[3] = biology.energy();
     let mut visual = [0.0; senses::VISUAL_LEN];
+    let mut smell = [0.0; senses::SMELL_LEN];
     // Relative direction/distance/abundance of the nearest sensed food
     // patch — never a semantic "food_nearby: bool" shortcut, and
     // `None` (all zeros) if nothing is within sensing range.
@@ -94,12 +100,18 @@ fn sense(biology: &BiologicalState, forage_signal: Option<ForageSignal>) -> Obse
         visual[1] = signal.direction_y;
         visual[2] = signal.distance_fraction;
         visual[3] = signal.abundance_fraction;
+        if signal.distance_fraction <= SMELL_RANGE_FRACTION {
+            smell[0] = signal.direction_x;
+            smell[1] = signal.direction_y;
+            smell[2] = signal.abundance_fraction;
+        }
     }
     Observation::new(
         internal,
         visual,
         [0.0; senses::AUDITORY_LEN],
         [0.0; senses::TACTILE_LEN],
+        smell,
     )
 }
 
