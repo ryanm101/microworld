@@ -344,9 +344,42 @@ vs. random, than tabular's own t=-2.57). Confirmed real learning occurs
 still doesn't translate into net survival benefit. No fix was
 implemented — the diagnosis didn't converge on one confirmed cause, and
 this project's standing discipline is against tuning hyperparameters
-speculatively. Two leads named for follow-up, neither attempted: net
-movement/energy cost accounting between conditions, and the
-already-known lack of cross-generation learning transfer.
+speculatively. Two leads named for follow-up: net movement/energy cost
+accounting between conditions, and the already-known lack of
+cross-generation learning transfer.
+
+**Update, 2026-11-29 — both named leads tested, both ruled out (still
+inconclusive, still no fix applied):** (1) movement/energy cost — ruled
+out by reading `apply_tick_biology` directly: every action (`Move`,
+`Rest`, `NoOp`, everything) pays the identical flat
+`METABOLIC_ENERGY_PER_TICK` drain; there is no movement-specific energy
+cost anywhere in `crates/biology`, so tabular's much higher movement
+rate (51% of ticks vs. random's ~14%) cannot be costing it extra energy
+relative to random — the premise was false. (2) time spent inside the
+binary starvation/exhaustion damage-threshold zone — tested with a real
+5-seed measurement (new diagnostic test
+`diagnostic_danger_zone_time_random_vs_tabular`,
+`applications/experiment-runner/src/lib.rs`): random spends 12.33% of
+ticks in the danger zone (86.36 total health damage across the
+population); tabular spends 12.65% (87.68 total damage) —
+statistically indistinguishable despite the very different movement/
+foraging behavior. Ruled out.
+
+**Net status after three full diagnostic rounds:** real learning is
+confirmed (9x better `Ingest` success), state-space sparsity is ruled
+out, a function-approximating architecture doing worse is confirmed
+(not just unexplained), movement-energy-cost is ruled out, and
+danger-zone time is ruled out. None of the four most obvious mechanical
+explanations hold up under real measurement. The actual cause of why
+better foraging skill doesn't convert to better survival remains
+genuinely open. The one lead never tested: cross-generation learning
+transfer (every individual currently learns from scratch with a blank
+Q-table over only ~700-900 ticks of life) — a different class of
+hypothesis (a structural limit on how much any individual can learn in
+one lifetime, not a bug in the reward/environment model) that would
+need a different kind of experiment (e.g. comparing single-lifetime
+learning against a brain seeded with another's already-trained
+Q-table) rather than another single-run diagnostic.
 
 ## Risks and Mitigations
 
