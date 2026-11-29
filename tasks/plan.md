@@ -332,6 +332,22 @@ deriving the verdict from the actual computed t-statistics, with 5 unit
 tests pinning its branching (null result / survival-significant /
 lifespan-only-significant), committed separately from the data re-run.
 
+**Update, 2026-11-29 — learning-signal diagnosis (inconclusive, no fix
+applied):** investigated why tabular SARSA still doesn't beat random
+even with the foraging confound gone, per explicit user direction. Full
+detail in `docs/experiments/learning-signal-diagnosis.md`. Ruled out:
+pure state-space sparsity (29.8% of decisions revisit an already-seen
+state — not near-zero) and "a function-approximating architecture would
+obviously fix it" (`LinearBrain` performs *worse* than tabular, t=-6.27
+vs. random, than tabular's own t=-2.57). Confirmed real learning occurs
+(tabular's `Ingest` success rate is 9x random's, 0.093 vs. 0.010) that
+still doesn't translate into net survival benefit. No fix was
+implemented — the diagnosis didn't converge on one confirmed cause, and
+this project's standing discipline is against tuning hyperparameters
+speculatively. Two leads named for follow-up, neither attempted: net
+movement/energy cost accounting between conditions, and the
+already-known lack of cross-generation learning transfer.
+
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |
