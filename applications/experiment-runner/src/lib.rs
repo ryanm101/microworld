@@ -33,23 +33,22 @@ use std::collections::HashMap;
 /// (6 regions, same as the 6-container infrastructure layout).
 pub const DEFAULT_REGION_COUNT: u64 = 6;
 pub const DEFAULT_FOUNDERS_PER_REGION: u32 = 20;
-/// Calibrated, not copied from B5.2's scale. With real starvation
-/// consequences wired in (see `biology::metabolism`), a calibration
-/// sweep (seeds 100-104, 900-1100 ticks) found: founder survival holds
-/// at a stable plateau through ~1040 ticks (random: 100%; tabular:
-/// 2-14% — already a real, non-saturated signal), then the shared
-/// per-region food pool permanently collapses to zero between tick
-/// 1040 and 1060 (logistic regeneration can't recover once consumption
-/// has driven quantity low enough — a genuine ecological-collapse
-/// dynamic per SPEC-survival-learning.md §17.2, not a bug), after which
-/// *every* individual of both brain types starves within ~20 ticks —
-/// a floor effect (0% for both) for any window past ~1060. 1,000 was
-/// chosen as a round number comfortably inside the stable plateau,
-/// not at its edge. This is NOT long enough for any pregnancy to reach
-/// `FertilityConfig::default().gestation_ticks` (2,000) — reproductive
-/// success is expected to read 0 for both brains at this tick count;
-/// that's an honest limitation of this window, reported as such, not
-/// hidden.
+/// Calibrated, not copied from B5.2's scale. This originally described
+/// a calibration sweep against the old single-shared-per-region food
+/// pool, which had a real ecological-collapse cliff (logistic
+/// regeneration permanently failing once region-wide consumption drove
+/// quantity low enough) around tick ~1040-1060. That mechanic is gone —
+/// food is now real per-tile `ecology::ForagingGrid` patches (see
+/// `docs/experiments/learning-signal-diagnosis.md`),
+/// each regenerating independently, so a single region-wide collapse
+/// point no longer applies. Re-verified at 1,000 ticks after the fix:
+/// both conditions land in a real, non-saturated 25.8%-45.8% survival
+/// range (no floor, no ceiling) — still a sound window, kept at 1,000
+/// rather than re-tuned for its own sake. This is NOT long enough for
+/// any pregnancy to reach `FertilityConfig::default().gestation_ticks`
+/// (2,000) — reproductive success is expected to read 0 for both
+/// brains at this tick count; that's an honest limitation of this
+/// window, reported as such, not hidden.
 pub const DEFAULT_TICKS: u32 = 1_000;
 /// How many distinct world seeds to run per brain type by default.
 /// Five is deliberately modest — see `docs/experiments/
