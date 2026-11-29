@@ -23,11 +23,11 @@ use experiment_runner::communication_influence_experiment::{
     collect_influence_samples, InfluenceMetrics, SignalCondition as InfluenceCondition,
     DEFAULT_POPULATION as INFLUENCE_DEFAULT_POPULATION, DEFAULT_TICKS as INFLUENCE_DEFAULT_TICKS,
 };
-use experiment_runner::scarcity_experiment;
 use experiment_runner::culture_experiment::{
     run_culture_experiment, CultureRunMetrics, DEFAULT_POPULATION as CULTURE_DEFAULT_POPULATION,
     DEFAULT_TICKS as CULTURE_DEFAULT_TICKS,
 };
+use experiment_runner::scarcity_experiment;
 use experiment_runner::{
     mean, run_and_measure, sample_std_dev, welch_t_statistic, BrainKind, RunMetrics,
     DEFAULT_FOUNDERS_PER_REGION, DEFAULT_REGION_COUNT, DEFAULT_SEED_BASE, DEFAULT_SEED_COUNT,
@@ -1215,7 +1215,11 @@ fn print_culture_metrics(metrics: &CultureRunMetrics) {
     for s in &metrics.snapshots {
         println!(
             "    tick={} pop={} with_association={} generations_alive={:?}..={:?}",
-            s.tick, s.population, s.with_association, s.min_generation_alive, s.max_generation_alive
+            s.tick,
+            s.population,
+            s.with_association,
+            s.min_generation_alive,
+            s.max_generation_alive
         );
     }
 }

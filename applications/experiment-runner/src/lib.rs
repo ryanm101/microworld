@@ -14,9 +14,9 @@ pub mod cognitive_evolution_experiment;
 pub mod communication_experiment;
 pub mod communication_influence_experiment;
 pub mod cooperation_experiment;
-pub mod technology_experiment;
-pub mod scarcity_experiment;
 pub mod culture_experiment;
+pub mod scarcity_experiment;
+pub mod technology_experiment;
 
 use biology::{
     apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,

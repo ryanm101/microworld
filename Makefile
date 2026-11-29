@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution experiment-scarcity observability-up observability-down observability-integration-test
+.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution experiment-scarcity experiment-culture observability-up observability-down observability-integration-test
 
 build: build-linux build-esp32
 
@@ -93,6 +93,16 @@ experiment-communication-influence:
 # per-seed spot check.
 experiment-scarcity:
 	cargo run -p experiment-runner --release -- --scarcity
+
+# Culture: does a learned sound->outcome association persist in the
+# living population after every generation-0 founder dies (master
+# acceptance criterion "learned behaviour persists across generations",
+# NOT genetic inheritance). `make experiment-culture` (no SEED): full
+# 5-seed run, writes docs/experiments/culture-persistence.md. `make
+# experiment-culture SEED=<n>`: quick single-seed spot check printed to
+# stdout only, doesn't touch the report file.
+experiment-culture:
+	cargo run -p experiment-runner --bin experiment-runner --release -- --culture $(if $(SEED),--seed $(SEED))
 
 # Web-observatory (SPEC-web-observatory.md) support infra: real Mosquitto
 # + Postgres via Podman, independent of the simulation cluster (cluster-up/
