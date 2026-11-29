@@ -127,6 +127,75 @@ fn fmt_metric_row(name: &str, random: &[f64], tabular: &[f64]) -> String {
     )
 }
 
+/// Builds the comparison report's honest verdict paragraph purely from
+/// the two computed Welch's t-statistics — never a hardcoded
+/// conclusion. A previous version of this logic hardcoded "tabular
+/// SARSA is performing measurably worse" regardless of what these
+/// statistics actually said, which silently went stale (and actively
+/// wrong) once the environment changed. Extracted into its own pure
+/// function specifically so this branching can be unit-tested per this
+/// project's TDD standard, rather than only exercised by a full,
+/// slow, file-writing population run.
+///
+/// `survival_t`/`lifespan_t` follow `welch_t_statistic(tabular, random)`'s
+/// convention: positive means tabular's mean is higher than random's.
+/// `|t| > 2.0` is treated as "suggestive" (roughly a 95%-ish threshold
+/// for small samples), matching the rest of this report's language.
+fn render_verdict(survival_t: Option<f64>, lifespan_t: Option<f64>) -> String {
+    let survival_suggestive = survival_t.map(|t| t.abs() > 2.0).unwrap_or(false);
+    let lifespan_suggestive = lifespan_t.map(|t| t.abs() > 2.0).unwrap_or(false);
+    let direction = |t: f64| if t > 0.0 { "higher" } else { "lower" };
+
+    if !survival_suggestive && !lifespan_suggestive {
+        "**Honest reading: this run shows no clear evidence that tabular SARSA outperforms or \
+         underperforms the random-action control.** Neither founder survival rate nor average \
+         lifespan separates the two conditions at this scale/seed count. Per \
+         SPEC-survival-learning.md Success Criterion 5, a null result is reported as such, not \
+         reframed as either a success or a failure of learning. This does not mean learning and \
+         random action are provably equivalent — only that this run's five seeds don't show a \
+         detectable difference; more seeds, a longer window, or a different discretisation/\
+         exploration-rate configuration could still reveal one."
+            .to_string()
+    } else if survival_suggestive {
+        format!(
+            "**Honest reading: tabular SARSA's founder survival rate is measurably {} than the \
+             random-action control's in this run** (Welch's t = {:.2}). Per \
+             SPEC-survival-learning.md Success Criterion 5, this is reported exactly as found — \
+             positive or negative — rather than reframed. Plausible contributing factors, not \
+             individually ruled out by this run: the state-discretisation scheme's granularity, \
+             the exploration rate's decay schedule, and how many ticks SARSA's on-policy update \
+             needs to recover from an unlucky early trajectory. A follow-up varying these one at \
+             a time would be the next step to distinguish them — not attempted here, which is \
+             scoped to running and honestly reporting the comparison, not re-tuning the learning \
+             algorithm.",
+            direction(survival_t.unwrap()),
+            survival_t.unwrap(),
+        )
+    } else {
+        // Survival rate itself shows no clear separation, but the
+        // *lifespan* of those who did die does — a narrower, secondary
+        // effect worth naming precisely rather than folding into either
+        // "no difference" or a blanket "worse."
+        format!(
+            "**Honest reading: founder survival rate shows no clear separation between the two \
+             conditions, but average lifespan among individuals who died does** (survival \
+             Welch's t = {}, lifespan Welch's t = {:.2}, tabular {} than random). This is a \
+             narrower, secondary finding, not a verdict on overall fitness — a brain that dies \
+             sooner on average but at a similar overall rate is a different (and more specific) \
+             claim than \"performs worse.\" Plausible contributing factors, not individually \
+             ruled out by this run: the state-discretisation scheme's granularity and the \
+             exploration rate's decay schedule. A follow-up varying these one at a time would be \
+             the next step — not attempted here, which is scoped to running and honestly \
+             reporting the comparison, not re-tuning the learning algorithm.",
+            survival_t
+                .map(|t| format!("{t:.2}"))
+                .unwrap_or_else(|| "undefined".to_string()),
+            lifespan_t.unwrap(),
+            direction(lifespan_t.unwrap()),
+        )
+    }
+}
+
 fn write_report(
     seeds: &[u64],
     random: &BrainSamples,
@@ -344,28 +413,7 @@ fn write_report(
     )
     .unwrap();
     writeln!(out).unwrap();
-    writeln!(
-        out,
-        "**Honest reading: tabular SARSA is currently performing measurably *worse* than the \
-         random-action control, not better.** Per SPEC-survival-learning.md Success Criterion \
-         5, this is reported as a genuine, negative outcome rather than reframed as a positive \
-         one. Plausible causes, not individually ruled out by this run: (1) the state-\
-         discretisation scheme may collapse hunger-relevant states together with states where \
-         `Ingest` isn't the best choice, so the Q-table can't tell them apart; (2) the default \
-         exploration rate may decay/stay too low for the agent to keep rediscovering that \
-         eating matters once an early, possibly-unlucky experience makes `Ingest` look \
-         unrewarding; (3) a uniformly-random policy never commits to *not* eating, which is a \
-         hard baseline to beat if SARSA's early policy converges away from `Ingest` before \
-         enough exploration corrects it; (4) the single shared, regenerating per-region food \
-         pool (rather than individually-foraged resources) may make the environment's dynamics \
-         different enough from what the reward/state design assumed that learning actively \
-         hurts here. A follow-up varying exploration rate, discretisation granularity, and tick \
-         count one at a time would be the next step to distinguish these — not attempted in \
-         this task, \
-         which is scoped to running and honestly reporting the comparison, not re-tuning the \
-         learning algorithm."
-    )
-    .unwrap();
+    writeln!(out, "{}", render_verdict(survival_t, lifespan_t)).unwrap();
 
     std::fs::create_dir_all("docs/experiments")?;
     std::fs::write("docs/experiments/survival-learning-comparison.md", out)
@@ -1067,4 +1115,80 @@ fn main() {
     .expect("writing docs/experiments/survival-learning-comparison.md should not fail");
 
     println!("\nReport written to docs/experiments/survival-learning-comparison.md");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_verdict_reports_a_null_result_when_neither_statistic_is_suggestive() {
+        let verdict = render_verdict(Some(0.40), Some(-1.5));
+        assert!(
+            verdict.contains("no clear evidence"),
+            "a small |t| on both metrics must be reported as a null result, got: {verdict}"
+        );
+        assert!(
+            !verdict.contains("higher") && !verdict.contains("lower"),
+            "a null result must not state a direction as a finding (describing what wasn't \
+             found, e.g. 'outperforms or underperforms', is fine — asserting 'higher'/'lower' \
+             is not), got: {verdict}"
+        );
+    }
+
+    #[test]
+    fn render_verdict_reports_tabular_worse_when_survival_t_is_strongly_negative() {
+        let verdict = render_verdict(Some(-43.77), Some(-5.0));
+        assert!(
+            verdict.contains("lower"),
+            "a strongly negative survival t must say tabular is lower, got: {verdict}"
+        );
+    }
+
+    #[test]
+    fn render_verdict_reports_tabular_better_when_survival_t_is_strongly_positive() {
+        // Must be handled symmetrically — this logic must not assume
+        // the only possible significant outcome is "worse."
+        let verdict = render_verdict(Some(6.0), Some(1.0));
+        assert!(
+            verdict.contains("higher"),
+            "a strongly positive survival t must say tabular is higher, got: {verdict}"
+        );
+    }
+
+    #[test]
+    fn render_verdict_names_the_lifespan_effect_specifically_when_only_lifespan_is_suggestive() {
+        // This is the exact case the real re-run after the hunter-gatherer
+        // fix produced: survival_t = 0.40 (not suggestive), lifespan_t =
+        // -5.20 (suggestive). Must not be collapsed into either "no
+        // difference" or a blanket "worse."
+        let verdict = render_verdict(Some(0.40), Some(-5.20));
+        assert!(
+            verdict.contains("no clear separation")
+                && verdict.contains("lifespan")
+                && verdict.contains("lower"),
+            "must name the lifespan-specific effect without claiming overall survival \
+             separates, got: {verdict}"
+        );
+    }
+
+    #[test]
+    fn render_verdict_never_mentions_the_shared_food_pool_as_a_live_unconfirmed_cause() {
+        // The old hardcoded text named "the single shared, regenerating
+        // per-region food pool" as an unruled-out cause of tabular
+        // underperforming. That confound is fixed (see
+        // crates/ecology::ForagingGrid) — the verdict must never cite it
+        // as a currently-live, unconfirmed explanation again.
+        for (s, l) in [
+            (Some(-43.77), Some(-5.0)),
+            (Some(0.4), Some(-5.2)),
+            (None, None),
+        ] {
+            let verdict = render_verdict(s, l);
+            assert!(
+                !verdict.to_lowercase().contains("shared"),
+                "verdict must not cite the fixed shared-food-pool confound, got: {verdict}"
+            );
+        }
+    }
 }
