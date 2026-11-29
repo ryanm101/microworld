@@ -216,11 +216,26 @@ Criteria cleanly pass, 2 partial, 1 not satisfied:**
   `genome.architecture`; diversity comes from varied founder assignment
   plus differential reproduction, not architecture-switching mutation —
   a named, honest scope boundary). 4 (energy cost is measured and
-  configurable — demonstrated — but this run's own survival-rate metric
-  saturated at a floor, and the reframed lifespan comparison came back
-  as a genuine null result at 5 seeds, Welch's t = -1.32 — "measured and
-  configurable" is satisfied, "demonstrated to affect survival outcomes"
-  is not, honestly).
+  configurable — demonstrated — but remains a null result even after a
+  real root-cause fix: this experiment originally ran on a single
+  shared, auto-regenerating per-region food pool rather than real
+  spatially-distributed foraging — the world never actually produced
+  food an individual had to find, and `energy` had no restoration path
+  at all. Both are fixed (`ecology::ForagingGrid` — terrain-aware
+  per-tile food placement per SPEC §14.2/§16; `Ingest` at a real patch
+  now restores `energy`, not just `hunger`; see
+  `docs/mechanics/ecology.md`/`biology.md`). Re-running the comparison
+  with real foraging produces a genuinely different distribution —
+  survival rate now shows real variance per seed (3.3%-63.3% control,
+  0%-13.3% natural evolution) instead of floor-saturating at 0% for
+  both — but the natural-evolution condition still does not show a
+  survival/lifespan advantage over fixed tabular (survival Welch's
+  t = -1.30, lifespan t = -0.36; see the regenerated
+  `docs/experiments/cognitive-evolution-comparison.md`). "Measured and
+  configurable" remains satisfied; "demonstrated to affect survival
+  outcomes positively" remains not satisfied — now on much sounder
+  methodological footing, not confounded by a missing foraging/energy
+  loop, so this null result carries more weight than before.).
 - **Not satisfied:** 6 (checkpoint/restore round-trips full brain genome
   + acquired weights) — `crates/persistence::IndividualRecord` has no
   `brain_genome` field; brain *weights* round-trip (Phase B), brain

@@ -124,15 +124,36 @@ review pending before starting C8.
 **Checkpoint C8 (= spec done, honest tally — not all 7 pass):** 4 of 7
 Success Criteria pass cleanly (1, 3, 5), 2 are partial (2 — mutation is
 real but architecture itself never mutates; 4 — cost is measured and
-configurable but the survival-affecting claim came back a genuine null
-at 5 seeds), 1 is not satisfied (6 — brain genome isn't in the
-checkpoint schema yet), 1 is out of this spec's scope to evaluate (7 —
-needs physical ESP32 hardware, belongs to `SPEC-physical-deployment.md`).
-Full detail and reasoning in `tasks/todo-cognitive-evolution.md`'s C8
-section. This is the honest final state of `SPEC-cognitive-evolution.md`
-as a spec — not everything it describes is built, and that's reported
-plainly rather than rounded up, same standard as every other checkpoint
-in this project.
+configurable but the survival-affecting claim remains a genuine null,
+now on sound footing after fixing a real root cause — see below), 1 is
+not satisfied (6 — brain genome isn't in the checkpoint schema yet), 1
+is out of this spec's scope to evaluate (7 — needs physical ESP32
+hardware, belongs to `SPEC-physical-deployment.md`). Full detail and
+reasoning in `tasks/todo-cognitive-evolution.md`'s C8 section. This is
+the honest final state of `SPEC-cognitive-evolution.md` as a spec — not
+everything it describes is built, and that's reported plainly rather
+than rounded up, same standard as every other checkpoint in this
+project.
+
+**Follow-up fix (post-checkpoint):** the original C8 null result was
+confounded by a project-wide gap — every tick loop used one shared,
+auto-regenerating food pool per region instead of real spatially-
+distributed foraging, and `energy` had no restoration mechanic at all
+(only ever drained). Fixed at the root: `ecology::ForagingGrid` places
+real per-tile food patches whose resource *kind* depends on the tile's
+terrain (SPEC §14.2/§16 — sets up, but does not itself validate,
+future cross-region-divergence experiments), and `Ingest` at a real
+patch now restores `energy` in addition to `hunger`. Re-ran C8 with
+this fix wired into the cognitive-evolution experiment specifically
+(the other Phase B tick loops still use the old model — a named,
+separate follow-up, not silently left broken). The re-run shows real
+per-seed variance in survival (3.3%-63.3% control, 0%-13.3% natural
+evolution) instead of the old floor-saturated 0%/0% — the comparison
+itself is now methodologically sound — but natural evolution still
+does not show a survival/lifespan advantage over fixed tabular
+(Welch's t = -1.30 survival, -0.36 lifespan). See
+`docs/experiments/cognitive-evolution-comparison.md` and
+`docs/mechanics/ecology.md`/`biology.md` for full detail.
 
 ## Risks and Mitigations
 
