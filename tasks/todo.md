@@ -962,6 +962,17 @@ or invariant violations; migration round-trips identity/state.
 reproduction}.md` (brief integration notes added)
 **Estimated scope:** M
 
+**Follow-up (2026-11-29):** re-wired from the old shared-per-region
+`ResourcePool` to real hunter-gatherer `ecology::ForagingGrid` — food
+now lives on terrain-dependent tiles, individuals must navigate to it,
+and `Ingest` restores `energy` as well as `hunger` (the previously
+project-wide missing energy-restoration mechanic). All 5 tests still
+pass unchanged; `tabular_sarsa_population_runs_at_full_scale...`
+and `random_control_population_runs_at_full_scale...` now exercise a
+genuine foraging problem instead of an ambient pool. See
+`docs/experiments/learning-signal-diagnosis.md`
+for the full history.
+
 #### Task B5.3: Scientific comparison test — **DONE**
 **Description:** Run matched seeds for random vs. tabular-SARSA brains
 across multiple world seeds; report survival rate, lifespan,
