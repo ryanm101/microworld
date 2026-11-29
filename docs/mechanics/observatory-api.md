@@ -142,3 +142,40 @@ collided when two tests happened to start in the same millisecond
 rows), the same bug *class* already found and fixed for MQTT client
 ids in `telemetry::unique_client_id`. Any new test here needs a
 genuinely unique id, not just "probably unique."
+
+## Cognitive view (W4.2's last remaining gap, closed)
+
+`GET /worlds/:world_id/replay/:region_id/:tick/individuals/:individual_id/cognitive`
+decodes an individual's real learned brain state from the same
+checkpoint `IndividualDetail` already reads, into a
+`brain_api::CognitiveSummary { architecture, learned_entries, per_action }`.
+
+Each brain crate owns its own wire format and provides a `summarize`
+function that decodes it *without* needing the original config (the
+payload's own vector lengths are self-describing — `from_snapshot`
+needs a config only to validate structural consistency, not to decode):
+
+- `TabularBrain::summarize` — `learned_entries` is the real Q-table
+  size; `per_action` is computed from `|Q|` across every visited state.
+- `LinearBrain`/`FeedForwardBrain`/`RecurrentBrain::summarize` —
+  `learned_entries` is always `None` (no discrete table notion);
+  `per_action` summarizes the *trainable output layer*'s weight
+  magnitude (feed-forward/recurrent's frozen hidden/reservoir layers
+  aren't per-action, so they're not represented here).
+- `Random` has no learned state at all — handled directly in
+  `replay::summarize_brain`'s dispatcher (not in `brain-random` itself)
+  rather than fabricating a fake summary.
+
+### How to tweak this
+
+- Per-action stats (`mean_abs`/`max_abs`/`min_abs`) are computed over
+  absolute value, not signed value — change this in each crate's
+  `summarize` if signed magnitude ever matters more than |magnitude|.
+- The frontend's `CognitiveView.svelte` only renders the top 8 actions
+  by `max_abs` (`TOP_N` constant) to stay legible — raw data for every
+  action is already in the API response if a future view wants more.
+
+Verified end-to-end (`cognitive_summary_reports_real_learned_state_from_a_genuinely_trained_brain`
+in `tests/observatory_api_integration.rs`): a genuinely trained
+`TabularBrain` → real checkpoint file → real HTTP request → real
+decoded nonzero learned values, with the usual non-mutation proof.
