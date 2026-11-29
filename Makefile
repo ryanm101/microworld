@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication experiment-cognitive-evolution observability-up observability-down observability-integration-test
+.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution observability-up observability-down observability-integration-test
 
 build: build-linux build-esp32
 
@@ -74,6 +74,16 @@ experiment-communication:
 # check printed to stdout only, doesn't touch the report file.
 experiment-cognitive-evolution:
 	cargo run -p experiment-runner --release -- --cognitive-evolution $(if $(SEED),--seed $(SEED))
+
+# Communication-influence: does perceiving a signal change a listener's
+# *next action*, not just its internal prediction (a stronger claim than
+# experiment-communication above). `make experiment-communication-influence`
+# (no SEED): full 5-seed on-vs-randomized comparison, writes
+# docs/experiments/communication-influence.md. `make
+# experiment-communication-influence SEED=<n>`: quick single-seed spot
+# check printed to stdout only, doesn't touch the report file.
+experiment-communication-influence:
+	cargo run -p experiment-runner --release -- --communication-influence $(if $(SEED),--seed $(SEED))
 
 # Web-observatory (SPEC-web-observatory.md) support infra: real Mosquitto
 # + Postgres via Podman, independent of the simulation cluster (cluster-up/
