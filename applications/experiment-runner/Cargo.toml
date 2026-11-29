@@ -16,6 +16,11 @@ migration = { path = "../../crates/migration" }
 brain-api = { path = "../../crates/brain/api" }
 brain-random = { path = "../../crates/brain/random" }
 brain-tabular = { path = "../../crates/brain/tabular" }
+brain-linear = { path = "../../crates/brain/linear" }
+brain-feed-forward = { path = "../../crates/brain/feed_forward" }
+brain-recurrent = { path = "../../crates/brain/recurrent" }
+brain-genome = { path = "../../crates/brain/genome" }
+evolution = { path = "../../crates/evolution" }
 experiment-api = { path = "../../crates/experiment-api" }
 communication = { path = "../../crates/communication" }
 memory = { path = "../../crates/memory" }

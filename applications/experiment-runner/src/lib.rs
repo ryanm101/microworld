@@ -10,6 +10,7 @@
 //! of this task with real, hand-verifiable logic) can be unit tested
 //! directly, per this project's TDD standard.
 
+pub mod cognitive_evolution_experiment;
 pub mod communication_experiment;
 
 use biology::{

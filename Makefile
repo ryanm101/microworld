@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication observability-up observability-down observability-integration-test
+.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication experiment-cognitive-evolution observability-up observability-down observability-integration-test
 
 build: build-linux build-esp32
 
@@ -65,6 +65,15 @@ experiment-compare:
 # check printed to stdout only, doesn't touch the report file.
 experiment-communication:
 	cargo run -p experiment-runner --release -- --communication $(if $(SEED),--seed $(SEED))
+
+# C8.1 cognitive-evolution comparison (natural evolution vs. fixed-
+# tabular control). `make experiment-cognitive-evolution` (no SEED):
+# full 5-seed comparison, writes
+# docs/experiments/cognitive-evolution-comparison.md. `make
+# experiment-cognitive-evolution SEED=<n>`: quick single-seed spot
+# check printed to stdout only, doesn't touch the report file.
+experiment-cognitive-evolution:
+	cargo run -p experiment-runner --release -- --cognitive-evolution $(if $(SEED),--seed $(SEED))
 
 # Web-observatory (SPEC-web-observatory.md) support infra: real Mosquitto
 # + Postgres via Podman, independent of the simulation cluster (cluster-up/
