@@ -111,6 +111,38 @@ pub struct BrainSnapshot {
     pub payload: Vec<u8>,
 }
 
+/// Human-observable summary of one action's learned value, decoded
+/// from a [`BrainSnapshot`]. What "value" means depends on the
+/// architecture (a Q-value for `Tabular`, an output-layer weight
+/// magnitude for the neural architectures) — this type doesn't try to
+/// unify the *meaning*, only give an observer a consistent per-action
+/// shape to render. `action_index` indexes [`ALL_ACTIONS`].
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ActionValueStats {
+    pub action_index: usize,
+    pub mean_abs: f32,
+    pub max_abs: f32,
+    pub min_abs: f32,
+}
+
+/// Human-observable decode of a [`BrainSnapshot`], produced by each
+/// brain crate's own `summarize` function (not by this crate — this
+/// crate only defines the shared *shape*; each architecture knows its
+/// own wire format). `Random` brains have no learned state, so their
+/// summary is legitimately empty — never fabricated.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CognitiveSummary {
+    pub architecture: BrainArchitecture,
+    /// Number of distinct learned (state, action) entries, for
+    /// architectures with a discrete table (`Tabular`). `None` for
+    /// architectures with no such notion (dense weight matrices,
+    /// or no learned state at all).
+    pub learned_entries: Option<usize>,
+    /// One entry per action that has learned value data, ordered by
+    /// `action_index`. Empty for `Random`.
+    pub per_action: Vec<ActionValueStats>,
+}
+
 /// An individual's decision-making and learning mechanism.
 ///
 /// `decide` may propose *any* [`ActionIntent`] — legality is enforced

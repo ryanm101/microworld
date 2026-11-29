@@ -150,6 +150,53 @@ impl TabularBrain {
         &self.config
     }
 
+    /// Decode a [`brain_api::BrainSnapshot`] into a human-observable
+    /// [`brain_api::CognitiveSummary`], for an observability tool that
+    /// doesn't know (and doesn't need) the original [`TabularConfig`]
+    /// — unlike [`Self::from_snapshot`], which reconstructs a working
+    /// brain, this only reads the raw entries. Per-action stats are
+    /// computed over that action's learned `|Q|` values across every
+    /// visited state.
+    pub fn summarize(
+        snapshot: &brain_api::BrainSnapshot,
+    ) -> Result<brain_api::CognitiveSummary, FromSnapshotError> {
+        if snapshot.architecture != brain_api::BrainArchitecture::Tabular {
+            return Err(FromSnapshotError::WrongArchitecture {
+                found: snapshot.architecture,
+            });
+        }
+        let entries: Vec<(Vec<i8>, usize, f32)> =
+            postcard::from_bytes(&snapshot.payload).map_err(|err| FromSnapshotError::Decode {
+                message: err.to_string(),
+            })?;
+
+        let mut by_action: HashMap<usize, Vec<f32>> = HashMap::new();
+        for (_state, action, q) in &entries {
+            by_action.entry(*action).or_default().push(q.abs());
+        }
+
+        let mut per_action: Vec<brain_api::ActionValueStats> = by_action
+            .into_iter()
+            .map(|(action_index, abs_values)| {
+                let count = abs_values.len() as f32;
+                let sum: f32 = abs_values.iter().sum();
+                brain_api::ActionValueStats {
+                    action_index,
+                    mean_abs: sum / count,
+                    max_abs: abs_values.iter().cloned().fold(f32::MIN, f32::max),
+                    min_abs: abs_values.iter().cloned().fold(f32::MAX, f32::min),
+                }
+            })
+            .collect();
+        per_action.sort_by_key(|s| s.action_index);
+
+        Ok(brain_api::CognitiveSummary {
+            architecture: brain_api::BrainArchitecture::Tabular,
+            learned_entries: Some(entries.len()),
+            per_action,
+        })
+    }
+
     /// Current entry count — exposed so tests (and future telemetry)
     /// can observe the bound actually holding, not just trust it does.
     pub fn q_table_len(&self) -> usize {
@@ -663,6 +710,88 @@ mod tests {
             payload: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
         };
         let result = TabularBrain::from_snapshot(&corrupted, 1, TabularConfig::default());
+        assert!(matches!(result, Err(FromSnapshotError::Decode { .. })));
+    }
+
+    #[test]
+    fn summarize_reports_real_learned_entries_and_per_action_stats() {
+        let mut brain = TabularBrain::with_defaults(1);
+        let action0 = ALL_ACTIONS[0];
+        let action1 = ALL_ACTIONS[1];
+        for i in 0..5 {
+            let obs = observation_with_internal_0(i as f32 * 0.1);
+            brain.learn(&Experience {
+                observation: obs,
+                action: ActionIntent { kind: action0 },
+                reward: 10.0,
+                next_observation: obs,
+                next_action: None,
+                terminal: true,
+            });
+        }
+        brain.learn(&Experience {
+            observation: observation_with_internal_0(0.9),
+            action: ActionIntent { kind: action1 },
+            reward: -3.0,
+            next_observation: observation_with_internal_0(0.9),
+            next_action: None,
+            terminal: true,
+        });
+
+        let snapshot = brain.snapshot();
+        let summary = TabularBrain::summarize(&snapshot).unwrap();
+
+        assert_eq!(summary.architecture, brain_api::BrainArchitecture::Tabular);
+        // Several of the `learn()` calls above discretize into the same
+        // state bucket, so the exact count depends on the discretisation
+        // scheme, not just call count — assert real entries exist, not
+        // a brittle exact number this test doesn't actually care about.
+        assert!(summary.learned_entries.unwrap() >= 2);
+        let action0_stats = summary
+            .per_action
+            .iter()
+            .find(|s| s.action_index == action_index(action0))
+            .expect("action0 should have learned stats");
+        assert!(action0_stats.max_abs > 0.0);
+        let action1_stats = summary
+            .per_action
+            .iter()
+            .find(|s| s.action_index == action_index(action1))
+            .expect("action1 should have learned stats");
+        assert!(action1_stats.max_abs > 0.0);
+    }
+
+    #[test]
+    fn summarize_of_a_brand_new_brain_reports_zero_entries_not_a_crash() {
+        let brain = TabularBrain::with_defaults(1);
+        let snapshot = brain.snapshot();
+        let summary = TabularBrain::summarize(&snapshot).unwrap();
+        assert_eq!(summary.learned_entries, Some(0));
+        assert!(summary.per_action.is_empty());
+    }
+
+    #[test]
+    fn summarize_rejects_wrong_architecture_tag() {
+        let wrong = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Random,
+            payload: vec![],
+        };
+        let result = TabularBrain::summarize(&wrong);
+        assert!(matches!(
+            result,
+            Err(FromSnapshotError::WrongArchitecture {
+                found: brain_api::BrainArchitecture::Random
+            })
+        ));
+    }
+
+    #[test]
+    fn summarize_rejects_corrupted_payload_bytes() {
+        let corrupted = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Tabular,
+            payload: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+        };
+        let result = TabularBrain::summarize(&corrupted);
         assert!(matches!(result, Err(FromSnapshotError::Decode { .. })));
     }
 
