@@ -62,3 +62,17 @@ future redesign of this crate, not a config field to bolt on.
 There's no alternate encoding scheme being swapped at runtime, and
 `ENCODING_VERSION` already covers "this data was produced under a
 different scheme" detection. No trait candidate here.
+
+## Example consumer: encoding a foraging signal into `visual`
+
+This crate itself stays a pure data container — populating `visual[]`
+is always the calling tick loop's job (see `crates/communication`'s
+signal propagation for the same pattern). `applications/experiment-
+runner`'s cognitive-evolution experiment is the current reference
+example for real hunter-gatherer foraging: it calls
+`ecology::ForagingGrid::nearest_within(x, y, range)` and, if it returns
+a signal, writes `direction_x`/`direction_y`/`distance_fraction`/
+`abundance_fraction` into `visual[0..4]` — never a semantic
+`food_nearby: bool`, just the same kind of relative-direction/distance
+values every other sense in this project uses. See
+`docs/mechanics/ecology.md`'s "Terrain-aware foraging" section.

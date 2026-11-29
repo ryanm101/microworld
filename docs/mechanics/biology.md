@@ -108,6 +108,33 @@ sits well inside the stable plateau before it, not at its edge).
 `docs/experiments/survival-learning-comparison.md` reports the *result*
 of running at that calibration, not the calibration reasoning itself.
 
+### Energy restoration via real foraging (resolves a previously-documented gap)
+
+As of this fix, `energy` is no longer a drain-only field. This project's
+tick loops only ever subtracted from `energy` — nothing restored it, so
+every individual eventually died of exhaustion regardless of brain
+quality, independent of food. The real fix: successfully `Ingest`ing
+from an actual food patch (`ecology::ForagingGrid::consume_at`, see
+`docs/mechanics/ecology.md`'s "Terrain-aware foraging" section) now
+restores `energy` by `consumed * ENERGY_RESTORED_PER_UNIT_FOOD`
+(currently a per-experiment constant in
+`applications/experiment-runner/src/cognitive_evolution_experiment.rs`,
+not yet promoted to a shared `biology` config — a reasonable next step
+if/when other tick loops adopt real foraging too) in addition to the
+existing hunger reduction. `BiologicalState::adjust_energy`'s own
+`0.0..=1.0` clamp means over-restoring is harmless, so this constant
+only needs to be "generous enough that reaching food is clearly worth
+it," not precisely tuned.
+
+**Known, named gap:** `crates/biology/tests/checkpoint_b3_brain_loop.rs`
+and `tests/integration/tests/population.rs` (Phase B's original tick
+loops) still use the old single-shared-pool model and still never
+restore energy — only `applications/experiment-runner`'s cognitive-
+evolution experiment has been migrated to real per-tile foraging so
+far. Re-wiring the others is legitimate, separate follow-up work, not
+silently left broken (they still build and pass; their behavior is
+just not yet "real hunter-gatherer foraging").
+
 ### `CognitiveEnergyCostConfig` — brain complexity's energy cost (added for SPEC-cognitive-evolution.md §24.8)
 
 ```rust

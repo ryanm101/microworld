@@ -48,6 +48,39 @@ ResourcePool::new(kind: ResourceKind, quantity: f32, capacity: f32, regeneration
   starting quantities) doesn't exist yet; it's downstream of this crate,
   not inside it.
 
+## Terrain-aware foraging (`ForagingGrid`) — fixes the "shared pool" gap
+
+Previously, every tick loop in this project gave a whole region one
+shared `ResourcePool` that `Ingest` could draw from regardless of
+position — not real foraging, since there was nothing spatial to find.
+`ForagingGrid::generate(region, config, seed)` fixes this: it scatters
+real per-tile `ResourcePool`s across a `geography::RegionMap`, with
+**which resource kind appears determined by that tile's terrain**
+(`foraging_kinds_for`) — e.g. `Coast`/`ShallowWater` yield `Fish`,
+`Forest` yields `Fruit`/`Vegetation`/`AnimalBiomass`, `Mountain`/
+`DeepOcean` (already impassable) yield nothing. This is what makes
+geographically isolated regions (different terrain mixes, per
+`geography`'s own seeded generation) capable of having genuinely
+different foraging profiles, per SPEC-survival-learning.md §14.2/§16 —
+validating that isolation actually produces diverging populations is
+separate, not-yet-attempted experimental work.
+
+`ForagingGrid::consume_at(x, y, amount)` only yields anything if there's
+a real patch at that exact tile — an individual must navigate there
+first; `nearest_within(from_x, from_y, max_range)` is the perceivable
+signal (direction/distance/abundance, never a semantic lookup) a sensory
+encoding can use to let a brain learn to forage at all. See
+`docs/mechanics/senses.md` and `docs/mechanics/biology.md` for how
+`applications/experiment-runner`'s cognitive-evolution experiment wires
+this into observation and the real energy-restoration mechanic.
+
+**How to tweak this:** `ForagingConfig::placement_probability` (default
+0.08) controls patch density — raise it for abundant, easy-to-find food;
+lower it to make foraging a harder problem. `patch_capacity`/
+`patch_regeneration_rate` behave exactly like any other `ResourcePool`.
+`foraging_kinds_for`'s match arms are the terrain→resource-kind mapping
+itself — edit directly to change which terrain yields what.
+
 ## Interface-driven design: audited, no new trait introduced
 
 The logistic-growth formula inside `regenerate()` is the one place in
