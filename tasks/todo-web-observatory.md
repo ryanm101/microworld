@@ -296,13 +296,14 @@ afterward — run 3x consecutively, clean each time.
 
 ### Checkpoint W5 (= spec done)
 - [x] All 5 of SPEC-web-observatory.md's Success Criteria addressed,
-      4 of 5 now a clean pass:
-  1. Browser renders live telemetry — **mostly pass**: world status,
-     clock history, replay population list, and full individual detail
-     (vitals/traits/brain architecture/genealogy) all render from real
-     data (W4.1–W4.3). Still open: a dedicated "cognitive view" showing
-     learned brain internals (Q-table/weights), not just the
-     architecture tag — lower-value, not attempted.
+      4 of 5 a clean pass, 1 genuinely gated on separate future work:
+  1. Browser renders live telemetry — **pass**: world status, clock
+     history, replay population list, full individual detail
+     (vitals/traits/brain architecture/genealogy), and now a
+     cognitive view showing real learned brain internals (Q-table
+     entries for Tabular, output-layer weight magnitude for the
+     neural architectures, honestly empty for Random) all render from
+     real data (W4.1–W4.3, cognitive view closed 2026-11-29).
   2. Dead individuals remain inspectable via historical archive —
      **mechanism proven** (replay's `IndividualDetail`/`IndividualSummary`
      both correctly expose `alive: false` individuals, and the frontend

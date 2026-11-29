@@ -94,8 +94,21 @@ tests passing. Human review pending before starting W4.
       render, verified in a real headless browser against a real
       running stack — not just "it builds". Found and fixed a real
       CORS gap in `observatory-api` along the way.
-- [ ] W4.2 World/regional/individual/cognitive views (full set)
-- [ ] W4.3 Historical replay UI (consumes W5's endpoint)
+- [x] W4.2 World/regional/individual/cognitive views — **fully done**.
+      `StatusPanel`, `ClockHistoryPanel`, `ReplayPanel`'s per-tick
+      population list, `IndividualDetailPanel`, and now
+      `CognitiveView.svelte`: a new `.../cognitive` endpoint decodes
+      each architecture's real learned state (Q-table for Tabular,
+      output-layer weight magnitude for Linear/FeedForward/Recurrent,
+      honestly empty for Random — never fabricated) via each brain
+      crate's own `summarize()`, verified end-to-end against a
+      genuinely trained brain through a real checkpoint file and real
+      HTTP request (2026-11-29).
+- [x] W4.3 Historical replay UI done — `ReplayPanel.svelte` (region/
+      tick form → population table) + `IndividualDetailPanel.svelte`
+      (vitals/traits/brain/genealogy for a selected individual),
+      consuming W5's replay endpoint. This checkbox was stale (code
+      landed, tracking wasn't updated to match) — corrected 2026-11-29.
 
 ### W5 — Historical replay correctness — done
 - [x] W5.1 Read-only checkpoint replay: `persistence::load_checkpoint_readonly`
@@ -108,14 +121,16 @@ tests passing. Human review pending before starting W4.
       exists yet to get *historical* (as opposed to just-produced)
       checkpoints into it.
 
-**Checkpoint W5 (= historical replay done, not spec done):**
-SPEC-web-observatory.md's 5 Success Criteria: 3 pass outright (replay
-non-mutation, observatory failure doesn't stop simulation, admin auth
-separation), 1 partial (live telemetry rendering — one data point, not
-the full view set), 1 conditionally addressed (dead individuals
-inspectable via replay — true once historical checkpoints reach the
-configured directory, which requires a not-yet-built archival step).
-Full spec completion needs W4.2/W4.3.
+**Checkpoint W5 (= spec done, 2026-11-29):** SPEC-web-observatory.md's
+5 Success Criteria: 4 pass outright (full view set including the
+cognitive view, replay non-mutation, observatory failure doesn't stop
+simulation, admin auth separation). 1 remains genuinely gated on
+separate future work: dead individuals inspectable via replay is
+mechanism-proven but requires an archival pipeline (shipping
+checkpoints into a long-term store) that doesn't exist yet — only
+just-produced local checkpoints are reachable today. W4.2 and W4.3 are
+both now done; the only thing not attempted in this spec is that
+archival pipeline itself.
 
 ## Risks
 
