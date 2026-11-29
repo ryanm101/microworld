@@ -84,7 +84,7 @@ pub struct Experience {
 /// `payload`. A checkpoint/restore path dispatches on this tag to know
 /// how to deserialize `payload` without needing a `dyn`-safe
 /// deserialize-into-trait-object mechanism.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum BrainArchitecture {
     Random,
     Tabular,
