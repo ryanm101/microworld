@@ -54,6 +54,13 @@ pub struct BiologicalState {
     energy: f32,
     temperature: f32,
     pain: f32,
+    /// Positive reinforcement, symmetric to `pain`. Like `pain`, this
+    /// has no built-in decay — it's purely caller-managed (consistent
+    /// with `pain`'s existing precedent: nothing in this crate reduces
+    /// pain automatically either). A tick loop that wants pleasure to
+    /// fade over time must call `adjust_pleasure` with a negative delta
+    /// itself; see `docs/mechanics/biology.md`.
+    pleasure: f32,
     pregnant: bool,
     alive: bool,
     /// Resources this individual is physically carrying (e.g. a
@@ -89,6 +96,7 @@ impl BiologicalState {
             energy: 1.0,
             temperature: 0.5,
             pain: 0.0,
+            pleasure: 0.0,
             pregnant: false,
             alive: true,
             carried_resources: 0.0,
@@ -129,6 +137,10 @@ impl BiologicalState {
 
     pub fn pain(&self) -> f32 {
         self.pain
+    }
+
+    pub fn pleasure(&self) -> f32 {
+        self.pleasure
     }
 
     pub fn is_pregnant(&self) -> bool {
@@ -186,6 +198,12 @@ impl BiologicalState {
         Ok(())
     }
 
+    pub fn adjust_pleasure(&mut self, delta: f32) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        self.pleasure = (self.pleasure + delta).clamp(0.0, 1.0);
+        Ok(())
+    }
+
     pub fn set_pregnant(&mut self, pregnant: bool) -> Result<(), DeadIndividualError> {
         self.guard()?;
         self.pregnant = pregnant;
@@ -230,8 +248,37 @@ mod tests {
         assert_eq!(state.hunger(), 0.0);
         assert_eq!(state.thirst(), 0.0);
         assert_eq!(state.pain(), 0.0);
+        assert_eq!(state.pleasure(), 0.0);
         assert_eq!(state.age_ticks(), 0.0);
         assert!(!state.is_pregnant());
+    }
+
+    #[test]
+    fn pleasure_never_exceeds_one_even_with_a_huge_positive_delta() {
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_pleasure(100.0).unwrap();
+        assert_eq!(state.pleasure(), 1.0);
+    }
+
+    #[test]
+    fn pleasure_never_goes_below_zero_even_with_a_huge_negative_delta() {
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_pleasure(0.3).unwrap();
+        state.adjust_pleasure(-100.0).unwrap();
+        assert_eq!(state.pleasure(), 0.0);
+    }
+
+    #[test]
+    fn pleasure_does_not_decay_on_its_own_same_as_pain() {
+        // Documents the deliberate symmetry with `pain`: this crate
+        // applies no automatic decay to either. A tick loop that wants
+        // fading reinforcement must do it explicitly.
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_pleasure(0.4).unwrap();
+        for _ in 0..100 {
+            // no-op: nothing in this crate should touch pleasure here
+        }
+        assert_eq!(state.pleasure(), 0.4);
     }
 
     #[test]
@@ -282,6 +329,7 @@ mod tests {
         assert_eq!(state.adjust_energy(0.1), Err(DeadIndividualError));
         assert_eq!(state.adjust_temperature(0.1), Err(DeadIndividualError));
         assert_eq!(state.adjust_pain(0.1), Err(DeadIndividualError));
+        assert_eq!(state.adjust_pleasure(0.1), Err(DeadIndividualError));
         assert_eq!(state.set_pregnant(true), Err(DeadIndividualError));
         assert_eq!(state.advance_age(1.0, 1000.0), Err(DeadIndividualError));
     }
@@ -298,6 +346,7 @@ mod tests {
             let _ = state.adjust_energy(delta);
             let _ = state.adjust_temperature(delta);
             let _ = state.adjust_pain(delta);
+            let _ = state.adjust_pleasure(delta);
             if !state.is_alive() {
                 break;
             }
@@ -306,6 +355,7 @@ mod tests {
             assert!((0.0..=1.0).contains(&state.energy()));
             assert!((0.0..=1.0).contains(&state.temperature()));
             assert!((0.0..=1.0).contains(&state.pain()));
+            assert!((0.0..=1.0).contains(&state.pleasure()));
         }
     }
 

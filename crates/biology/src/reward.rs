@@ -17,7 +17,7 @@ use crate::BiologicalState;
 /// distinguish "same weights, different model" from "different model
 /// entirely" (SPEC-survival-learning.md §35.3 wants reward configuration
 /// recorded per experiment).
-pub const REWARD_MODEL_VERSION: u16 = 1;
+pub const REWARD_MODEL_VERSION: u16 = 2;
 
 /// Configurable per-component weights. Defaults to equal weighting
 /// (1.0 each) — tune per experiment, not by editing this file.
@@ -29,6 +29,7 @@ pub struct RewardWeights {
     pub health: f32,
     pub pain: f32,
     pub energy: f32,
+    pub pleasure: f32,
 }
 
 impl Default for RewardWeights {
@@ -40,6 +41,7 @@ impl Default for RewardWeights {
             health: 1.0,
             pain: 1.0,
             energy: 1.0,
+            pleasure: 1.0,
         }
     }
 }
@@ -56,6 +58,7 @@ pub struct BiologicalDelta {
     pub health_change: f32,
     pub pain_reduction: f32,
     pub energy_change: f32,
+    pub pleasure_change: f32,
 }
 
 impl BiologicalDelta {
@@ -68,6 +71,7 @@ impl BiologicalDelta {
             health_change: after.health() - before.health(),
             pain_reduction: before.pain() - after.pain(),
             energy_change: after.energy() - before.energy(),
+            pleasure_change: after.pleasure() - before.pleasure(),
         }
     }
 }
@@ -81,6 +85,7 @@ pub fn calculate_reward(delta: &BiologicalDelta, weights: &RewardWeights) -> f32
         + weights.health * delta.health_change
         + weights.pain * delta.pain_reduction
         + weights.energy * delta.energy_change
+        + weights.pleasure * delta.pleasure_change
 }
 
 #[cfg(test)]
@@ -124,6 +129,19 @@ mod tests {
     }
 
     #[test]
+    fn increasing_pleasure_produces_positive_pleasure_change_and_reward() {
+        let before = BiologicalState::founder(Sex::Female);
+        let mut after = before;
+        after.adjust_pleasure(0.5).unwrap();
+        let delta = BiologicalDelta::between(&before, &after);
+        assert!(
+            delta.pleasure_change > 0.0,
+            "more pleasure must read as positive"
+        );
+        assert!(calculate_reward(&delta, &RewardWeights::default()) > 0.0);
+    }
+
+    #[test]
     fn each_weight_scales_only_its_own_component_with_no_cross_talk() {
         // Isolate one non-zero delta component at a time; a weight set
         // with every other weight at zero must still reproduce exactly
@@ -135,6 +153,7 @@ mod tests {
             health_change: 0.0,
             pain_reduction: 0.0,
             energy_change: 0.0,
+            pleasure_change: 0.0,
         };
         let weights = RewardWeights {
             version: REWARD_MODEL_VERSION,
@@ -143,8 +162,31 @@ mod tests {
             health: 0.0,
             pain: 0.0,
             energy: 0.0,
+            pleasure: 0.0,
         };
         assert_eq!(calculate_reward(&delta, &weights), 0.6);
+    }
+
+    #[test]
+    fn pleasure_weight_scales_only_its_own_component_too() {
+        let delta = BiologicalDelta {
+            nutrition_change: 0.0,
+            hydration_change: 0.0,
+            health_change: 0.0,
+            pain_reduction: 0.0,
+            energy_change: 0.0,
+            pleasure_change: 0.4,
+        };
+        let weights = RewardWeights {
+            version: REWARD_MODEL_VERSION,
+            nutrition: 0.0,
+            hydration: 0.0,
+            health: 0.0,
+            pain: 0.0,
+            energy: 0.0,
+            pleasure: 3.0,
+        };
+        assert_eq!(calculate_reward(&delta, &weights), 1.2);
     }
 
     #[test]
@@ -155,6 +197,7 @@ mod tests {
             health_change: 1.0,
             pain_reduction: 1.0,
             energy_change: 1.0,
+            pleasure_change: 1.0,
         };
         let doubled = RewardWeights {
             version: REWARD_MODEL_VERSION,
@@ -163,9 +206,10 @@ mod tests {
             health: 2.0,
             pain: 2.0,
             energy: 2.0,
+            pleasure: 2.0,
         };
-        assert_eq!(calculate_reward(&delta, &RewardWeights::default()), 5.0);
-        assert_eq!(calculate_reward(&delta, &doubled), 10.0);
+        assert_eq!(calculate_reward(&delta, &RewardWeights::default()), 6.0);
+        assert_eq!(calculate_reward(&delta, &doubled), 12.0);
     }
 
     #[test]

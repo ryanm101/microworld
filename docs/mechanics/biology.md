@@ -7,9 +7,17 @@ permanent death. Describes the code as it exists today.
 
 ### `BiologicalState`
 
-Six bounded `0.0..=1.0` fields (`health`, `hunger`, `thirst`, `energy`,
-`temperature`, `pain`), plus `age_ticks` (monotonically increasing),
-`sex`, `pregnant` (bool), and `alive` (bool).
+Seven bounded `0.0..=1.0` fields (`health`, `hunger`, `thirst`, `energy`,
+`temperature`, `pain`, `pleasure`), plus `age_ticks` (monotonically
+increasing), `sex`, `pregnant` (bool), and `alive` (bool).
+
+`pleasure` is deliberately symmetric to `pain`: same clamp, same
+`adjust_pleasure`/`adjust_pain` mutator shape, and — just like
+`pain` — **no automatic decay**. Nothing in this crate reduces either
+field over time; a tick loop that wants pleasure (or pain) to fade must
+call the mutator with a negative delta itself. This was a conscious
+choice to keep the two symmetric rather than introduce a decay-for-one-
+but-not-the-other asymmetry.
 
 - Every mutating method (`adjust_health`, `adjust_hunger`, etc.) clamps
   its field to `[0.0, 1.0]` and returns `Result<(), DeadIndividualError>`.
