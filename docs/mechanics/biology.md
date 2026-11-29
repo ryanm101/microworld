@@ -87,34 +87,60 @@ or `generate_founders_with(seed, region, count, &range)`. The plain
 
 ### `MetabolicConfig` — how harsh starvation/exhaustion are
 
+**Replaced, 2026-11-29**: the original model was flat-linear-then-
+binary-threshold — zero damage below a single cutoff, a fixed amount
+per tick above it. Calibrated against this project's only real-time
+reference (the master design doc's illustrative "1 tick ≈ 10 minutes"),
+that model's defaults implied death by starvation in ~4 simulated days
+with zero food — several times faster than a real human can die of
+pure starvation (roughly 1-3 weeks), and discontinuous (mild hunger and
+severe hunger were either "nothing" or "the same flat rate," never
+scaled by how bad things actually were). Replaced with a continuous,
+accelerating curve:
+
 ```rust
+pub struct DeficitCurve {
+    pub damage_coefficient: f32,
+    pub damage_exponent: f32,   // >1.0: mild deficit negligible, deep deficit compounds fast
+}
+
 pub struct MetabolicConfig {
-    pub starvation_hunger_threshold: f32,       // default 0.95
-    pub starvation_health_damage_per_tick: f32, // default 0.01
-    pub exhaustion_energy_threshold: f32,       // default 0.05
-    pub exhaustion_health_damage_per_tick: f32, // default 0.01
+    pub starvation_onset_hunger: f32,   // default 0.5 — below this, exactly zero damage
+    pub starvation_curve: DeficitCurve, // default { coefficient: 0.0006, exponent: 4.0 }
+    pub exhaustion_onset_energy: f32,   // default 0.3 — above this, exactly zero damage
+    pub exhaustion_curve: DeficitCurve, // default { coefficient: 0.0015, exponent: 4.0 }
 }
 ```
 
-At the defaults, an individual whose hunger sits at or above `0.95`
-loses `0.01` health per tick — fatal in 100 consecutive ticks of
-unrelieved starvation (health starts at `1.0`), independent of how it
-got to that hunger level. Exhaustion (energy at or below `0.05`) works
-identically and independently — both can apply in the same tick.
+Damage per tick is `coefficient * depth^exponent`, where `depth` is how
+far past the onset point you are, normalized 0..1 (0 = right at onset,
+1 = hunger=1.0 or energy=0.0 — the extreme). At the defaults: hunger
+just past `0.5` barely registers (depth≈0 → damage≈0); sustained
+maximum hunger (depth=1.0 continuously) kills in ~1,650-2,000 ticks
+including ramp-up from zero (~11-14 simulated days — inside the
+realistic 1-3 week window). Sustained zero energy kills faster, in
+~650-700 ticks of deep deficit (~4.5 simulated days) — faster than
+starvation, not a matter of hours. Starvation and exhaustion are
+independent curves, both can apply in the same tick.
 
 To make starvation/exhaustion more or less forgiving: raise/lower the
-threshold (how close to the extreme you must be before any damage
-starts) or the damage-per-tick (how fast death follows once it does).
-To make a *comparison run* less saturated (everyone dying well before
-the run ends, or nobody ever reaching the threshold at all), the more
-effective lever is usually the tick-loop's own hunger/energy drift
-rate and tick count, not this config — see the calibration reasoning
-in `applications/experiment-runner/src/lib.rs`'s `DEFAULT_TICKS` doc
-comment (a real calibration sweep found a sharp ecological-collapse
-cliff around tick 1,050 at the default drift rate — the chosen value
-sits well inside the stable plateau before it, not at its edge).
+onset point (how far into deficit before any damage starts at all,
+exactly zero below it) or the curve's `damage_coefficient`/
+`damage_exponent` (how fast death follows once it does, and how sharply
+it accelerates). To make a *comparison run* less saturated (everyone
+dying well before the run ends, or nobody ever reaching onset at all),
+the more effective lever is usually the tick-loop's own hunger/energy
+drift rate and tick count, not this config — see the calibration
+reasoning in `applications/experiment-runner/src/lib.rs`'s
+`DEFAULT_TICKS` doc comment (a real calibration sweep found a sharp
+ecological-collapse cliff around tick 1,050 at the default drift
+rate — the chosen value sits well inside the stable plateau before it,
+not at its edge; that calibration predates this curve change and has
+not yet been re-validated against it — see the dated memory note in
+`project_food_and_energy_gap.md` for what still needs re-running).
 `docs/experiments/survival-learning-comparison.md` reports the *result*
-of running at that calibration, not the calibration reasoning itself.
+of running at the current calibration, not the calibration reasoning
+itself.
 
 ### Energy restoration via real foraging (resolves a previously-documented gap)
 

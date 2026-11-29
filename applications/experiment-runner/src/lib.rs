@@ -808,23 +808,38 @@ mod tests {
     #[test]
     fn a_full_run_with_metabolic_consequences_active_actually_produces_starvation_deaths() {
         // The mechanic itself is unit-tested at its source
-        // (crates/biology/src/metabolism.rs). What this crate needs to
-        // confirm is that its own tick loop actually calls it: a full
-        // DEFAULT_TICKS run should produce at least one death before
-        // reaching old age (lifespan is tens of thousands of ticks, far
-        // beyond DEFAULT_TICKS), proving starvation/exhaustion — not
-        // just aging — is a real cause of death in this wiring. Uses
-        // Tabular, not Random: at the calibrated DEFAULT_TICKS, random
-        // control founders reliably survive at or near 100% (see
-        // DEFAULT_TICKS's doc comment) — that's the real, intended
-        // behavior, not a reason to use a longer window here. Tabular
-        // reliably produces deaths well within this window instead.
-        let metrics = run_and_measure(DEFAULT_SEED_BASE, BrainKind::Tabular, DEFAULT_TICKS, 6, 10); // 6 regions: RegionGridLayout::default() hardcodes a fixed 6-region/3-column topology regardless of region_count, so fewer regions risks a "neighbor region must exist" panic the moment any individual reaches an edge the layout believes has a neighbor that was never created (a real, pre-existing limitation, out of scope here).
+        // (crates/biology/src/metabolism.rs, now a continuous, slower-
+        // accelerating curve calibrated against a realistic 1-3 week
+        // starvation timescale rather than the old ~4-day one). What
+        // this crate needs to confirm is that its own tick loop
+        // actually calls it: given enough ticks, a run should produce
+        // at least one death before reaching old age (lifespan is tens
+        // of thousands of ticks), proving starvation/exhaustion — not
+        // just aging — is a real cause of death in this wiring. This
+        // check intentionally uses a larger tick budget than
+        // DEFAULT_TICKS (the headline comparison's own window) — the
+        // new, slower-death curve can take longer than DEFAULT_TICKS's
+        // 1,000 to produce a death at all, which is correct, calibrated
+        // behavior, not something to paper over by inflating
+        // DEFAULT_TICKS itself (that's the headline comparison's own
+        // calibration to revisit separately, not this sanity check's).
+        // Uses Tabular, not Random: at DEFAULT_TICKS, random control
+        // founders reliably survive at or near 100% (see DEFAULT_TICKS's
+        // doc comment) — tabular reliably produces deaths within a
+        // window a few multiples of DEFAULT_TICKS instead.
+        const WIRING_CHECK_TICKS: u32 = 4 * DEFAULT_TICKS;
+        let metrics = run_and_measure(
+            DEFAULT_SEED_BASE,
+            BrainKind::Tabular,
+            WIRING_CHECK_TICKS,
+            6,
+            10,
+        ); // 6 regions: RegionGridLayout::default() hardcodes a fixed 6-region/3-column topology regardless of region_count, so fewer regions risks a "neighbor region must exist" panic the moment any individual reaches an edge the layout believes has a neighbor that was never created (a real, pre-existing limitation, out of scope here).
         assert!(
             metrics.deaths > 0,
             "expected at least one death from starvation/exhaustion within {} ticks \
              (old age alone would take tens of thousands of ticks)",
-            DEFAULT_TICKS
+            WIRING_CHECK_TICKS
         );
     }
 
@@ -1122,40 +1137,52 @@ mod tests {
     /// exhaustion zone that `apply_metabolic_consequences` would apply
     /// damage *this* tick. Pure and hand-testable before trusting it on
     /// a real run — see the test immediately below.
+    ///
+    /// Under the continuous deficit-curve model (replacing the old
+    /// binary threshold), "the zone" means "where
+    /// `apply_metabolic_consequences` applies any nonzero damage at
+    /// all" — i.e. past the curve's onset point, not past some single
+    /// flat cutoff. Damage still *scales* smoothly within the zone;
+    /// this helper only reports whether it's nonzero, for the
+    /// time-in-zone diagnostic below.
     fn in_metabolic_danger_zone(hunger: f32, energy: f32, config: &MetabolicConfig) -> bool {
-        hunger >= config.starvation_hunger_threshold || energy <= config.exhaustion_energy_threshold
+        hunger > config.starvation_onset_hunger || energy < config.exhaustion_onset_energy
     }
 
     #[test]
-    fn in_metabolic_danger_zone_matches_the_real_threshold_boundaries() {
+    fn in_metabolic_danger_zone_matches_the_real_onset_boundaries() {
         let config = MetabolicConfig::default();
-        assert!(!in_metabolic_danger_zone(0.5, 0.5, &config));
+        assert!(!in_metabolic_danger_zone(
+            config.starvation_onset_hunger,
+            config.exhaustion_onset_energy,
+            &config
+        ));
         assert!(in_metabolic_danger_zone(
-            config.starvation_hunger_threshold,
+            config.starvation_onset_hunger + 0.01,
             0.5,
             &config
         ));
         assert!(!in_metabolic_danger_zone(
-            config.starvation_hunger_threshold - 0.01,
+            config.starvation_onset_hunger - 0.01,
             0.5,
             &config
         ));
         assert!(in_metabolic_danger_zone(
             0.5,
-            config.exhaustion_energy_threshold,
+            config.exhaustion_onset_energy - 0.01,
             &config
         ));
         assert!(!in_metabolic_danger_zone(
             0.5,
-            config.exhaustion_energy_threshold + 0.01,
+            config.exhaustion_onset_energy + 0.01,
             &config
         ));
         // both at once must still count as exactly one danger tick, not
         // double-counted by the caller (the caller increments once per
         // tick based on this single bool, not once per triggered zone).
         assert!(in_metabolic_danger_zone(
-            config.starvation_hunger_threshold,
-            config.exhaustion_energy_threshold,
+            config.starvation_onset_hunger + 0.01,
+            config.exhaustion_onset_energy - 0.01,
             &config
         ));
     }

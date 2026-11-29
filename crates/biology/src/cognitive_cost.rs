@@ -183,7 +183,10 @@ mod tests {
             per_memory_capacity_unit_cost: 0.0,
         };
         let metabolic_config = MetabolicConfig::default();
-        for _ in 0..200 {
+        // 20 ticks to drain energy to zero at this cost, then ~667 more
+        // at the exhaustion curve's max-deficit damage rate to kill —
+        // see crate::metabolism's realistic-timescale calibration.
+        for _ in 0..1_000 {
             if !state.is_alive() {
                 break;
             }
