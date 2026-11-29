@@ -209,8 +209,60 @@ reverting it.
 `web/observatory/scripts/{a11y-check,responsive-check}.mjs`
 **Estimated scope:** M
 
-#### Task W4.2: World/regional/individual/cognitive views — partially started (status + clock history; individual view blocked on backend data not yet exposed)
-#### Task W4.3: Historical replay UI (consumes W5's replay endpoint) — not started
+#### Task W4.2: World/regional/individual/cognitive views — **DONE (individual view)**
+**Description:** Added `GET /worlds/:id/replay/:region_id/:tick/individuals/:individual_id`
+(`applications/observatory-api/src/replay.rs`) exposing full per-
+individual detail (vitals, traits, brain architecture, genealogy)
+straight from the same checkpoint files W5.1 already reads read-only —
+no new telemetry plumbing needed, the data was already captured by
+Phase B's checkpoint schema. `replay::find_individual` is a pure,
+directly unit-tested lookup (match + not-found cases, including
+genealogy presence/absence).
+**Acceptance criteria:**
+- [x] Requesting an unknown individual at a valid tick/region returns a
+      clean 404 in the standard error shape, not a panic
+- [x] Reading individual detail never mutates the source checkpoint
+      file (same non-mutation proof pattern as W5.1's snapshot endpoint)
+**Verification:** `cargo test -p observatory-api --lib` (5 new
+`find_individual` tests) + a real container-backed integration test
+(`individual_detail_returns_real_data_and_404s_for_an_unknown_individual_without_mutating_the_checkpoint`),
+run 3x consecutively under both `--test-threads=1` and default
+parallelism, clean each time.
+**Files:** `applications/observatory-api/src/replay.rs` (extended),
+`docs/mechanics/historical-replay.md`
+**Remaining gap:** no "cognitive view" showing brain internals (Q-table
+contents, neural weights) — `brain_architecture` (the tag) is exposed,
+not the learned parameters themselves. Not attempted; would need a
+dedicated endpoint and is lower-value than the rest of this pass.
+
+#### Task W4.3: Historical replay UI (consumes W5's replay endpoint) — **DONE**
+**Description:** `ReplayPanel.svelte` (region/tick form → population
+table) + `IndividualDetailPanel.svelte` (full vitals/traits/brain/
+genealogy for a selected individual), following the exact component/
+design-system conventions the `frontend-ui-engineering` hardening pass
+established (`lib/api.ts`/`lib/types.ts` typed + shape-validated
+fetches, real loading/error/empty states, keyboard-accessible
+selection via real `<button>` elements, `aria-live` regions).
+**Acceptance criteria:**
+- [x] Renders real data from a real running stack, not a mock
+- [x] Keyboard accessible, correct heading hierarchy, labeled inputs
+- [x] No horizontal overflow or console errors at 320/768/1024/1440px
+**Verification:** A new `applications/observatory-api/examples/seed_checkpoint.rs`
+dev utility writes a real, valid checkpoint (a founder + a descendant
+with real genealogy and a different brain architecture) so manual/
+browser verification has real data to render without needing a full
+simulation run. `scripts/visual-smoke-test.mjs` (extended, not
+duplicated into a fourth script) drove a real Chromium against the
+real stack: 2 population rows rendered, selecting the descendant
+fetched and rendered its real detail (brain architecture `"Linear"`,
+parents `1 & 1`, generation `1`). `scripts/responsive-check.mjs` and
+`scripts/a11y-check.mjs` both still pass with the new panels present
+(one `<h1>`, zero unlabeled inputs, 3 `aria-live="polite"` regions, no
+overflow/console errors at any of the four breakpoints).
+**Files:** `web/observatory/src/components/{ReplayPanel,IndividualDetailPanel}.svelte`
+(new), `web/observatory/src/lib/{api.ts,types.ts}` (extended),
+`web/observatory/src/App.svelte` (extended),
+`applications/observatory-api/examples/seed_checkpoint.rs` (new)
 
 ## W5 — Historical replay correctness — **DONE**
 
@@ -243,16 +295,24 @@ afterward — run 3x consecutively, clean each time.
 `docs/mechanics/historical-replay.md`
 
 ### Checkpoint W5 (= spec done)
-- [x] All 5 of SPEC-web-observatory.md's Success Criteria addressed:
-  1. Browser renders live telemetry — **partial**: one data point (W4.1),
-     not the full view set (W4.2 still open)
+- [x] All 5 of SPEC-web-observatory.md's Success Criteria addressed,
+      4 of 5 now a clean pass:
+  1. Browser renders live telemetry — **mostly pass**: world status,
+     clock history, replay population list, and full individual detail
+     (vitals/traits/brain architecture/genealogy) all render from real
+     data (W4.1–W4.3). Still open: a dedicated "cognitive view" showing
+     learned brain internals (Q-table/weights), not just the
+     architecture tag — lower-value, not attempted.
   2. Dead individuals remain inspectable via historical archive —
-     **addressed by W5.1's replay** (population summary includes
-     `alive: false` individuals) once an archive-upload pipeline exists
-     to get historical checkpoints into `GENESIS_CHECKPOINT_DIR`
-     (currently only just-produced local checkpoints are reachable)
+     **mechanism proven** (replay's `IndividualDetail`/`IndividualSummary`
+     both correctly expose `alive: false` individuals, and the frontend
+     renders a dead individual's full detail identically to a live
+     one's) but **still gated** on an archive-upload pipeline that
+     doesn't exist yet — only just-produced local checkpoints in
+     `GENESIS_CHECKPOINT_DIR` are reachable, not a long-term historical
+     archive. This is the one remaining real gap in the spec.
   3. Historical replay reconstructs state without mutating the live
-     world — **pass**, proven (W5.1)
+     world — **pass**, proven (W5.1, W4.2)
   4. Observatory failure doesn't stop simulation — **pass** (unchanged
      from W1/W3 — telemetry/API failure was already structurally unable
      to affect `region-node`'s tick progression)
