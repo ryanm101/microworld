@@ -1,7 +1,9 @@
 import type {
+  ActionValueStats,
   ApiResult,
   ClockHistoryEntry,
   ClockHistoryResponse,
+  CognitiveSummary,
   IndividualDetail,
   IndividualSummary,
   ReplaySnapshot,
@@ -111,6 +113,32 @@ function isIndividualDetail(value: unknown): value is IndividualDetail {
   );
 }
 
+function isActionValueStats(value: unknown): value is ActionValueStats {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.action_index === 'number' &&
+    typeof v.mean_abs === 'number' &&
+    typeof v.max_abs === 'number' &&
+    typeof v.min_abs === 'number'
+  );
+}
+
+function isCognitiveSummary(value: unknown): value is CognitiveSummary {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.architecture === 'string' &&
+    (v.learned_entries === null || typeof v.learned_entries === 'number') &&
+    Array.isArray(v.per_action) &&
+    v.per_action.every(isActionValueStats)
+  );
+}
+
 async function fetchJson<T>(
   url: string,
   isValid: (value: unknown) => value is T,
@@ -183,5 +211,18 @@ export function fetchIndividualDetail(
   return fetchJson(
     `${apiBase}/worlds/${encodeURIComponent(worldId)}/replay/${encodeURIComponent(regionId)}/${encodeURIComponent(tick)}/individuals/${encodeURIComponent(individualId)}`,
     isIndividualDetail,
+  );
+}
+
+export function fetchCognitiveSummary(
+  apiBase: string,
+  worldId: string,
+  regionId: string,
+  tick: string,
+  individualId: string,
+): Promise<ApiResult<CognitiveSummary>> {
+  return fetchJson(
+    `${apiBase}/worlds/${encodeURIComponent(worldId)}/replay/${encodeURIComponent(regionId)}/${encodeURIComponent(tick)}/individuals/${encodeURIComponent(individualId)}/cognitive`,
+    isCognitiveSummary,
   );
 }

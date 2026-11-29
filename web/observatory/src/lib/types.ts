@@ -64,6 +64,24 @@ export type IndividualDetail = {
   parent_b: number | null;
 };
 
+export type ActionValueStats = {
+  action_index: number;
+  mean_abs: number;
+  max_abs: number;
+  min_abs: number;
+};
+
+export type CognitiveSummary = {
+  architecture: string;
+  /** Number of learned (state, action) entries for table-based
+   * architectures (Tabular); `null` for architectures with no such
+   * notion (dense weight matrices, or no learned state at all). */
+  learned_entries: number | null;
+  /** One entry per action with learned value data. Empty for Random
+   * — never fabricated to look like there's something to show. */
+  per_action: ActionValueStats[];
+};
+
 /** Discriminated union — every API call resolves to exactly one of these,
  * so consumers get type narrowing instead of checking multiple nullable
  * fields. */

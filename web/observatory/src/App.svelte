@@ -7,6 +7,7 @@
   import WorldCanvas from './components/WorldCanvas.svelte';
   import ReplayPanel from './components/ReplayPanel.svelte';
   import IndividualDetailPanel from './components/IndividualDetailPanel.svelte';
+  import CognitiveView from './components/CognitiveView.svelte';
 
   // Config, not hardcoded: set via .env / VITE_* at build time.
   const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080';
@@ -75,6 +76,13 @@
       bind:selectedIndividualId
     />
     <IndividualDetailPanel
+      {apiBase}
+      worldId={activeWorldId}
+      regionId={replayRegionId}
+      tick={replayTick}
+      individualId={selectedIndividualId}
+    />
+    <CognitiveView
       {apiBase}
       worldId={activeWorldId}
       regionId={replayRegionId}
