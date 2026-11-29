@@ -1118,6 +1118,169 @@ mod tests {
         assert!(!lifespans.is_empty());
     }
 
+    /// True if hunger/energy are far enough into the starvation/
+    /// exhaustion zone that `apply_metabolic_consequences` would apply
+    /// damage *this* tick. Pure and hand-testable before trusting it on
+    /// a real run — see the test immediately below.
+    fn in_metabolic_danger_zone(hunger: f32, energy: f32, config: &MetabolicConfig) -> bool {
+        hunger >= config.starvation_hunger_threshold || energy <= config.exhaustion_energy_threshold
+    }
+
+    #[test]
+    fn in_metabolic_danger_zone_matches_the_real_threshold_boundaries() {
+        let config = MetabolicConfig::default();
+        assert!(!in_metabolic_danger_zone(0.5, 0.5, &config));
+        assert!(in_metabolic_danger_zone(
+            config.starvation_hunger_threshold,
+            0.5,
+            &config
+        ));
+        assert!(!in_metabolic_danger_zone(
+            config.starvation_hunger_threshold - 0.01,
+            0.5,
+            &config
+        ));
+        assert!(in_metabolic_danger_zone(
+            0.5,
+            config.exhaustion_energy_threshold,
+            &config
+        ));
+        assert!(!in_metabolic_danger_zone(
+            0.5,
+            config.exhaustion_energy_threshold + 0.01,
+            &config
+        ));
+        // both at once must still count as exactly one danger tick, not
+        // double-counted by the caller (the caller increments once per
+        // tick based on this single bool, not once per triggered zone).
+        assert!(in_metabolic_danger_zone(
+            config.starvation_hunger_threshold,
+            config.exhaustion_energy_threshold,
+            &config
+        ));
+    }
+
+    /// Diagnostic, not a pass/fail test: tests the hypothesis that
+    /// tabular's higher movement rate (51% of ticks vs. random's ~14%,
+    /// per `docs/experiments/learning-signal-diagnosis.md`) burns
+    /// through hunger/energy faster between successful `Ingest`s,
+    /// producing more *time spent inside the binary damage-threshold
+    /// zone* despite tabular's 9x better foraging success rate — a
+    /// specific, narrower claim than "net energy balance" (ruled out:
+    /// movement has no energy cost distinct from any other action in
+    /// this tick loop, see `project_food_and_energy_gap.md`'s second
+    /// round). See docs/experiments/learning-signal-diagnosis.md.
+    #[test]
+    fn diagnostic_danger_zone_time_random_vs_tabular() {
+        let metabolic_config = MetabolicConfig::default();
+        for kind in [BrainKind::Random, BrainKind::Tabular] {
+            let mut total_ticks_alive: u64 = 0;
+            let mut total_danger_ticks: u64 = 0;
+            let mut total_damage: f64 = 0.0;
+
+            for seed_offset in 0..DEFAULT_SEED_COUNT {
+                let seed = DEFAULT_SEED_BASE + seed_offset;
+                let region_id = RegionId::new(0);
+                let map = generate_region(seed, region_id);
+                let mut food = ForagingGrid::generate(&map, &ForagingConfig::default(), seed);
+                let start = first_passable_tile(&map);
+                let lifespan_range = LifespanRange::default();
+                let founders = generate_founders(seed, region_id, 20);
+
+                for founder in founders {
+                    let mut brain =
+                        kind.spawn(seed ^ founder.id.value().wrapping_mul(0x9E3779B97F4A7C15));
+                    let mut biology = founder.biology;
+                    let mut position = start;
+                    let mut pending: Option<(Observation, motor::ActionIntent, f32)> = None;
+                    let mut mem =
+                        memory::SpatialMemory::new(memory::SpatialMemoryConfig::default());
+
+                    for _tick in 0..DEFAULT_TICKS {
+                        if !biology.is_alive() {
+                            break;
+                        }
+                        total_ticks_alive += 1;
+                        food.regenerate_all();
+                        let forage_signal =
+                            food.nearest_within(position.x, position.y, FOOD_SENSING_RANGE);
+                        let spatial_signal = spatial_memory_signal(position, &mem);
+                        let observation = sense(&biology, forage_signal, spatial_signal);
+                        let action = brain.decide(&observation);
+
+                        if let Some((prev_obs, prev_action, prev_reward)) = pending.take() {
+                            brain.learn(&Experience {
+                                observation: prev_obs,
+                                action: prev_action,
+                                reward: prev_reward,
+                                next_observation: observation,
+                                next_action: Some(action),
+                                terminal: false,
+                            });
+                        }
+
+                        let before = biology;
+                        if let ActionKind::Move(_) = action.kind {
+                            if let Ok(new_pos) = evaluate_action(action, true, position, &map) {
+                                position = new_pos;
+                            }
+                        } else if matches!(action.kind, ActionKind::Ingest) {
+                            let consumed = food.consume_at(position.x, position.y, 0.3);
+                            if consumed > 0.0 {
+                                let _ = biology.adjust_hunger(-consumed);
+                                let _ =
+                                    biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+                                mem.remember(
+                                    (position.x as i32, position.y as i32),
+                                    consumed,
+                                    _tick as u64,
+                                );
+                            }
+                        }
+                        let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
+                        let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
+
+                        // Measure danger-zone membership and the health
+                        // this tick's consequence actually removes,
+                        // *before* applying it for real, using the same
+                        // threshold logic apply_metabolic_consequences
+                        // uses internally.
+                        if in_metabolic_danger_zone(
+                            biology.hunger(),
+                            biology.energy(),
+                            &metabolic_config,
+                        ) {
+                            total_danger_ticks += 1;
+                            let health_before = biology.health();
+                            apply_metabolic_consequences(&mut biology, &metabolic_config);
+                            total_damage += f64::from(health_before - biology.health());
+                        } else {
+                            apply_metabolic_consequences(&mut biology, &metabolic_config);
+                        }
+                        let _ = biology.advance_age(1.0, lifespan_range.max_ticks);
+
+                        let delta = BiologicalDelta::between(&before, &biology);
+                        let reward = calculate_reward(&delta, &RewardWeights::default());
+                        pending = Some((observation, action, reward));
+                    }
+                }
+            }
+
+            let danger_fraction = total_danger_ticks as f64 / total_ticks_alive as f64;
+            let damage_per_danger_tick = if total_danger_ticks > 0 {
+                total_damage / total_danger_ticks as f64
+            } else {
+                0.0
+            };
+            println!(
+                "DIAGNOSTIC danger-zone [{}]: total_ticks_alive={total_ticks_alive} \
+                 danger_ticks={total_danger_ticks} danger_fraction={danger_fraction:.4} \
+                 total_damage={total_damage:.4} damage_per_danger_tick={damage_per_danger_tick:.4}",
+                kind.label(),
+            );
+        }
+    }
+
     /// Diagnostic: isolates whether tabular SARSA's null result is
     /// specific to the tabular architecture (a function-approximating
     /// brain that generalizes via shared weights, instead of needing
