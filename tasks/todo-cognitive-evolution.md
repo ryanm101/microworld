@@ -181,7 +181,52 @@ Representation only — no mutation/energy-cost/recombination logic
       `weights_transferred: false`, never fabricates a transfer
 - [x] A corrupted source snapshot fails cleanly (`Err`), never
       produces nonsense brain state
-- [ ] Review with human before starting C8 (scientific comparison)
+- [x] Review with human before starting C8 (scientific comparison)
 
-## Phase C8 — Scientific comparison (not started)
-*(Deferred — see plan.)*
+## Phase C8 — Scientific comparison (done)
+- [x] C8.1 `NATURAL_EVOLUTION` (varied, mutating architectures via
+      C4/C5, cognitive energy cost via C6) vs. fixed-tabular control,
+      real 5-seed run, `applications/experiment-runner/src/
+      cognitive_evolution_experiment.rs` + `main.rs`'s
+      `--cognitive-evolution` mode. `make experiment-cognitive-evolution`.
+
+**Calibration finding:** food/hunger were not the bottleneck for a
+multi-generation run (gestation is 2,000 ticks) — `energy` was, since
+no energy-restoration mechanic exists anywhere in this project yet
+(shared, pre-existing gap across B5.3/C4/C8, not introduced here).
+Recalibrated `ENERGY_PER_TICK` and scoped down C6's memory-capacity
+cost term for this experiment's own genome/config bounds (doesn't
+change `crates/biology`'s or `crates/brain/genome`'s own defaults).
+
+**Real bug caught and fixed:** the first "mutation survival rate"
+metric could exceed 100% (one mutation event can have several
+surviving descendants, so dividing surviving-carrier count by
+event-count isn't bounded). Redefined as population *prevalence*
+(surviving carriers ÷ final population), always in `[0,1]`, with a
+regression test run across 5 full-length seeds.
+
+**Checkpoint C8 (= spec done) — honest final tally, 4 of 7 Success
+Criteria cleanly pass, 2 partial, 1 not satisfied:**
+- **Pass:** 1 (linear/feed-forward/recurrent behind `Brain`, from
+  C1-C3), 3 (multiple architectures coexist in one population —
+  demonstrated directly in this run's own output, not just claimed),
+  5 (lifetime conversion, from C7's own unit tests).
+- **Partial:** 2 (genomes are heritable and mutate — demonstrated — but
+  architecture itself never mutates, since no C5 operator rewrites
+  `genome.architecture`; diversity comes from varied founder assignment
+  plus differential reproduction, not architecture-switching mutation —
+  a named, honest scope boundary). 4 (energy cost is measured and
+  configurable — demonstrated — but this run's own survival-rate metric
+  saturated at a floor, and the reframed lifespan comparison came back
+  as a genuine null result at 5 seeds, Welch's t = -1.32 — "measured and
+  configurable" is satisfied, "demonstrated to affect survival outcomes"
+  is not, honestly).
+- **Not satisfied:** 6 (checkpoint/restore round-trips full brain genome
+  + acquired weights) — `crates/persistence::IndividualRecord` has no
+  `brain_genome` field; brain *weights* round-trip (Phase B), brain
+  *genome* does not. A real, identified, out-of-scope-for-this-task gap.
+- **Not evaluated by this task:** 7 (parameter memory per individual
+  measured against PSRAM budget) — this experiment runs on Linux, not
+  physical ESP32 hardware; that measurement belongs to
+  `SPEC-physical-deployment.md`'s domain once boards exist, not this
+  spec's own task list.

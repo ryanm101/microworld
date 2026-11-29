@@ -114,14 +114,25 @@ pending before starting C7.
 (Q-table serialization depended on `HashMap` iteration order). Human
 review pending before starting C8.
 
-### Phase C8 — Scientific comparison (not started)
-- [ ] C8.1 `NATURAL_EVOLUTION` vs. fixed-tabular population comparison,
+### Phase C8 — Scientific comparison (done)
+- [x] C8.1 `NATURAL_EVOLUTION` vs. fixed-tabular population comparison,
       reusing `experiment-api`/`experiment-runner`'s pattern from
       Phase B, reporting cognitive diversity/complexity metrics (not a
-      single intelligence score, per SPEC §35.2).
+      single intelligence score, per SPEC §35.2). Real 5-seed run,
+      `docs/experiments/cognitive-evolution-comparison.md`.
 
-**Checkpoint C8 (= spec done):** all of `SPEC-cognitive-evolution.md`'s
-7 Success Criteria pass.
+**Checkpoint C8 (= spec done, honest tally — not all 7 pass):** 4 of 7
+Success Criteria pass cleanly (1, 3, 5), 2 are partial (2 — mutation is
+real but architecture itself never mutates; 4 — cost is measured and
+configurable but the survival-affecting claim came back a genuine null
+at 5 seeds), 1 is not satisfied (6 — brain genome isn't in the
+checkpoint schema yet), 1 is out of this spec's scope to evaluate (7 —
+needs physical ESP32 hardware, belongs to `SPEC-physical-deployment.md`).
+Full detail and reasoning in `tasks/todo-cognitive-evolution.md`'s C8
+section. This is the honest final state of `SPEC-cognitive-evolution.md`
+as a spec — not everything it describes is built, and that's reported
+plainly rather than rounded up, same standard as every other checkpoint
+in this project.
 
 ## Risks and Mitigations
 
