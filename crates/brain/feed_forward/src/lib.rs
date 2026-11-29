@@ -181,6 +181,49 @@ impl FeedForwardBrain {
         &self.config
     }
 
+    /// Decode a [`brain_api::BrainSnapshot`] into a human-observable
+    /// [`brain_api::CognitiveSummary`] without needing the original
+    /// [`FeedForwardConfig`] — `hidden_size` is read directly from the
+    /// payload's own vector lengths, not asserted against a caller-
+    /// supplied config. Per-action stats summarize the *output layer*
+    /// (`w2`) weight magnitude — the hidden layer (`w1`) isn't
+    /// per-action, so it isn't represented per-action here.
+    pub fn summarize(
+        snapshot: &brain_api::BrainSnapshot,
+    ) -> Result<brain_api::CognitiveSummary, FromSnapshotError> {
+        if snapshot.architecture != brain_api::BrainArchitecture::FeedForward {
+            return Err(FromSnapshotError::WrongArchitecture {
+                found: snapshot.architecture,
+            });
+        }
+        let (_w1, _b1, w2, _b2): SerializedPayload = postcard::from_bytes(&snapshot.payload)
+            .map_err(|err| FromSnapshotError::Decode {
+                message: err.to_string(),
+            })?;
+
+        let per_action = w2
+            .iter()
+            .enumerate()
+            .map(|(action_index, row)| {
+                let abs_values: Vec<f32> = row.iter().map(|w| w.abs()).collect();
+                let count = abs_values.len().max(1) as f32;
+                let sum: f32 = abs_values.iter().sum();
+                brain_api::ActionValueStats {
+                    action_index,
+                    mean_abs: sum / count,
+                    max_abs: abs_values.iter().cloned().fold(0.0, f32::max),
+                    min_abs: abs_values.iter().cloned().fold(f32::MAX, f32::min),
+                }
+            })
+            .collect();
+
+        Ok(brain_api::CognitiveSummary {
+            architecture: brain_api::BrainArchitecture::FeedForward,
+            learned_entries: None,
+            per_action,
+        })
+    }
+
     /// Runs the forward pass, returning `(hidden, outputs)` so `learn`
     /// can backprop without redoing the forward pass.
     fn forward(&self, observation: &Observation) -> (Vec<f32>, [f32; ALL_ACTIONS.len()]) {
@@ -573,5 +616,52 @@ mod tests {
                 expected: 8
             })
         ));
+    }
+
+    #[test]
+    fn summarize_reports_real_output_layer_magnitudes_per_action() {
+        let config = FeedForwardConfig {
+            learning_rate: 0.001,
+            discount_factor: 0.9,
+            exploration_rate: 0.0,
+            weight_init_scale: 1.0,
+            hidden_size: 8,
+        };
+        let brain = FeedForwardBrain::new(11, config);
+        let snapshot = brain.snapshot();
+        let summary = FeedForwardBrain::summarize(&snapshot).unwrap();
+
+        assert_eq!(
+            summary.architecture,
+            brain_api::BrainArchitecture::FeedForward
+        );
+        assert_eq!(summary.learned_entries, None);
+        assert_eq!(summary.per_action.len(), ALL_ACTIONS.len());
+        assert!(summary.per_action.iter().any(|s| s.max_abs > 0.0));
+    }
+
+    #[test]
+    fn summarize_rejects_wrong_architecture_tag() {
+        let wrong = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Tabular,
+            payload: vec![],
+        };
+        let result = FeedForwardBrain::summarize(&wrong);
+        assert!(matches!(
+            result,
+            Err(FromSnapshotError::WrongArchitecture {
+                found: brain_api::BrainArchitecture::Tabular
+            })
+        ));
+    }
+
+    #[test]
+    fn summarize_rejects_truncated_payload_bytes() {
+        let truncated = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::FeedForward,
+            payload: vec![1, 2, 3],
+        };
+        let result = FeedForwardBrain::summarize(&truncated);
+        assert!(matches!(result, Err(FromSnapshotError::Decode { .. })));
     }
 }
