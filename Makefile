@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution observability-up observability-down observability-integration-test
+.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution experiment-scarcity observability-up observability-down observability-integration-test
 
 build: build-linux build-esp32
 
@@ -84,6 +84,15 @@ experiment-cognitive-evolution:
 # check printed to stdout only, doesn't touch the report file.
 experiment-communication-influence:
 	cargo run -p experiment-runner --release -- --communication-influence $(if $(SEED),--seed $(SEED))
+
+# Scarcity: does resource depletion change learned *behaviour*, not
+# just survival outcome (master acceptance criterion). `make
+# experiment-scarcity`: full 5-seed abundant-vs-scarce comparison,
+# writes docs/experiments/scarcity-behavior.md. No single-seed mode —
+# this experiment reports aggregate behavioural statistics, not a
+# per-seed spot check.
+experiment-scarcity:
+	cargo run -p experiment-runner --release -- --scarcity
 
 # Web-observatory (SPEC-web-observatory.md) support infra: real Mosquitto
 # + Postgres via Podman, independent of the simulation cluster (cluster-up/
