@@ -95,6 +95,7 @@ const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
 pub enum BrainKind {
     Random,
     Tabular,
+    Linear,
 }
 
 impl BrainKind {
@@ -102,6 +103,7 @@ impl BrainKind {
         match self {
             BrainKind::Random => "random",
             BrainKind::Tabular => "tabular-sarsa",
+            BrainKind::Linear => "linear",
         }
     }
 
@@ -109,6 +111,10 @@ impl BrainKind {
         match self {
             BrainKind::Random => Box::new(brain_random::RandomBrain::new(seed)),
             BrainKind::Tabular => Box::new(brain_tabular::TabularBrain::with_defaults(seed)),
+            BrainKind::Linear => Box::new(brain_linear::LinearBrain::new(
+                seed,
+                brain_linear::LinearConfig::default(),
+            )),
         }
     }
 }
@@ -984,6 +990,284 @@ mod tests {
                 dy.signum(),
                 true_dy.signum() as f32,
                 "dy must point back toward the patch, not away from it"
+            );
+        }
+    }
+
+    /// Diagnostic, not a pass/fail test: measures what the tabular
+    /// brain's Q-table actually does over a realistic individual
+    /// lifetime, to distinguish "the algorithm never gets a chance to
+    /// learn" (near-zero state revisitation) from "it learns but the
+    /// reward signal doesn't favour it" (revisitation is real but the
+    /// policy doesn't improve). See docs/experiments/learning-signal-diagnosis.md.
+    #[test]
+    fn diagnostic_tabular_state_revisitation_and_reward_trend() {
+        let seed = DEFAULT_SEED_BASE;
+        let region_id = RegionId::new(0);
+        let map = generate_region(seed, region_id);
+        let mut food = ForagingGrid::generate(&map, &ForagingConfig::default(), seed);
+        let start = first_passable_tile(&map);
+        let metabolic_config = MetabolicConfig::default();
+        let lifespan_range = LifespanRange::default();
+
+        let founders = generate_founders(seed, region_id, 20);
+        let mut total_decisions: u64 = 0;
+        let mut total_new_entries: u64 = 0;
+        let mut lifespans: Vec<u32> = Vec::new();
+        let mut first_half_rewards: Vec<f64> = Vec::new();
+        let mut second_half_rewards: Vec<f64> = Vec::new();
+
+        for founder in founders {
+            let mut brain = brain_tabular::TabularBrain::with_defaults(
+                seed ^ founder.id.value().wrapping_mul(0x9E3779B97F4A7C15),
+            );
+            let mut biology = founder.biology;
+            let mut position = start;
+            let mut pending: Option<(Observation, motor::ActionIntent, f32)> = None;
+            let mut mem = memory::SpatialMemory::new(memory::SpatialMemoryConfig::default());
+            let mut lifetime_rewards: Vec<f64> = Vec::new();
+            let mut ticks_alive: u32 = 0;
+
+            for _tick in 0..DEFAULT_TICKS {
+                if !biology.is_alive() {
+                    break;
+                }
+                ticks_alive += 1;
+                food.regenerate_all();
+                let forage_signal = food.nearest_within(position.x, position.y, FOOD_SENSING_RANGE);
+                let spatial_signal = spatial_memory_signal(position, &mem);
+                let observation = sense(&biology, forage_signal, spatial_signal);
+
+                let before_len = brain.q_table_len();
+                let action = brain.decide(&observation);
+                total_decisions += 1;
+
+                if let Some((prev_obs, prev_action, prev_reward)) = pending.take() {
+                    brain.learn(&Experience {
+                        observation: prev_obs,
+                        action: prev_action,
+                        reward: prev_reward,
+                        next_observation: observation,
+                        next_action: Some(action),
+                        terminal: false,
+                    });
+                    // learn() is where a (state, action) pair actually
+                    // gets written into the table — check growth here,
+                    // not after decide(), which only reads.
+                    let after_len = brain.q_table_len();
+                    if after_len > before_len {
+                        total_new_entries += 1;
+                    }
+                }
+
+                let before = biology;
+                if let ActionKind::Move(_) = action.kind {
+                    if let Ok(new_pos) = evaluate_action(action, true, position, &map) {
+                        position = new_pos;
+                    }
+                } else if matches!(action.kind, ActionKind::Ingest) {
+                    let consumed = food.consume_at(position.x, position.y, 0.3);
+                    if consumed > 0.0 {
+                        let _ = biology.adjust_hunger(-consumed);
+                        let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+                        mem.remember(
+                            (position.x as i32, position.y as i32),
+                            consumed,
+                            _tick as u64,
+                        );
+                    }
+                }
+                let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
+                let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
+                apply_metabolic_consequences(&mut biology, &metabolic_config);
+                let _ = biology.advance_age(1.0, lifespan_range.max_ticks);
+
+                let delta = BiologicalDelta::between(&before, &biology);
+                let reward = calculate_reward(&delta, &RewardWeights::default());
+                lifetime_rewards.push(reward as f64);
+                pending = Some((observation, action, reward));
+            }
+
+            lifespans.push(ticks_alive);
+            let mid = lifetime_rewards.len() / 2;
+            first_half_rewards.extend(&lifetime_rewards[..mid]);
+            second_half_rewards.extend(&lifetime_rewards[mid..]);
+        }
+
+        let revisit_rate = if total_decisions > 0 {
+            1.0 - (total_new_entries as f64 / total_decisions as f64)
+        } else {
+            0.0
+        };
+        let mean_lifespan: f64 =
+            lifespans.iter().map(|&l| l as f64).sum::<f64>() / lifespans.len() as f64;
+
+        println!(
+            "DIAGNOSTIC: decisions={total_decisions} new_entries={total_new_entries} \
+             revisit_rate={revisit_rate:.4} mean_lifespan_ticks={mean_lifespan:.1} \
+             first_half_mean_reward={:.5} second_half_mean_reward={:.5}",
+            mean(&first_half_rewards),
+            mean(&second_half_rewards),
+        );
+
+        // Not a tight assertion on the numbers (this is a diagnostic,
+        // the printed values are the actual finding) — just confirm
+        // the run executed for real (nonzero decisions, at least one
+        // individual survived long enough to produce data).
+        assert!(total_decisions > 0);
+        assert!(!lifespans.is_empty());
+    }
+
+    /// Diagnostic: isolates whether tabular SARSA's null result is
+    /// specific to the tabular architecture (a function-approximating
+    /// brain that generalizes via shared weights, instead of needing
+    /// many repeats of the exact discretized state, should behave
+    /// differently) or a property of the environment/reward signal
+    /// that would affect any architecture equally.
+    #[test]
+    fn diagnostic_three_way_survival_comparison_random_tabular_linear() {
+        let mut survival: HashMap<&'static str, Vec<f64>> = HashMap::new();
+        for kind in [BrainKind::Random, BrainKind::Tabular, BrainKind::Linear] {
+            let mut rates = Vec::new();
+            for seed_offset in 0..DEFAULT_SEED_COUNT {
+                let seed = DEFAULT_SEED_BASE + seed_offset;
+                let metrics = run_and_measure(
+                    seed,
+                    kind,
+                    DEFAULT_TICKS,
+                    DEFAULT_REGION_COUNT,
+                    DEFAULT_FOUNDERS_PER_REGION,
+                );
+                rates.push(metrics.survival_rate());
+            }
+            println!(
+                "DIAGNOSTIC 3-way [{}]: rates={:?} mean={:.4}",
+                kind.label(),
+                rates,
+                mean(&rates)
+            );
+            survival.insert(kind.label(), rates);
+        }
+        let random = &survival["random"];
+        let tabular = &survival["tabular-sarsa"];
+        let linear = &survival["linear"];
+        println!(
+            "DIAGNOSTIC 3-way Welch's t: tabular-vs-random={:?} linear-vs-random={:?}",
+            welch_t_statistic(tabular, random),
+            welch_t_statistic(linear, random)
+        );
+        assert_eq!(random.len(), DEFAULT_SEED_COUNT as usize);
+    }
+
+    /// Diagnostic: does a trained brain degenerate into disproportionately
+    /// choosing one locally-rewarding action (e.g. `Ingest`) regardless of
+    /// context, instead of learning to navigate toward food first? A
+    /// pure delta-based reward never penalises a failed `Ingest` beyond
+    /// the universal per-tick metabolic drain every action already pays
+    /// — so "always try to eat" has no worse expected value than any
+    /// other non-productive action, and SARSA/linear credit assignment
+    /// across a multi-step Move-then-Ingest chain is much harder to
+    /// learn than that single-step "it's never actively bad" fact.
+    #[test]
+    fn diagnostic_action_distribution_tabular_vs_random() {
+        for kind in [BrainKind::Random, BrainKind::Tabular] {
+            let seed = DEFAULT_SEED_BASE;
+            let region_id = RegionId::new(0);
+            let map = generate_region(seed, region_id);
+            let mut food = ForagingGrid::generate(&map, &ForagingConfig::default(), seed);
+            let start = first_passable_tile(&map);
+            let metabolic_config = MetabolicConfig::default();
+            let lifespan_range = LifespanRange::default();
+            let founders = generate_founders(seed, region_id, 20);
+
+            let mut action_counts: HashMap<&'static str, u64> = HashMap::new();
+            let mut total: u64 = 0;
+            let mut successful_ingests: u64 = 0;
+            let mut attempted_ingests: u64 = 0;
+
+            for founder in founders {
+                let mut brain =
+                    kind.spawn(seed ^ founder.id.value().wrapping_mul(0x9E3779B97F4A7C15));
+                let mut biology = founder.biology;
+                let mut position = start;
+                let mut pending: Option<(Observation, motor::ActionIntent, f32)> = None;
+                let mut mem = memory::SpatialMemory::new(memory::SpatialMemoryConfig::default());
+
+                for _tick in 0..DEFAULT_TICKS {
+                    if !biology.is_alive() {
+                        break;
+                    }
+                    food.regenerate_all();
+                    let forage_signal =
+                        food.nearest_within(position.x, position.y, FOOD_SENSING_RANGE);
+                    let spatial_signal = spatial_memory_signal(position, &mem);
+                    let observation = sense(&biology, forage_signal, spatial_signal);
+                    let action = brain.decide(&observation);
+                    total += 1;
+                    let label = match action.kind {
+                        ActionKind::Move(_) => "Move",
+                        ActionKind::Rotate(_) => "Rotate",
+                        ActionKind::Grasp => "Grasp",
+                        ActionKind::Release => "Release",
+                        ActionKind::Ingest => "Ingest",
+                        ActionKind::Rest => "Rest",
+                        ActionKind::Vocalise(_) => "Vocalise",
+                        ActionKind::NoOp => "NoOp",
+                        _ => "Other",
+                    };
+                    *action_counts.entry(label).or_insert(0) += 1;
+
+                    if let Some((prev_obs, prev_action, prev_reward)) = pending.take() {
+                        brain.learn(&Experience {
+                            observation: prev_obs,
+                            action: prev_action,
+                            reward: prev_reward,
+                            next_observation: observation,
+                            next_action: Some(action),
+                            terminal: false,
+                        });
+                    }
+
+                    let before = biology;
+                    if let ActionKind::Move(_) = action.kind {
+                        if let Ok(new_pos) = evaluate_action(action, true, position, &map) {
+                            position = new_pos;
+                        }
+                    } else if matches!(action.kind, ActionKind::Ingest) {
+                        attempted_ingests += 1;
+                        let consumed = food.consume_at(position.x, position.y, 0.3);
+                        if consumed > 0.0 {
+                            successful_ingests += 1;
+                            let _ = biology.adjust_hunger(-consumed);
+                            let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+                            mem.remember(
+                                (position.x as i32, position.y as i32),
+                                consumed,
+                                _tick as u64,
+                            );
+                        }
+                    }
+                    let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
+                    let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
+                    apply_metabolic_consequences(&mut biology, &metabolic_config);
+                    let _ = biology.advance_age(1.0, lifespan_range.max_ticks);
+                    let delta = BiologicalDelta::between(&before, &biology);
+                    let reward = calculate_reward(&delta, &RewardWeights::default());
+                    pending = Some((observation, action, reward));
+                }
+            }
+
+            let ingest_success_rate = if attempted_ingests > 0 {
+                successful_ingests as f64 / attempted_ingests as f64
+            } else {
+                0.0
+            };
+            println!(
+                "DIAGNOSTIC action-distribution [{}]: total={total} counts={action_counts:?} \
+                 ingest_attempts={attempted_ingests} ({:.1}% of actions) \
+                 ingest_success_rate={ingest_success_rate:.4}",
+                kind.label(),
+                100.0 * attempted_ingests as f64 / total as f64,
             );
         }
     }
