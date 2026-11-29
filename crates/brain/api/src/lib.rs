@@ -23,7 +23,7 @@ use senses::Observation;
 /// not inserted among the existing 13, so every previously-assigned
 /// index is unchanged — the exact invariant this const's own doc
 /// comment above requires when growing it.
-pub const ALL_ACTIONS: [ActionKind; 21] = [
+pub const ALL_ACTIONS: [ActionKind; 27] = [
     ActionKind::Move(Direction::North),
     ActionKind::Move(Direction::South),
     ActionKind::Move(Direction::East),
@@ -45,6 +45,14 @@ pub const ALL_ACTIONS: [ActionKind; 21] = [
     ActionKind::Vocalise(5),
     ActionKind::Vocalise(6),
     ActionKind::Vocalise(7),
+    // Appended at the end, same invariant as the Vocalise block above:
+    // every previously-assigned index (0-20) is unchanged.
+    ActionKind::Strike(Direction::North),
+    ActionKind::Strike(Direction::South),
+    ActionKind::Strike(Direction::East),
+    ActionKind::Strike(Direction::West),
+    ActionKind::Manipulate,
+    ActionKind::PhysicalInteraction,
 ];
 
 /// The index of `action` within [`ALL_ACTIONS`].
@@ -54,7 +62,7 @@ pub const ALL_ACTIONS: [ActionKind; 21] = [
 /// in `ALL_ACTIONS` — which should be unreachable for any `ActionKind`
 /// constructed through the `motor` crate's own public API, since that
 /// enum has exactly this many variants today. A future `motor` release
-/// that adds a 14th variant without updating `ALL_ACTIONS` here would
+/// that adds another variant without updating `ALL_ACTIONS` here would
 /// hit this panic rather than silently miscounting it.
 pub fn action_index(action: ActionKind) -> usize {
     ALL_ACTIONS
@@ -196,8 +204,11 @@ mod tests {
         ] {
             assert!(ALL_ACTIONS.contains(&ActionKind::Move(direction)));
             assert!(ALL_ACTIONS.contains(&ActionKind::Rotate(direction)));
+            assert!(ALL_ACTIONS.contains(&ActionKind::Strike(direction)));
         }
-        assert_eq!(ALL_ACTIONS.len(), 21);
+        assert!(ALL_ACTIONS.contains(&ActionKind::Manipulate));
+        assert!(ALL_ACTIONS.contains(&ActionKind::PhysicalInteraction));
+        assert_eq!(ALL_ACTIONS.len(), 27);
     }
 
     #[test]

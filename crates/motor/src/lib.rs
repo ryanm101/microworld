@@ -50,6 +50,28 @@ pub enum ActionKind {
     Vocalise(u8),
     Rest,
     NoOp,
+    /// Physical force against an adjacent target. `motor` has no
+    /// dependency on `social` (same reasoning as `Vocalise`/
+    /// `communication`: the crate that owns the consequence depends on
+    /// `motor`, not the other way around), so this only names the
+    /// *intent* — a tick loop decides whether a target exists and, if
+    /// so, calls `social::inflict_injury` itself. See
+    /// `docs/mechanics/motor-strike-manipulate-interaction.md`.
+    Strike(Direction),
+    /// Combine/separate/attach carried or adjacent materials. Same
+    /// shape as `Strike`: `motor` names the intent, a tick loop with
+    /// access to `materials::interactions` decides the actual physical
+    /// consequence.
+    Manipulate,
+    /// Proximity-based physical contact with another individual — the
+    /// precondition for emergent social bonding/reproduction, not a
+    /// `Mate` command. Per SPEC-survival-learning.md's "no high-level
+    /// commands" rule, this only asserts "I am in contact," never
+    /// "reproduce" — whether anything results is entirely up to
+    /// `reproduction`'s existing fertility/gestation gating in whatever
+    /// tick loop observes two individuals both choosing this action
+    /// while adjacent.
+    PhysicalInteraction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -161,7 +183,10 @@ pub fn evaluate_action_with(
         | ActionKind::Ingest
         | ActionKind::Vocalise(_)
         | ActionKind::Rest
-        | ActionKind::NoOp => Ok(position),
+        | ActionKind::NoOp
+        | ActionKind::Strike(_)
+        | ActionKind::Manipulate
+        | ActionKind::PhysicalInteraction => Ok(position),
     }
 }
 
@@ -370,6 +395,35 @@ mod tests {
         for kind in [ActionKind::Rest, ActionKind::NoOp] {
             let result = evaluate_action(ActionIntent { kind }, true, position, &region);
             assert_eq!(result, Ok(position));
+        }
+    }
+
+    #[test]
+    fn strike_manipulate_and_physical_interaction_are_legal_for_a_living_individual_and_never_move_it(
+    ) {
+        let region = geography::generate_region(1, RegionId::new(0));
+        let position = LocalPosition { x: 10, y: 10 };
+        for kind in [
+            ActionKind::Strike(Direction::North),
+            ActionKind::Manipulate,
+            ActionKind::PhysicalInteraction,
+        ] {
+            let result = evaluate_action(ActionIntent { kind }, true, position, &region);
+            assert_eq!(result, Ok(position));
+        }
+    }
+
+    #[test]
+    fn a_dead_individual_cannot_strike_manipulate_or_physically_interact() {
+        let region = geography::generate_region(1, RegionId::new(0));
+        let position = LocalPosition { x: 10, y: 10 };
+        for kind in [
+            ActionKind::Strike(Direction::South),
+            ActionKind::Manipulate,
+            ActionKind::PhysicalInteraction,
+        ] {
+            let result = evaluate_action(ActionIntent { kind }, false, position, &region);
+            assert_eq!(result, Err(ActionError::IndividualIsDead));
         }
     }
 }

@@ -16,6 +16,8 @@ motor = { path = "../../crates/motor" }
 genome = { path = "../../crates/genome" }
 reproduction = { path = "../../crates/reproduction" }
 migration = { path = "../../crates/migration" }
+social = { path = "../../crates/social" }
+materials = { path = "../../crates/materials" }
 brain-api = { path = "../../crates/brain/api" }
 brain-random = { path = "../../crates/brain/random" }
 brain-tabular = { path = "../../crates/brain/tabular" }
