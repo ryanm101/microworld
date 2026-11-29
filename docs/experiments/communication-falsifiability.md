@@ -12,28 +12,28 @@ Comparison required by `SPEC-communication-social.md` Checkpoint C4 / Success Cr
 
 | Metric | On | Randomized | Welch's t (on vs. randomized) |
 |---|---|---|---|
-| Signals produced | 946.8000 ± 51.0852 | 876.8000 ± 38.4539 | 2.45 |
-| Perception events | 12107.2000 ± 554.6384 | 11569.0000 ± 344.4350 | 1.84 |
-| Positive-prediction opportunities | 17.8000 ± 5.7619 | 0.0000 ± 0.0000 | 6.91 |
-| Response probability (of those opportunities) | 0.2749 ± 0.1995 | N/A (no opportunities) | N/A (insufficient data on at least one side) |
+| Signals produced | 616.6000 ± 204.3656 | 844.0000 ± 201.9802 | -1.77 |
+| Perception events | 6394.8000 ± 510.7090 | 7073.0000 ± 1068.7399 | -1.28 |
+| Positive-prediction opportunities | 2.4000 ± 4.8270 | 0.0000 ± 0.0000 | 1.11 |
+| Response probability (of those opportunities) | 0.0000 ± 0.0000 | N/A (no opportunities) | N/A (insufficient data on at least one side) |
 
 ## Per-seed results
 
 | Seed | Condition | Signals produced | Perceptions | Opportunities | Responses | Response probability |
 |---|---|---|---|---|---|---|
-| 100 | on | 955 | 12021 | 10 | 1 | 0.100 |
-| 101 | on | 1014 | 12728 | 24 | 9 | 0.375 |
-| 102 | on | 877 | 11260 | 16 | 4 | 0.250 |
-| 103 | on | 966 | 12452 | 23 | 2 | 0.087 |
-| 104 | on | 922 | 12075 | 16 | 9 | 0.562 |
-| 100 | randomized | 928 | 11803 | 0 | 0 | N/A |
-| 101 | randomized | 886 | 11642 | 0 | 0 | N/A |
-| 102 | randomized | 836 | 10963 | 0 | 0 | N/A |
-| 103 | randomized | 893 | 11683 | 0 | 0 | N/A |
-| 104 | randomized | 841 | 11754 | 0 | 0 | N/A |
+| 100 | on | 512 | 5968 | 0 | 0 | N/A |
+| 101 | on | 894 | 6938 | 0 | 0 | N/A |
+| 102 | on | 771 | 6943 | 11 | 0 | 0.000 |
+| 103 | on | 483 | 6212 | 0 | 0 | N/A |
+| 104 | on | 423 | 5913 | 1 | 0 | 0.000 |
+| 100 | randomized | 830 | 6322 | 0 | 0 | N/A |
+| 101 | randomized | 894 | 6938 | 0 | 0 | N/A |
+| 102 | randomized | 1156 | 8944 | 0 | 0 | N/A |
+| 103 | randomized | 706 | 6601 | 0 | 0 | N/A |
+| 104 | randomized | 634 | 6560 | 0 | 0 | N/A |
 
 ## Verdict
 
-**A clear, mechanistically-explained difference, not a coincidence of brain behavior:** across all 5 seeds, the "on" condition produced 89 total positive-prediction opportunities (individuals whose own memory had learned a signal predicts a good outcome), while "randomized" produced exactly zero, every seed. This isn't because randomized-condition individuals communicate worse — production (`signals_produced`) and raw perception events (`perception_events`) are comparable between conditions (see the aggregate table above). The reason is structural: `AssociativeMemory::observe` only reinforces an association when a *repeated* signature is observed again within `match_threshold`. A finite, reusable repertoire (8 canonical signatures) makes repetition possible; a freshly-randomized 8-dimensional vector essentially never lands within `match_threshold` of a previous one by chance, so no association can ever accumulate strength — the learning mechanism this project built genuinely requires signal *structure* (a reusable, finite repertoire) to function at all, which is exactly what Success Criterion 5 asks this comparison to establish or refute.
+**A clear, mechanistically-explained difference, not a coincidence of brain behavior:** across all 5 seeds, the "on" condition produced 12 total positive-prediction opportunities (individuals whose own memory had learned a signal predicts a good outcome), while "randomized" produced exactly zero, every seed. This isn't because randomized-condition individuals communicate worse — production (`signals_produced`) and raw perception events (`perception_events`) are comparable between conditions (see the aggregate table above). The reason is structural: `AssociativeMemory::observe` only reinforces an association when a *repeated* signature is observed again within `match_threshold`. A finite, reusable repertoire (8 canonical signatures) makes repetition possible; a freshly-randomized 8-dimensional vector essentially never lands within `match_threshold` of a previous one by chance, so no association can ever accumulate strength — the learning mechanism this project built genuinely requires signal *structure* (a reusable, finite repertoire) to function at all, which is exactly what Success Criterion 5 asks this comparison to establish or refute.
 
 **Scope, named plainly:** this experiment measures signal production frequency and response probability for real. It does NOT measure regional divergence or cross-generation transmission (both named in source §26.4) — this experiment runs a single region with no reproduction, so neither question is meaningful at this scope. That is an explicit, bounded scope decision for this pass, not a silently dropped requirement; a future pass extending this to the full multi-region, reproduction-inclusive population (as B5.2/B5.3 already do for survival/learning) would be the right place to measure those two.

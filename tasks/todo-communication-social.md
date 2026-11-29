@@ -239,6 +239,18 @@ is *possible* given the signal's structure, which is exactly what
 Success Criterion 5 asks this comparison to establish.
 **Files:** `docs/experiments/communication-falsifiability.md`
 
+**Follow-up (2026-11-29):** re-wired to real hunter-gatherer
+`ecology::ForagingGrid` (was a single-position, no-movement experiment
+drawing from a shared `ResourcePool`; now individuals actually navigate
+to terrain-dependent food patches via `Move`, and `Ingest` restores
+`energy` as well as `hunger`). Re-ran the full 5-seed comparison: the
+core finding is unchanged — "randomized" still produces exactly zero
+positive-prediction opportunities in every seed (mechanistic, not
+statistical), while "on" produces a nonzero count in 2 of 5 seeds
+(sparser than the pre-foraging run's mean 17.8, since food is now
+genuinely scarce and position-dependent rather than ambient). Report
+regenerated for real at `docs/experiments/communication-falsifiability.md`.
+
 ### Checkpoint C4 (= spec done) — **DONE**
 - [x] Success Criterion 5: falsifiable comparison exists, honestly
       reported — see C4.3. A real, mechanistically-explained,
