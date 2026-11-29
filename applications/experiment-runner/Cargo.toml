@@ -24,3 +24,5 @@ evolution = { path = "../../crates/evolution" }
 experiment-api = { path = "../../crates/experiment-api" }
 communication = { path = "../../crates/communication" }
 memory = { path = "../../crates/memory" }
+social = { path = "../../crates/social" }
+materials = { path = "../../crates/materials" }
