@@ -140,3 +140,24 @@ else reviewed clean.
   spec's own Open Questions, scoped to primitives (C3) only; sustained
   "warfare" classification stays observational tooling (C4.2), not a
   system to build.
+
+## Post-checkpoint resolutions (check against this plan before assuming anything below is still open)
+
+Three items this plan's C2-C4 narrative above lists as "tracked as
+open"/"named follow-up"/"a real god's-eye-adjacent shortcut" were all
+resolved in later rounds, not reflected in the paragraphs above (left
+as the point-in-time record of what each checkpoint actually closed):
+
+1. **`Vocalise` → `brain_api::ALL_ACTIONS`** — wired in during
+   cognitive-evolution's C8/foraging-fix round (`motor::ActionKind`'s
+   `Vocalise(u8)` is now one of the 27 real choosable actions, same as
+   every other primitive).
+2. **`AssociativeMemory` strength-tracks-exposure-not-consistency** —
+   fixed: `observe()` now reinforces only on consistent outcomes and
+   penalizes inconsistent ones, so "more reliable → more strongly
+   remembered" is provable, not blocked.
+3. **`RecognitionMemory`'s god's-eye `IndividualId` shortcut** — fixed:
+   it now keys on `biology::AppearanceSignature` (derived from
+   perceivable traits, with the intended consequence that similar-
+   looking individuals can be confused for one another), not a real
+   administrative ID. See `docs/mechanics/social.md`.

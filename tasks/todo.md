@@ -610,7 +610,12 @@ temperature/fertility/pregnancy), inherited trait struct, death.
 
 #### Task B2.2: `senses` crate — **DONE**
 **Description:** Bounded, non-semantic observation encoding (~64 values:
-8 internal + 32 visual + 16 auditory + 8 tactile).
+8 internal + 32 visual + 16 auditory + 8 tactile). **Channel
+breakdown stale as of a later round:** a `smell` channel (4 values)
+was added afterward, with `visual` reduced 32→28 to keep the same
+64-value total (`ENCODING_VERSION` bumped 1→2) — see
+`docs/mechanics/senses.md` for the current real layout. The `~64
+values` total and every acceptance criterion below are still accurate.
 **Acceptance criteria:**
 - [x] `Observation` contains no boolean/semantic shortcut fields —
       every field is `f32`/`[f32; N]` by construction (a structural, not

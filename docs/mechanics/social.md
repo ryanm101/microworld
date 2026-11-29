@@ -122,12 +122,13 @@ This is architecture-agnostic: it only ever calls the shared `Brain`
 trait, never reaches into a concrete brain's internals (no Q-table
 poking).
 
-**Known scope limitation:** `ActionKind::Vocalise` exists in `motor`
-but isn't yet in `brain_api::ALL_ACTIONS` (named follow-up from C2).
-Imitating a vocalisation specifically isn't demonstrated here — the
-test suite uses `Ingest` instead — but the mechanism itself doesn't
-care which action it's given; it will work for `Vocalise` unchanged
-once that follow-up lands.
+**Resolved:** `ActionKind::Vocalise` was wired into `brain_api::ALL_ACTIONS`
+in a later round (the C2 follow-up this note originally referenced).
+Imitating a vocalisation specifically still isn't demonstrated in this
+crate's own test suite (it uses `Ingest` instead) — but the mechanism
+itself doesn't care which action it's given, and `Vocalise` is now a
+real choosable action for any brain, so this is no longer blocked on
+anything.
 
 ### How to tweak this
 

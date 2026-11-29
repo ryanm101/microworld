@@ -166,3 +166,16 @@ does not show a survival/lifespan advantage over fixed tabular
 ## Open Questions
 - ~~Exact placement of the brain genome~~ — resolved in C4: standalone `crates/brain/genome`.
 - Whether C5's structural mutation needs its own crate (`crates/evolution`, already scaffolded) or should live inside the genome module — current scaffold assumes a separate crate; revisit if C4/C5 turn out tightly coupled enough to merge.
+
+## Post-checkpoint note: `ALL_ACTIONS` count is now stale above
+
+C2/C3's entries above say "13 action outputs — this project's real
+`ALL_ACTIONS` count." That was true only momentarily — concurrent work
+(communication-social's `Vocalise` wiring, then a later round's
+`Strike`/`Manipulate`/`PhysicalInteraction` addition) brought the real
+count to 27. Each brain architecture's own `docs/mechanics/brain-*.md`
+doc and test suite already size themselves off `brain_api::ALL_ACTIONS`
+as a const, not a hardcoded literal, so no code is actually stale —
+only this plan's prose. Check `brain_api::ALL_ACTIONS.len()` for the
+current real count rather than trusting a number written into any
+plan/todo file, including this one.

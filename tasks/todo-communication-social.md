@@ -174,9 +174,10 @@ dev-dep `brain-tabular`)
       capped, all-or-nothing), aggression/injury (reuses `biology`'s
       bounds), and bounded interaction history all real and tested —
       23/23 tests passing in `social`, 0 failing workspace-wide.
-- [ ] Still open from C2: wire `Vocalise` into `ALL_ACTIONS` (blocked
-      on cognitive-evolution's brain-api work settling); add outcome-
-      variance-aware strength to `memory::AssociativeMemory`.
+- [x] Both items resolved in the C4 pass (see Checkpoint C2 above):
+      `Vocalise` wired into `ALL_ACTIONS`; `memory::AssociativeMemory`
+      strength now reflects outcome consistency, not just exposure
+      count.
 
 ---
 

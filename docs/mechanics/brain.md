@@ -15,12 +15,18 @@ pub trait Brain {
 }
 ```
 
-- `ALL_ACTIONS`: a fixed, ordered array of all 13 concrete actions
-  (`Move`/`Rotate` × 4 directions, `Grasp`, `Release`, `Ingest`, `Rest`,
-  `NoOp`). `action_index()` maps an action back to its position in this
-  array — tabular brains use this index as a Q-table dimension. **The
-  order is load-bearing**: a persisted Q-table keys on these indices, so
-  reordering `ALL_ACTIONS` silently invalidates every existing one.
+- `ALL_ACTIONS`: a fixed, ordered array of every concrete action,
+  currently 27 entries: the original 13 (`Move`/`Rotate` × 4
+  directions, `Grasp`, `Release`, `Ingest`, `Rest`, `NoOp`), 8
+  `Vocalise` signals, and 6 appended later (`Strike` × 4 directions,
+  `Manipulate`, `PhysicalInteraction` — see
+  `docs/mechanics/motor-strike-manipulate-interaction.md`).
+  `action_index()` maps an action back to its position in this array —
+  tabular brains use this index as a Q-table dimension. **The order is
+  load-bearing**: a persisted Q-table keys on these indices, so new
+  actions are always appended at the end, never inserted — reordering
+  or inserting among existing entries would silently invalidate every
+  previously-persisted Q-table.
 - `Experience`: one SARSA transition — `observation`, `action`,
   `reward`, `next_observation`, `next_action` (the action that will
   actually be taken next, on-policy), and `terminal`.
