@@ -786,11 +786,13 @@ dependencies = [
  "genome",
  "geography",
  "identifiers",
+ "materials",
  "memory",
  "migration",
  "motor",
  "reproduction",
  "senses",
+ "social",
 ]
 
 [[package]]
