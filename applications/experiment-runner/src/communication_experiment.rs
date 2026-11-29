@@ -34,11 +34,11 @@ use communication::{
     observe_signal_outcome, perceive, PerceivedSignal, PropagationConfig, SignalId,
     SignalRepertoire, VocalSignal, SIGNATURE_DIM,
 };
-use ecology::{ResourceKind, ResourcePool};
+use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use identifiers::RegionId;
 use memory::{AssociativeMemory, AssociativeMemoryConfig};
-use motor::{evaluate_action, ActionIntent, ActionKind, LocalPosition};
+use motor::{evaluate_action, ActionError, ActionIntent, ActionKind, LocalPosition};
 use senses::Observation;
 
 /// Which signal condition this run uses. `On` and `Randomized` are the
@@ -73,6 +73,15 @@ pub const DEFAULT_TICKS: u32 = 2_000;
 const POSITIVE_PREDICTION_THRESHOLD: f32 = 0.05;
 const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
+/// How many tiles away a forager can sense a food patch — real
+/// hunter-gatherer foraging (`ecology::ForagingGrid`), same sensing
+/// range `cognitive_evolution_experiment.rs`/`population.rs` use.
+const FOOD_SENSING_RANGE: u32 = 12;
+/// Energy restored per unit of food actually consumed at a real patch —
+/// the restoration side of the energy budget, previously missing
+/// entirely here (energy only ever drained; `Ingest` only ever restored
+/// hunger). Same constant/rationale as the other two tick loops.
+const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
 /// Which canonical signal founders are biased toward vocalising near
 /// food — not forced, just given a higher random-exploration weight by
 /// starting their Q-table with a mild prior via repeated early
@@ -182,7 +191,7 @@ fn random_signature(rng_state: &mut u64) -> [f32; SIGNATURE_DIM] {
 
 fn build_observation(
     biology: &biology::BiologicalState,
-    food: &ResourcePool,
+    forage_signal: Option<ForageSignal>,
     auditory_signature: Option<[f32; SIGNATURE_DIM]>,
 ) -> Observation {
     let mut internal = [0.0; senses::INTERNAL_LEN];
@@ -191,7 +200,12 @@ fn build_observation(
     internal[2] = biology.thirst();
     internal[3] = biology.energy();
     let mut visual = [0.0; senses::VISUAL_LEN];
-    visual[0] = food.quantity() / food.capacity();
+    if let Some(signal) = forage_signal {
+        visual[0] = signal.direction_x;
+        visual[1] = signal.direction_y;
+        visual[2] = signal.distance_fraction;
+        visual[3] = signal.abundance_fraction;
+    }
     let mut auditory = [0.0; senses::AUDITORY_LEN];
     if let Some(sig) = auditory_signature {
         auditory[0..SIGNATURE_DIM].copy_from_slice(&sig);
@@ -215,7 +229,7 @@ pub fn run_communication_experiment(
     let region_id = RegionId::new(0);
     let map = generate_region(seed, region_id);
     let start = first_passable_tile(&map);
-    let mut food = ResourcePool::new(ResourceKind::Fruit, 50.0, 100.0, 0.05);
+    let mut food = ForagingGrid::generate(&map, &ForagingConfig::default(), seed);
     let metabolic_config = MetabolicConfig::default();
     let propagation_config = PropagationConfig::default();
     let repertoire = SignalRepertoire::default_size();
@@ -243,7 +257,7 @@ pub fn run_communication_experiment(
     };
 
     for tick in 0..ticks as u64 {
-        food.regenerate();
+        food.regenerate_all();
         let mut next_incoming: Vec<BufferedSignal> = Vec::new();
 
         // `idx` is genuinely needed, not just a convenience: each
@@ -295,9 +309,14 @@ pub fn run_communication_experiment(
                 metrics.positive_prediction_opportunities += 1;
             }
 
+            let forage_signal = food.nearest_within(
+                individuals[idx].position.x,
+                individuals[idx].position.y,
+                FOOD_SENSING_RANGE,
+            );
             let observation = build_observation(
                 &individuals[idx].biology,
-                &food,
+                forage_signal,
                 perceived_this_tick.map(|(sig, _)| sig),
             );
             let action = individuals[idx].brain.decide(&observation);
@@ -318,7 +337,24 @@ pub fn run_communication_experiment(
             }
 
             let before = individuals[idx].biology;
-            let _ = evaluate_action(action, true, individuals[idx].position, &map);
+            // Real hunter-gatherer foraging requires actually navigating
+            // to food, not just standing still — process `Move` for
+            // real, same as `population.rs`/`cognitive_evolution_experiment.rs`.
+            // This experiment has no migration, so an out-of-bounds move
+            // is simply a no-op (stay put), matching
+            // `cognitive_evolution_experiment.rs`'s single-region
+            // handling.
+            if let ActionKind::Move(_) = action.kind {
+                match evaluate_action(action, true, individuals[idx].position, &map) {
+                    Ok(new_position) => individuals[idx].position = new_position,
+                    Err(ActionError::OutOfBounds | ActionError::ImpassableTerrain) => {}
+                    Err(ActionError::IndividualIsDead) => {
+                        unreachable!("already checked is_alive above")
+                    }
+                }
+            } else {
+                let _ = evaluate_action(action, true, individuals[idx].position, &map);
+            }
 
             let _ = individuals[idx]
                 .biology
@@ -327,9 +363,21 @@ pub fn run_communication_experiment(
                 .biology
                 .adjust_energy(-METABOLIC_ENERGY_PER_TICK);
             if matches!(action.kind, ActionKind::Ingest) {
-                let consumed = food.consume(0.3);
+                // Real hunter-gatherer foraging: `Ingest` only yields
+                // anything if there's an actual food patch at the
+                // individual's *current* tile. Restores `energy` too,
+                // not just `hunger` — the previously-missing
+                // energy-restoration mechanic.
+                let consumed = food.consume_at(
+                    individuals[idx].position.x,
+                    individuals[idx].position.y,
+                    0.3,
+                );
                 if consumed > 0.0 {
                     let _ = individuals[idx].biology.adjust_hunger(-consumed);
+                    let _ = individuals[idx]
+                        .biology
+                        .adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
                 }
             }
             apply_metabolic_consequences(&mut individuals[idx].biology, &metabolic_config);
