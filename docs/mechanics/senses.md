@@ -42,6 +42,17 @@ uses — it is not occlusion-aware (this project's geography has no
 line-of-sight-blocking model yet to make "can smell through a hill but
 not see it" a meaningful distinction), just shorter-range.
 
+`internal[4..7]` carries a `memory::SpatialMemory`-derived signal where
+wired (currently only
+`tests/integration/tests/spatial_memory_biases_movement.rs`, not any
+production tick loop — see that file and
+`docs/mechanics/memory.md`/`docs/mechanics/spatial-memory-wiring.md`
+for the demonstrated pattern and what's still a real follow-up):
+direction_x/direction_y/salience toward the single most-salient
+remembered location, all zero if the memory is empty. `internal[0..4]`
+(health/hunger/thirst/energy) is the only range of `internal` populated
+by any real tick loop today — slots 4-7 remain unused there.
+
 ## Configuration
 
 **Nothing in this crate was made configurable**, and that's a deliberate

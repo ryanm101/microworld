@@ -114,6 +114,20 @@ impl SpatialMemory {
             .map(|e| e.salience)
     }
 
+    /// The single most salient remembered location, if any — e.g. "the
+    /// best place I know of to go," used to bias movement decisions.
+    /// `None` on an empty memory, not a panic.
+    pub fn strongest(&self) -> Option<(Location, f32)> {
+        self.entries
+            .iter()
+            .max_by(|a, b| {
+                a.salience
+                    .partial_cmp(&b.salience)
+                    .expect("salience is never NaN")
+            })
+            .map(|e| (e.location, e.salience))
+    }
+
     /// All remembered locations — bounded by `capacity`, never the
     /// full world map.
     pub fn known_locations(&self) -> impl Iterator<Item = Location> + '_ {
@@ -185,6 +199,23 @@ mod tests {
     fn recalling_an_unknown_location_returns_none() {
         let mem = SpatialMemory::new(SpatialMemoryConfig::default());
         assert_eq!(mem.recall((42, 42)), None);
+    }
+
+    #[test]
+    fn strongest_returns_the_single_most_salient_location() {
+        let mut mem = SpatialMemory::new(SpatialMemoryConfig::default());
+        mem.remember((1, 1), 0.2, 0);
+        mem.remember((5, 5), 0.9, 1);
+        mem.remember((3, 3), 0.5, 2);
+        let (location, salience) = mem.strongest().unwrap();
+        assert_eq!(location, (5, 5));
+        assert!(salience > 0.8);
+    }
+
+    #[test]
+    fn strongest_on_an_empty_memory_returns_none() {
+        let mem = SpatialMemory::new(SpatialMemoryConfig::default());
+        assert_eq!(mem.strongest(), None);
     }
 
     #[test]
