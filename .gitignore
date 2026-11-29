@@ -4,3 +4,4 @@ platforms/esp32/.embuild
 **/*.rs.bk
 .vscode/
 .claude/
+.idea/
