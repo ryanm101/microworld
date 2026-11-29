@@ -136,6 +136,59 @@ fn find_individual(
         })
 }
 
+/// Decodes a [`brain_api::BrainSnapshot`] into a human-observable
+/// summary by dispatching to the owning architecture's own `summarize`
+/// — this module doesn't know or duplicate any architecture's wire
+/// format, it only routes to the crate that does. `Random` has no
+/// learned state at all, so it's handled here directly rather than by
+/// fabricating a fake summary in `brain-random`.
+fn summarize_brain(
+    snapshot: &brain_api::BrainSnapshot,
+) -> Result<brain_api::CognitiveSummary, ApiError> {
+    use brain_api::BrainArchitecture;
+    let result = match snapshot.architecture {
+        BrainArchitecture::Random => {
+            return Ok(brain_api::CognitiveSummary {
+                architecture: BrainArchitecture::Random,
+                learned_entries: None,
+                per_action: Vec::new(),
+            })
+        }
+        BrainArchitecture::Tabular => brain_tabular::TabularBrain::summarize(snapshot),
+        BrainArchitecture::Linear => {
+            brain_linear::LinearBrain::summarize(snapshot).map_err(|e| match e {
+                brain_linear::FromSnapshotError::WrongArchitecture { found } => {
+                    brain_tabular::FromSnapshotError::WrongArchitecture { found }
+                }
+                other => brain_tabular::FromSnapshotError::Decode {
+                    message: other.to_string(),
+                },
+            })
+        }
+        BrainArchitecture::FeedForward => brain_feed_forward::FeedForwardBrain::summarize(snapshot)
+            .map_err(|e| match e {
+                brain_feed_forward::FromSnapshotError::WrongArchitecture { found } => {
+                    brain_tabular::FromSnapshotError::WrongArchitecture { found }
+                }
+                other => brain_tabular::FromSnapshotError::Decode {
+                    message: other.to_string(),
+                },
+            }),
+        BrainArchitecture::Recurrent => brain_recurrent::RecurrentBrain::summarize(snapshot)
+            .map_err(|e| match e {
+                brain_recurrent::FromSnapshotError::WrongArchitecture { found } => {
+                    brain_tabular::FromSnapshotError::WrongArchitecture { found }
+                }
+                other => brain_tabular::FromSnapshotError::Decode {
+                    message: other.to_string(),
+                },
+            }),
+    };
+    result.map_err(|_| ApiError::NotFound {
+        resource: "cognitive-summary",
+    })
+}
+
 fn checkpoint_path(
     checkpoint_dir: &std::path::Path,
     world_id: u64,
@@ -222,6 +275,42 @@ async fn get_individual_detail(
         })
 }
 
+async fn get_cognitive_summary(
+    Path((world_id_raw, region_id_raw, tick_raw, individual_id_raw)): Path<(
+        String,
+        String,
+        String,
+        String,
+    )>,
+    State(state): State<ReplayState>,
+) -> Result<Json<brain_api::CognitiveSummary>, ApiError> {
+    let world_id = parse_u64(&world_id_raw, "world_id")?;
+    let region_id = parse_u64(&region_id_raw, "region_id")?;
+    let tick = parse_u64(&tick_raw, "tick")?;
+    let individual_id = parse_u64(&individual_id_raw, "individual_id")?;
+
+    let path = checkpoint_path(&state.checkpoint_dir, world_id, region_id, tick);
+    let checkpoint =
+        persistence::load_checkpoint_readonly(&path).map_err(|_| ApiError::NotFound {
+            resource: "checkpoint",
+        })?;
+    let payload = checkpoint
+        .decode_population()
+        .map_err(|_| ApiError::NotFound {
+            resource: "individual",
+        })?;
+
+    let record = payload
+        .population
+        .iter()
+        .find(|record| record.id.value() == individual_id)
+        .ok_or(ApiError::NotFound {
+            resource: "individual",
+        })?;
+
+    summarize_brain(&record.brain).map(Json)
+}
+
 pub fn router(state: ReplayState) -> Router {
     Router::new()
         .route(
@@ -231,6 +320,10 @@ pub fn router(state: ReplayState) -> Router {
         .route(
             "/worlds/:world_id/replay/:region_id/:tick/individuals/:individual_id",
             get(get_individual_detail),
+        )
+        .route(
+            "/worlds/:world_id/replay/:region_id/:tick/individuals/:individual_id/cognitive",
+            get(get_cognitive_summary),
         )
         .with_state(state)
 }
@@ -319,5 +412,54 @@ mod tests {
         assert_eq!(detail.generation, 0);
         assert_eq!(detail.parent_a, None);
         assert_eq!(detail.parent_b, None);
+    }
+
+    #[test]
+    fn summarize_brain_decodes_real_learned_tabular_state() {
+        let mut brain = brain_tabular::TabularBrain::new(0, Default::default());
+        use brain_api::Brain as _;
+        brain.learn(&brain_api::Experience {
+            observation: senses::Observation::zeroed(),
+            action: motor::ActionIntent {
+                kind: brain_api::ALL_ACTIONS[0],
+            },
+            reward: 5.0,
+            next_observation: senses::Observation::zeroed(),
+            next_action: None,
+            terminal: true,
+        });
+        let snapshot = brain.snapshot();
+
+        let summary = summarize_brain(&snapshot).expect("tabular snapshot should decode");
+        assert_eq!(summary.architecture, brain_api::BrainArchitecture::Tabular);
+        assert!(summary.learned_entries.unwrap() > 0);
+    }
+
+    #[test]
+    fn summarize_brain_reports_no_learned_state_for_random_without_fabricating_any() {
+        let snapshot = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Random,
+            payload: Vec::new(),
+        };
+        let summary =
+            summarize_brain(&snapshot).expect("random has no learned state, not an error");
+        assert_eq!(summary.architecture, brain_api::BrainArchitecture::Random);
+        assert_eq!(summary.learned_entries, None);
+        assert!(summary.per_action.is_empty());
+    }
+
+    #[test]
+    fn summarize_brain_returns_not_found_for_a_corrupted_payload_rather_than_panicking() {
+        let snapshot = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Tabular,
+            payload: vec![0xFF, 0xFF, 0xFF],
+        };
+        let result = summarize_brain(&snapshot);
+        assert!(matches!(
+            result,
+            Err(ApiError::NotFound {
+                resource: "cognitive-summary"
+            })
+        ));
     }
 }

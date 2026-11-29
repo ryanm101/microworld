@@ -7,6 +7,11 @@ version.workspace = true
 telemetry = { path = "../../crates/telemetry" }
 persistence = { path = "../../crates/persistence" }
 biology = { path = "../../crates/biology" }
+brain-api = { path = "../../crates/brain/api" }
+brain-tabular = { path = "../../crates/brain/tabular" }
+brain-linear = { path = "../../crates/brain/linear" }
+brain-feed-forward = { path = "../../crates/brain/feed_forward" }
+brain-recurrent = { path = "../../crates/brain/recurrent" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 axum = { version = "0.7", features = ["ws"] }
@@ -24,8 +29,7 @@ tower = "0.5"
 serde_json = "1"
 tempfile = "3"
 identifiers = { path = "../../crates/identifiers" }
-brain-api = { path = "../../crates/brain/api" }
-brain-tabular = { path = "../../crates/brain/tabular" }
-brain-linear = { path = "../../crates/brain/linear" }
 memory = { path = "../../crates/memory" }
 reproduction = { path = "../../crates/reproduction" }
+senses = { path = "../../crates/senses" }
+motor = { path = "../../crates/motor" }
