@@ -233,6 +233,56 @@ impl RecurrentBrain {
         &self.config
     }
 
+    /// Decode a [`brain_api::BrainSnapshot`] into a human-observable
+    /// [`brain_api::CognitiveSummary`] without needing the original
+    /// [`RecurrentConfig`] — `reservoir_size` is read directly from the
+    /// payload's own vector lengths. Per-action stats summarize the
+    /// *trainable output layer* (`output_weights`) magnitude — the
+    /// frozen reservoir (`input_weights`/`recurrent_weights`) isn't
+    /// per-action, so it isn't represented per-action here.
+    pub fn summarize(
+        snapshot: &brain_api::BrainSnapshot,
+    ) -> Result<brain_api::CognitiveSummary, FromSnapshotError> {
+        if snapshot.architecture != brain_api::BrainArchitecture::Recurrent {
+            return Err(FromSnapshotError::WrongArchitecture {
+                found: snapshot.architecture,
+            });
+        }
+        let (
+            _input_weights,
+            _recurrent_weights,
+            _hidden_bias,
+            output_weights,
+            _output_bias,
+            _hidden,
+        ): SerializedPayload =
+            postcard::from_bytes(&snapshot.payload).map_err(|err| FromSnapshotError::Decode {
+                message: err.to_string(),
+            })?;
+
+        let per_action = output_weights
+            .iter()
+            .enumerate()
+            .map(|(action_index, row)| {
+                let abs_values: Vec<f32> = row.iter().map(|w| w.abs()).collect();
+                let count = abs_values.len().max(1) as f32;
+                let sum: f32 = abs_values.iter().sum();
+                brain_api::ActionValueStats {
+                    action_index,
+                    mean_abs: sum / count,
+                    max_abs: abs_values.iter().cloned().fold(0.0, f32::max),
+                    min_abs: abs_values.iter().cloned().fold(f32::MAX, f32::min),
+                }
+            })
+            .collect();
+
+        Ok(brain_api::CognitiveSummary {
+            architecture: brain_api::BrainArchitecture::Recurrent,
+            learned_entries: None,
+            per_action,
+        })
+    }
+
     /// The reservoir's current recurrent state. Exposed for testing.
     pub fn hidden_state(&self) -> &[f32] {
         &self.hidden
@@ -667,5 +717,49 @@ mod tests {
                 expected: 8
             })
         ));
+    }
+
+    #[test]
+    fn summarize_reports_real_output_layer_magnitudes_per_action() {
+        let config = RecurrentConfig {
+            output_weight_init_scale: 1.0,
+            ..zero_reservoir_config(6, 0.1)
+        };
+        let brain = RecurrentBrain::new(3, config);
+        let snapshot = brain.snapshot();
+        let summary = RecurrentBrain::summarize(&snapshot).unwrap();
+
+        assert_eq!(
+            summary.architecture,
+            brain_api::BrainArchitecture::Recurrent
+        );
+        assert_eq!(summary.learned_entries, None);
+        assert_eq!(summary.per_action.len(), ALL_ACTIONS.len());
+        assert!(summary.per_action.iter().any(|s| s.max_abs > 0.0));
+    }
+
+    #[test]
+    fn summarize_rejects_wrong_architecture_tag() {
+        let wrong = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Tabular,
+            payload: vec![],
+        };
+        let result = RecurrentBrain::summarize(&wrong);
+        assert!(matches!(
+            result,
+            Err(FromSnapshotError::WrongArchitecture {
+                found: brain_api::BrainArchitecture::Tabular
+            })
+        ));
+    }
+
+    #[test]
+    fn summarize_rejects_truncated_payload_bytes() {
+        let truncated = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Recurrent,
+            payload: vec![1, 2, 3],
+        };
+        let result = RecurrentBrain::summarize(&truncated);
+        assert!(matches!(result, Err(FromSnapshotError::Decode { .. })));
     }
 }
