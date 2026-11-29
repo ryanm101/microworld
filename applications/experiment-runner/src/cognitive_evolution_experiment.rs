@@ -34,7 +34,7 @@ use biology::{
 };
 use brain_api::{Brain, BrainArchitecture, Experience, Xorshift64Rng};
 use brain_genome::{BrainGenome, BrainGenomeBounds};
-use ecology::{ResourceKind, ResourcePool};
+use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
 use evolution::structural_mutation::{
     add_connection, add_neuron, mutate_hyperparameters, remove_connection, remove_neuron,
     MutationConfig as BrainMutationConfig,
@@ -265,7 +265,7 @@ pub struct DiversityMetrics {
 
 struct RegionRuntime {
     map: RegionMap,
-    food: ResourcePool,
+    food: ForagingGrid,
 }
 
 struct Pending {
@@ -301,14 +301,26 @@ fn first_passable_tile(region: &RegionMap) -> LocalPosition {
     panic!("a generated region must contain at least one passable tile");
 }
 
-fn sense(biology: &BiologicalState, food: &ResourcePool) -> Observation {
+/// How many tiles away a forager can sense a food patch — real
+/// hunter-gatherer foraging (SPEC-survival-learning.md §14.2/§17): food
+/// is perceived by relative direction/distance/abundance, never a
+/// region-wide semantic quantity, and is only reachable by actually
+/// moving to it.
+const FOOD_SENSING_RANGE: u32 = 12;
+
+fn sense(biology: &BiologicalState, forage_signal: Option<ForageSignal>) -> Observation {
     let mut internal = [0.0; senses::INTERNAL_LEN];
     internal[0] = biology.health();
     internal[1] = biology.hunger();
     internal[2] = biology.thirst();
     internal[3] = biology.energy();
     let mut visual = [0.0; senses::VISUAL_LEN];
-    visual[0] = food.quantity() / food.capacity();
+    if let Some(signal) = forage_signal {
+        visual[0] = signal.direction_x;
+        visual[1] = signal.direction_y;
+        visual[2] = signal.distance_fraction;
+        visual[3] = signal.abundance_fraction;
+    }
     Observation::new(
         internal,
         visual,
@@ -348,10 +360,25 @@ fn splitmix64(state: &mut u64) -> u64 {
 /// first attempt — raising them did nothing for survival once energy
 /// was identified as the actual constraint, which is itself evidence
 /// the diagnosis was right, not a leftover of abandoned tuning.
-const FOOD_CAPACITY: f32 = 1200.0;
+/// Per-*patch* capacity, not a whole-region pool anymore — food is now
+/// real hunter-gatherer foraging (`ecology::ForagingGrid`): many small
+/// terrain-dependent patches scattered across the region, each this
+/// size, rather than one shared pool every individual could draw from
+/// regardless of position. Recalibrated down from the pre-foraging
+/// constant (1200.0, sized for one pool serving the whole population)
+/// to a sane single-patch size; `ForagingConfig::default()`'s
+/// `placement_probability` (0.08) controls how many patches exist.
+const FOOD_CAPACITY: f32 = 20.0;
 const FOOD_REGEN_RATE: f32 = 0.15;
 const HUNGER_PER_TICK: f32 = 0.0015;
 const ENERGY_PER_TICK: f32 = 0.00005;
+/// Energy restored per unit of food actually consumed — the real
+/// restoration side of the energy budget, previously missing entirely
+/// (energy only ever drained). Calibrated so one successful forage
+/// (consuming up to 0.3 food) restores far more energy than many ticks
+/// of passive drain cost, making finding-and-reaching food a genuine,
+/// worthwhile behavior to learn rather than a rounding error.
+const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
 
 /// `BrainGenomeBounds::default()`'s `max_memory_capacity` (1,000,000)
 /// and `TabularConfig::default()`'s `max_q_table_entries` (50,000) are
@@ -392,15 +419,13 @@ pub fn run_and_measure(
     let region_id = RegionId::new(0);
     let map = generate_region(seed, region_id);
     let start = first_passable_tile(&map);
-    let mut region = RegionRuntime {
-        map,
-        food: ResourcePool::new(
-            ResourceKind::Fruit,
-            FOOD_CAPACITY * 0.5,
-            FOOD_CAPACITY,
-            FOOD_REGEN_RATE,
-        ),
+    let foraging_config = ForagingConfig {
+        patch_capacity: FOOD_CAPACITY,
+        patch_regeneration_rate: FOOD_REGEN_RATE,
+        ..ForagingConfig::default()
     };
+    let food = ForagingGrid::generate(&map, &foraging_config, seed);
+    let mut region = RegionRuntime { map, food };
 
     let fertility_config = FertilityConfig::default();
     let trait_mutation_config = TraitMutationConfig::default();
@@ -455,13 +480,17 @@ pub fn run_and_measure(
     let mut structural_mutations_applied: u32 = 0;
 
     for tick in 0..ticks as u64 {
-        region.food.regenerate();
+        region.food.regenerate_all();
 
         for ind in individuals.iter_mut() {
             if !ind.biology.is_alive() {
                 continue;
             }
-            let observation = sense(&ind.biology, &region.food);
+            let forage_signal =
+                region
+                    .food
+                    .nearest_within(ind.position.x, ind.position.y, FOOD_SENSING_RANGE);
+            let observation = sense(&ind.biology, forage_signal);
             let action = ind.brain.decide(&observation);
             let mut learned_this_tick = false;
 
@@ -490,9 +519,22 @@ pub fn run_and_measure(
             let _ = ind.biology.adjust_hunger(HUNGER_PER_TICK);
             let _ = ind.biology.adjust_energy(-ENERGY_PER_TICK);
             if matches!(action.kind, ActionKind::Ingest) {
-                let consumed = region.food.consume(0.3);
+                // Real hunter-gatherer foraging: Ingest only yields
+                // anything if there's an actual food patch at the
+                // individual's *current* tile — reaching food requires
+                // having navigated there via Move first, it's never
+                // ambiently available. A tile with no patch returns 0.0
+                // (ForagingGrid::consume_at), so this is also the
+                // negative case: Ingest away from food is a no-op.
+                let consumed = region.food.consume_at(ind.position.x, ind.position.y, 0.3);
                 if consumed > 0.0 {
                     let _ = ind.biology.adjust_hunger(-consumed);
+                    // The energy-restoration mechanic that was missing
+                    // entirely before this fix: successfully eating
+                    // real food restores energy, not just hunger.
+                    let _ = ind
+                        .biology
+                        .adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
                 }
             }
             if let Some(genome) = &ind.genome {
@@ -892,5 +934,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ingest_away_from_any_food_patch_restores_neither_hunger_nor_energy() {
+        // Negative case for the real foraging fix: Ingest must be a
+        // no-op (not a silent success) when there is no food patch at
+        // the individual's current tile.
+        let region_id = RegionId::new(0);
+        let map = generate_region(99, region_id);
+        let mut food = ForagingGrid::generate(&map, &ForagingConfig::default(), 99);
+        // (0, 0) may or may not have a patch depending on terrain/roll;
+        // force the test's claim by draining to empty first (0.0 result
+        // either way proves "nothing to gain here").
+        food.consume_at(0, 0, 1_000_000.0);
+        let mut biology = BiologicalState::founder(Sex::Female);
+        biology.adjust_hunger(0.5).unwrap();
+        biology.adjust_energy(-0.5).unwrap();
+        let before = biology;
+        let consumed = food.consume_at(0, 0, 0.3);
+        assert_eq!(
+            consumed, 0.0,
+            "no patch at (0,0) after draining it should yield nothing"
+        );
+        // Mirror the real tick loop's conditional: only adjust biology
+        // if something was actually consumed.
+        if consumed > 0.0 {
+            biology.adjust_hunger(-consumed).unwrap();
+            biology
+                .adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD)
+                .unwrap();
+        }
+        assert_eq!(
+            biology.hunger(),
+            before.hunger(),
+            "hunger must be unchanged"
+        );
+        assert_eq!(
+            biology.energy(),
+            before.energy(),
+            "energy must be unchanged"
+        );
+    }
+
+    #[test]
+    fn successfully_foraging_restores_both_hunger_and_energy() {
+        // Positive counterpart: reaching real food and ingesting it
+        // must restore *both* hunger and energy — energy restoration
+        // was the mechanic missing entirely before this fix.
+        let region_id = RegionId::new(0);
+        let map = generate_region(7, region_id);
+        let config = ForagingConfig {
+            placement_probability: 1.0, // guarantee patches everywhere food-bearing
+            ..ForagingConfig::default()
+        };
+        let mut food = ForagingGrid::generate(&map, &config, 7);
+        // Scan for any tile with real stock, using a disposable probe
+        // grid so the search itself doesn't consume from the grid
+        // under test.
+        let (tx, ty) = (0..REGION_SIZE)
+            .flat_map(|y| (0..REGION_SIZE).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                let mut probe = ForagingGrid::generate(&map, &config, 7);
+                probe.consume_at(x, y, 1_000.0) > 0.0
+            })
+            .expect("dense placement on a generated region should yield at least one food tile");
+
+        let mut biology = BiologicalState::founder(Sex::Female);
+        biology.adjust_hunger(0.5).unwrap();
+        biology.adjust_energy(-0.5).unwrap();
+        let before = biology;
+
+        let consumed = food.consume_at(tx, ty, 0.3);
+        assert!(
+            consumed > 0.0,
+            "expected to actually consume food at the located patch"
+        );
+        biology.adjust_hunger(-consumed).unwrap();
+        biology
+            .adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD)
+            .unwrap();
+
+        assert!(
+            biology.hunger() < before.hunger(),
+            "hunger must decrease after successfully eating"
+        );
+        assert!(
+            biology.energy() > before.energy(),
+            "energy must increase after successfully eating — this is the previously-missing \
+             restoration mechanic"
+        );
+    }
+
+    #[test]
+    fn terrain_dependent_placement_means_different_regions_can_have_different_food_profiles() {
+        // Not a claim about cross-region divergence outcomes (that's
+        // future experimental work) — just confirms the mechanism this
+        // fix is supposed to set up actually varies with terrain, per
+        // SPEC-survival-learning.md §14.2/§16.
+        let forest_kinds: std::collections::HashSet<_> =
+            ecology::foraging_kinds_for(geography::TerrainType::Forest)
+                .iter()
+                .map(|(k, _)| *k)
+                .collect();
+        let coast_kinds: std::collections::HashSet<_> =
+            ecology::foraging_kinds_for(geography::TerrainType::Coast)
+                .iter()
+                .map(|(k, _)| *k)
+                .collect();
+        assert_ne!(
+            forest_kinds, coast_kinds,
+            "different terrain types must offer different foraging profiles"
+        );
     }
 }
