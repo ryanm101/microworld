@@ -5,3 +5,7 @@ edition.workspace = true
 
 [dependencies]
 serde.workspace = true
+geography = { path = "../geography" }
+
+[dev-dependencies]
+identifiers = { path = "../identifiers" }

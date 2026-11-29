@@ -8,6 +8,9 @@
 //! renewable resource to local depletion" means physically, not a bug
 //! to work around.
 
+mod foraging;
+pub use foraging::{foraging_kinds_for, ForageSignal, ForagingConfig, ForagingGrid};
+
 /// Resource types (SPEC-survival-learning.md §17.1's list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ResourceKind {
