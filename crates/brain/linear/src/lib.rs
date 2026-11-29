@@ -143,6 +143,48 @@ impl LinearBrain {
         &self.config
     }
 
+    /// Decode a [`brain_api::BrainSnapshot`] into a human-observable
+    /// [`brain_api::CognitiveSummary`] without needing the original
+    /// [`LinearConfig`] (unlike [`Self::from_snapshot`]) — the payload's
+    /// own vector lengths are self-describing. Per-action stats
+    /// summarize that action's weight-vector magnitude (`|w|` across
+    /// all `TOTAL_LEN` observation dimensions), not the bias alone.
+    pub fn summarize(
+        snapshot: &brain_api::BrainSnapshot,
+    ) -> Result<brain_api::CognitiveSummary, FromSnapshotError> {
+        if snapshot.architecture != brain_api::BrainArchitecture::Linear {
+            return Err(FromSnapshotError::WrongArchitecture {
+                found: snapshot.architecture,
+            });
+        }
+        let (weight_rows, _biases): (Vec<Vec<f32>>, Vec<f32>) =
+            postcard::from_bytes(&snapshot.payload).map_err(|err| FromSnapshotError::Decode {
+                message: err.to_string(),
+            })?;
+
+        let per_action = weight_rows
+            .iter()
+            .enumerate()
+            .map(|(action_index, row)| {
+                let abs_values: Vec<f32> = row.iter().map(|w| w.abs()).collect();
+                let count = abs_values.len().max(1) as f32;
+                let sum: f32 = abs_values.iter().sum();
+                brain_api::ActionValueStats {
+                    action_index,
+                    mean_abs: sum / count,
+                    max_abs: abs_values.iter().cloned().fold(0.0, f32::max),
+                    min_abs: abs_values.iter().cloned().fold(f32::MAX, f32::min),
+                }
+            })
+            .collect();
+
+        Ok(brain_api::CognitiveSummary {
+            architecture: brain_api::BrainArchitecture::Linear,
+            learned_entries: None,
+            per_action,
+        })
+    }
+
     /// The approximated value for `(observation, action)`. Exposed for
     /// inspection/testing.
     pub fn q_value(&self, observation: &Observation, action: motor::ActionKind) -> f32 {
@@ -483,6 +525,51 @@ mod tests {
             payload: vec![1, 2, 3],
         };
         let result = LinearBrain::from_snapshot(&truncated, 1, LinearConfig::default());
+        assert!(matches!(result, Err(FromSnapshotError::Decode { .. })));
+    }
+
+    #[test]
+    fn summarize_reports_real_weight_magnitudes_per_action() {
+        let brain = LinearBrain::new(
+            7,
+            LinearConfig {
+                weight_init_scale: 1.0,
+                ..LinearConfig::default()
+            },
+        );
+        let snapshot = brain.snapshot();
+        let summary = LinearBrain::summarize(&snapshot).unwrap();
+
+        assert_eq!(summary.architecture, brain_api::BrainArchitecture::Linear);
+        assert_eq!(summary.learned_entries, None);
+        assert_eq!(summary.per_action.len(), ALL_ACTIONS.len());
+        // weight_init_scale=1.0 guarantees nonzero random weights, so a
+        // real summary must show real (nonzero) magnitude, not zeros.
+        assert!(summary.per_action.iter().any(|s| s.max_abs > 0.0));
+    }
+
+    #[test]
+    fn summarize_rejects_wrong_architecture_tag() {
+        let wrong = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Tabular,
+            payload: vec![],
+        };
+        let result = LinearBrain::summarize(&wrong);
+        assert!(matches!(
+            result,
+            Err(FromSnapshotError::WrongArchitecture {
+                found: brain_api::BrainArchitecture::Tabular
+            })
+        ));
+    }
+
+    #[test]
+    fn summarize_rejects_truncated_payload_bytes() {
+        let truncated = brain_api::BrainSnapshot {
+            architecture: brain_api::BrainArchitecture::Linear,
+            payload: vec![1, 2, 3],
+        };
+        let result = LinearBrain::summarize(&truncated);
         assert!(matches!(result, Err(FromSnapshotError::Decode { .. })));
     }
 }
