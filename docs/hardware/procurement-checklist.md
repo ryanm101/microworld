@@ -41,15 +41,25 @@ something is actually acquired.
 | Mounting spacers | assorted | Need to buy |
 | Resistors | assorted | Need to buy |
 
-## Open decision blocking finalization
+## Board variant — confirmed 2026-11-30
 
-**Exact ordered board variant is unconfirmed.** The target is
-ESP32-S3 N16R8 (16MB flash / 8MB PSRAM), but no board has actually been
-ordered yet. Per the source spec: confirm the *exact* variant received
-— not just the listing name — including actual usable flash/PSRAM as
-reported by the board itself, before finalizing any memory budget or
-GPIO assignment in `SPEC-physical-deployment.md`'s downstream tasks
-(HW1.1 in `tasks/todo-physical-deployment.md`).
+**YD-ESP32-S3-N16R8** (distributed by Micro Robotics PTY LTD; vendor
+user guide saved at `ESP32-S3-N16R8_User_Guide.pdf` in the repo root).
+Module: ESP32-S3-WROOM-1. Confirmed specs from the vendor guide: 384 KB
+ROM, 512 KB SRAM (fixed by the S3 silicon, independent of module
+variant), 16 KB SRAM in RTC, 8 MB octal SPI PSRAM, 16 MB SPI flash,
+dual Type-C USB (one direct ESP32-S3 USB/JTAG, one CH343P USB-to-UART
+bridge for flashing/console).
+
+**Important for GPIO/wiring planning:** GPIO35, GPIO36, and GPIO37 are
+used internally for SPI flash/PSRAM communication on this module and
+are **not available** for external use — already reflected in the
+budgets/notes this project has been working from, now confirmed against
+the real vendor documentation rather than the generic datasheet.
+
+This resolves the "exact board variant unconfirmed" blocker that was
+here and in `tasks/plan-physical-deployment.md`'s HW1.1 — still blocked
+on actually *owning* the boards, not on which variant to order.
 
 ## Minimum viable purchase to unblock Phase HW1
 

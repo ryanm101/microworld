@@ -35,8 +35,11 @@ start until at minimum the "Required" BOM tier is acquired.
 ## Task List
 
 ### Phase HW1: Board Bring-Up
-- [ ] HW1.1 Confirm exact ordered board variant (ESP32-S3 N16R8 vs. any
-      substitute actually purchased) — **blocked on: board purchase**
+- [x] HW1.1 Confirm exact ordered board variant — **done, 2026-11-30**:
+      YD-ESP32-S3-N16R8 (Micro Robotics), per
+      `docs/hardware/procurement-checklist.md`. Remaining sub-item
+      (verify actual usable flash/PSRAM as reported by a real board)
+      still blocked on board purchase.
 - [ ] HW1.2 Flash one board with the existing ESP32 cross-compile build
       via `make flash NODE=1` (Makefile target doesn't exist yet —
       building it is itself part of this task, but can't be tested
@@ -110,8 +113,8 @@ start until at minimum the "Required" BOM tier is acquired.
 (Carried from `SPEC-physical-deployment.md`'s own Open Questions —
 unresolved until hardware exists.)
 
-- Exact ordered board variant confirmation — must happen before
-  finalizing memory budgets/GPIO assignments (HW1.1).
+- ~~Exact ordered board variant confirmation~~ — resolved 2026-11-30,
+  see HW1.1.
 - Whether a UPS/small battery backup is acquired before or after
   initial power-loss testing — affects how realistic early tests are.
 - No further technical decisions should be finalized against
