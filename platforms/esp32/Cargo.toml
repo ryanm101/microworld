@@ -18,6 +18,24 @@ opt-level = "z"
 [dependencies]
 log = "0.4"
 esp-idf-svc = { version = "0.51", default-features = true }
+identifiers = { path = "../../crates/identifiers" }
+materials = { path = "../../crates/materials" }
+geography = { path = "../../crates/geography" }
+ecology = { path = "../../crates/ecology" }
+biology = { path = "../../crates/biology" }
+senses = { path = "../../crates/senses" }
+motor = { path = "../../crates/motor" }
+genome = { path = "../../crates/genome" }
+memory = { path = "../../crates/memory" }
+brain-api = { path = "../../crates/brain/api" }
+brain-tabular = { path = "../../crates/brain/tabular" }
+protocol = { path = "../../crates/protocol" }
+platform-api = { path = "../../crates/platform-api" }
+reproduction = { path = "../../crates/reproduction" }
+transport = { path = "../../crates/transport" }
+persistence = { path = "../../crates/persistence" }
+consensus = { path = "../../crates/consensus" }
+world-clock = { path = "../../crates/world-clock" }
 
 [build-dependencies]
 embuild = "0.33"

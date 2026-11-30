@@ -30,6 +30,20 @@ pub struct TabularConfig {
     /// Once the Q-table holds this many `(state, action)` entries,
     /// inserting a new one evicts whichever entry was least recently
     /// written to.
+    ///
+    /// Default is 2,000, not a round "desktop-scale" number like
+    /// 50,000: each entry is stored in *two* maps (`q_values` and
+    /// `last_written_at`), so 50,000 entries has a worst-case footprint
+    /// of ~7.8 MiB for *one individual's* Q-table alone — enough on its
+    /// own to exceed the ESP32-S3's entire 8 MiB of PSRAM before
+    /// accounting for anything else (geography, ecology, other
+    /// individuals, network buffers, the consensus log). 2,000 keeps
+    /// the worst case under ~310 KiB per individual. Real runs in this
+    /// project have visited at most a few thousand unique states per
+    /// individual's lifetime (see `docs/experiments/learning-signal-diagnosis.md`),
+    /// so this is a safety ceiling, not an expected operating point —
+    /// raise it if a specific experiment needs more and has the RAM
+    /// budget to spare.
     pub max_q_table_entries: usize,
 }
 
@@ -40,7 +54,7 @@ impl Default for TabularConfig {
             discount_factor: 0.9,
             exploration_rate: 0.1,
             buckets_per_dimension: 5,
-            max_q_table_entries: 50_000,
+            max_q_table_entries: 2_000,
         }
     }
 }
@@ -544,6 +558,35 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(brain.decide(&same_obs_again).kind, preferred);
         }
+    }
+
+    #[test]
+    fn default_max_q_table_entries_worst_case_fits_an_embedded_ram_budget() {
+        // Each (state, action) pair is stored in *two* maps (`q_values`
+        // and `last_written_at`), so worst-case bytes is double the raw
+        // key+value size per entry. This is a conservative overestimate
+        // (uses the host's 8-byte `usize`/`u64`, not the ESP32's 4-byte
+        // `usize`; ignores HashMap's own per-slot bookkeeping, which
+        // only adds more margin) — the point is pinning an upper bound,
+        // not a byte-exact prediction.
+        let key_size =
+            std::mem::size_of::<[i8; senses::TOTAL_LEN]>() + std::mem::size_of::<usize>();
+        let q_values_entry = key_size + std::mem::size_of::<f32>();
+        let last_written_entry = key_size + std::mem::size_of::<u64>();
+        let worst_case_bytes =
+            TabularConfig::default().max_q_table_entries * (q_values_entry + last_written_entry);
+
+        // One individual's Q-table alone must stay well under 1 MiB, to
+        // leave real headroom for everything else sharing the ESP32-S3's
+        // 8 MiB of PSRAM (geography/ecology/other individuals/network
+        // buffers/consensus log) — not just "doesn't crash on a desktop".
+        assert!(
+            worst_case_bytes < 1024 * 1024,
+            "default max_q_table_entries={} has a worst-case footprint of {} bytes (>1 MiB) \
+             for a single individual's Q-table alone",
+            TabularConfig::default().max_q_table_entries,
+            worst_case_bytes
+        );
     }
 
     #[test]
