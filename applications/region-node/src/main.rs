@@ -78,6 +78,9 @@ struct Args {
     bootstrap: bool,
     checkpoint_path: Option<String>,
     manifest_path: Option<String>,
+    mqtt_host: Option<String>,
+    mqtt_port: Option<u16>,
+    world_id: u64,
 }
 
 fn parse_args() -> Args {
@@ -90,6 +93,9 @@ fn parse_args() -> Args {
     let mut bootstrap = false;
     let mut checkpoint_path = None;
     let mut manifest_path = None;
+    let mut mqtt_host = None;
+    let mut mqtt_port = None;
+    let mut world_id = 1u64;
 
     for arg in std::env::args().skip(1) {
         if arg == "--bootstrap" {
@@ -104,6 +110,12 @@ fn parse_args() -> Args {
             checkpoint_path = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--manifest=") {
             manifest_path = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--mqtt-host=") {
+            mqtt_host = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--mqtt-port=") {
+            mqtt_port = Some(v.parse().expect("--mqtt-port must be a u16"));
+        } else if let Some(v) = arg.strip_prefix("--world-id=") {
+            world_id = v.parse().expect("--world-id must be a u64");
         } else if let Some(v) = arg.strip_prefix("--peer=") {
             let (id, addr) = v.split_once('=').expect("--peer must be ID=HOST:PORT");
             peers.push((id.parse().expect("peer id must be a u64"), addr.to_string()));
@@ -128,6 +140,76 @@ fn parse_args() -> Args {
         bootstrap,
         checkpoint_path,
         manifest_path,
+        mqtt_host: mqtt_host.or_else(|| std::env::var("GENESIS_MQTT_HOST").ok()),
+        mqtt_port: mqtt_port.or_else(|| {
+            std::env::var("GENESIS_MQTT_PORT")
+                .ok()
+                .map(|v| v.parse().expect("GENESIS_MQTT_PORT must be a u16"))
+        }),
+        world_id,
+    }
+}
+
+/// Builds the real `MqttSinkConfig` for a given node from `Args`, so the
+/// host/port/client-id derivation is unit-testable without needing an
+/// actual broker. Pure data mapping only — connecting happens separately.
+fn mqtt_sink_config(
+    node_id: u64,
+    mqtt_host: &str,
+    mqtt_port: Option<u16>,
+) -> telemetry::MqttSinkConfig {
+    telemetry::MqttSinkConfig {
+        broker_host: mqtt_host.to_string(),
+        broker_port: mqtt_port.unwrap_or(1883),
+        client_id: telemetry::unique_client_id(&format!("region-node-{node_id}")),
+        sink: telemetry::SinkConfig::default(),
+    }
+}
+
+/// Builds the real telemetry sink for this node. If `mqtt_host` is set,
+/// attempts to connect to a real broker; on ANY failure (unreachable
+/// broker, task panic), falls back to the in-memory sink rather than
+/// propagating the error — per this project's hard rule that the
+/// observatory (and, by extension, telemetry publication failing) must
+/// never be able to stop or crash the simulation. `MqttSink::connect`
+/// blocks internally (see its doc comment), so it runs in
+/// `spawn_blocking`, not directly on this async task; `.publish()`
+/// afterward is a plain channel push and is safe to call directly.
+async fn build_telemetry_sink(
+    node_id: u64,
+    mqtt_host: Option<&str>,
+    mqtt_port: Option<u16>,
+) -> Box<dyn telemetry::TelemetrySink> {
+    let Some(host) = mqtt_host else {
+        return Box::new(telemetry::InMemorySink::new(
+            telemetry::SinkConfig::default(),
+        ));
+    };
+
+    let config = mqtt_sink_config(node_id, host, mqtt_port);
+    let connect_result =
+        tokio::task::spawn_blocking(move || telemetry::MqttSink::connect(config)).await;
+
+    match connect_result {
+        Ok(Ok(sink)) => Box::new(sink),
+        Ok(Err(e)) => {
+            eprintln!(
+                "region-node {node_id}: could not connect to MQTT broker at {host} \
+                 ({mqtt_port:?}): {e:?} — falling back to in-memory telemetry (not fatal)"
+            );
+            Box::new(telemetry::InMemorySink::new(
+                telemetry::SinkConfig::default(),
+            ))
+        }
+        Err(e) => {
+            eprintln!(
+                "region-node {node_id}: MQTT connect task panicked: {e:?} — falling back to \
+                 in-memory telemetry (not fatal)"
+            );
+            Box::new(telemetry::InMemorySink::new(
+                telemetry::SinkConfig::default(),
+            ))
+        }
     }
 }
 
@@ -324,6 +406,10 @@ async fn main() {
             args.node_id
         );
 
+        world_clock::tick::set_world_identity(&raft, args.world_id)
+            .await
+            .expect("setting world identity should succeed right after initialize");
+
         for &learner in &args.learners {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             loop {
@@ -360,10 +446,8 @@ async fn main() {
 
     let mut last_acked_tick = None;
     let mut last_logged_tick = None;
-    // No real broker exists yet (see docs/decisions/web-observatory-stack.md)
-    // — this proves the emission call site and payload shape are correct
-    // ahead of a real MQTT-backed TelemetrySink landing in a follow-up pass.
-    let mut telemetry_sink = telemetry::InMemorySink::new(telemetry::SinkConfig::default());
+    let mut telemetry_sink =
+        build_telemetry_sink(args.node_id, args.mqtt_host.as_deref(), args.mqtt_port).await;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -385,7 +469,7 @@ async fn main() {
             );
             last_logged_tick = Some(state.authorized_tick);
             emit_telemetry(
-                &mut telemetry_sink,
+                &mut *telemetry_sink,
                 state.world_id,
                 state.lifecycle,
                 state.authorized_tick,
@@ -438,8 +522,51 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{emit_telemetry, resolve_peer_addr, resolve_peer_addr_with_timeout};
+    use super::{
+        build_telemetry_sink, emit_telemetry, mqtt_sink_config, resolve_peer_addr,
+        resolve_peer_addr_with_timeout,
+    };
     use std::time::Duration;
+
+    #[test]
+    fn mqtt_sink_config_uses_the_given_host_and_port() {
+        let config = mqtt_sink_config(3, "mosquitto", Some(1884));
+        assert_eq!(config.broker_host, "mosquitto");
+        assert_eq!(config.broker_port, 1884);
+        assert!(config.client_id.contains("region-node-3"));
+    }
+
+    #[test]
+    fn mqtt_sink_config_defaults_port_to_1883_when_unset() {
+        let config = mqtt_sink_config(1, "mosquitto", None);
+        assert_eq!(config.broker_port, 1883);
+    }
+
+    #[test]
+    fn mqtt_sink_config_gives_distinct_client_ids_for_distinct_nodes() {
+        let a = mqtt_sink_config(1, "mosquitto", None);
+        let b = mqtt_sink_config(2, "mosquitto", None);
+        assert_ne!(a.client_id, b.client_id);
+    }
+
+    #[tokio::test]
+    async fn no_mqtt_host_configured_falls_back_to_in_memory_without_connecting() {
+        // Doesn't hang or error even with no broker anywhere — proves the
+        // None path never attempts a connection at all.
+        let mut sink = build_telemetry_sink(1, None, None).await;
+        emit_telemetry(&mut *sink, Some(1), consensus::LifecycleState::Running, 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_mqtt_broker_falls_back_to_in_memory_instead_of_panicking() {
+        // Port 1 is a real, always-refused connection on localhost (no
+        // listener can bind to it without root) — this proves a real
+        // connection failure degrades gracefully rather than crashing the
+        // whole node, per the hard rule that telemetry must never be able
+        // to stop the simulation.
+        let mut sink = build_telemetry_sink(1, Some("127.0.0.1"), Some(1)).await;
+        emit_telemetry(&mut *sink, Some(1), consensus::LifecycleState::Running, 1);
+    }
 
     #[test]
     fn emitting_telemetry_publishes_world_status_and_world_clock() {

@@ -37,6 +37,16 @@ pub async fn start_world(raft: &Raft<TypeConfig>) -> Result<(), ClockError> {
     issue(raft, ManagementCommand::StartWorld).await
 }
 
+/// Sets the world's identity. Must be called once, by the bootstrapping
+/// node, before `start_world` — every downstream consumer that keys
+/// behavior off `ManagementState::world_id` (telemetry emission, replay,
+/// checkpoint manifests) treats `None` as "no real world exists yet" and
+/// silently no-ops rather than erroring, so skipping this call doesn't
+/// fail loudly — it just means those consumers never produce anything.
+pub async fn set_world_identity(raft: &Raft<TypeConfig>, world_id: u64) -> Result<(), ClockError> {
+    issue(raft, ManagementCommand::SetWorldIdentity { world_id }).await
+}
+
 /// Configures which regions must acknowledge a tick before the barrier
 /// is satisfied.
 pub async fn configure_required_regions(

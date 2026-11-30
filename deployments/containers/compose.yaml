@@ -5,6 +5,16 @@ version: "3.8"
 # cluster. Peers are addressed by Podman service-name DNS (region-node
 # resolves hostnames, not just IP literals — see region-node's hostname
 # resolution support).
+#
+# --mqtt-host=host.containers.internal: each node tries to publish
+# telemetry to Mosquitto via Podman's host-gateway DNS name, reaching
+# whatever `deployments/observability/compose.yaml` published on the
+# *host's* port 1883 — deliberately NOT a shared/external Podman
+# network, so this stack never depends on the observability stack
+# existing. If observability isn't up, the connection attempt fails and
+# region-node falls back to its in-memory telemetry sink (logged, not
+# fatal) — per this project's hard rule that the observatory must never
+# be required for the simulation to run.
 x-region-node: &region-node
   build:
     context: ../..
@@ -27,6 +37,8 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
       - --bootstrap
 
   region-2:
@@ -44,6 +56,8 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
 
   region-3:
     <<: *region-node
@@ -60,6 +74,8 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
 
   region-4:
     <<: *region-node
@@ -76,6 +92,8 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
 
   region-5:
     <<: *region-node
@@ -92,6 +110,8 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
 
   region-6:
     <<: *region-node
@@ -108,6 +128,8 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
 
 networks:
   genesis-net:
