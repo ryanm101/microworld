@@ -128,7 +128,8 @@ experiment-technology:
 # of the simulation cluster (cluster-up/cluster-down above) — the
 # observatory must never be required for the simulation to run, and
 # vice versa. Brings up the full observation stack: Mosquitto, Postgres,
-# the containerized observatory-api (http://localhost:8081), and the
+# the containerized collector (bridges Mosquitto -> Postgres), the
+# containerized observatory-api (http://localhost:8081), and the
 # containerized frontend (http://localhost:8082) — not just the
 # broker/database.
 observability-up:

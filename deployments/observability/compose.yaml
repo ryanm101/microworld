@@ -35,6 +35,19 @@ services:
       timeout: 2s
       retries: 15
 
+  collector:
+    build:
+      context: ../..
+      dockerfile: deployments/observability/Containerfile.collector
+    environment:
+      GENESIS_DATABASE_URL: "postgresql://genesis:genesis@postgres:5432/genesis_observatory"
+      GENESIS_MQTT_HOST: "mosquitto"
+      GENESIS_MQTT_PORT: "1883"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [genesis-observability]
+
   observatory-api:
     build:
       context: ../..
