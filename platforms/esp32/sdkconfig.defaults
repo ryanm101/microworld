@@ -1,0 +1,11 @@
+# ESP32-S3-WROOM-1-N16R8: enable the 8 MiB octal PSRAM. Without this,
+# CONFIG_SPIRAM is unset and the chip's external RAM is entirely
+# unusable even though the linker map reserves address space for it
+# (the ".ext_ram.dummy" section) — large simulation state (geography,
+# Q-tables, etc.) would otherwise have nowhere to live but the 512 KiB
+# of internal SRAM.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_ESP32S3_SPIRAM_SUPPORT=y
+CONFIG_SPIRAM_USE_MALLOC=y
