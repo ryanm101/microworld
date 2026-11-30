@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution experiment-scarcity experiment-culture observability-up observability-down observability-integration-test
+.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution experiment-scarcity experiment-culture experiment-cooperation experiment-technology observability-up observability-down observability-integration-test
 
 build: build-linux build-esp32
 
@@ -104,10 +104,33 @@ experiment-scarcity:
 experiment-culture:
 	cargo run -p experiment-runner --bin experiment-runner --release -- --culture $(if $(SEED),--seed $(SEED))
 
-# Web-observatory (SPEC-web-observatory.md) support infra: real Mosquitto
-# + Postgres via Podman, independent of the simulation cluster (cluster-up/
-# cluster-down above) — the observatory must never be required for the
-# simulation to run, and vice versa.
+# Cooperation acceptance-criterion experiment: does voluntary resource
+# sharing (never directly rewarded) emerge and actually help the
+# recipient? `make experiment-cooperation` (no SEED): full 5-seed
+# comparison, writes docs/experiments/cooperation.md. `make
+# experiment-cooperation SEED=<n>`: quick single-seed spot check
+# printed to stdout only, doesn't touch the report file. Standalone
+# binary (not a main.rs mode) — see src/bin/cooperation_experiment.rs.
+experiment-cooperation:
+	cargo run -p experiment-runner --bin cooperation-experiment --release -- $(if $(SEED),--seed $(SEED))
+
+# Technology-discovery acceptance-criterion experiment: does a learning
+# brain discover a measurable preference for sharp materials through
+# exploration, vs. random action? `make experiment-technology` (no
+# SEED): full 5-seed comparison, writes
+# docs/experiments/technology-discovery.md. `make experiment-technology
+# SEED=<n>`: quick single-seed spot check printed to stdout only.
+# Standalone binary — see src/bin/technology_experiment.rs.
+experiment-technology:
+	cargo run -p experiment-runner --bin technology-experiment --release -- $(if $(SEED),--seed $(SEED))
+
+# Web-observatory (SPEC-web-observatory.md) support infra, independent
+# of the simulation cluster (cluster-up/cluster-down above) — the
+# observatory must never be required for the simulation to run, and
+# vice versa. Brings up the full observation stack: Mosquitto, Postgres,
+# the containerized observatory-api (http://localhost:8081), and the
+# containerized frontend (http://localhost:8082) — not just the
+# broker/database.
 observability-up:
 	podman-compose -f deployments/observability/compose.yaml up -d
 
