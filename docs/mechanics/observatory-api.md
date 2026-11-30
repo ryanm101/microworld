@@ -102,6 +102,8 @@ no mixed casing anywhere in this API's request or response shapes.
 | Admin token | `GENESIS_ADMIN_TOKEN` env var (default is a dev placeholder, **not** a real credential scheme — see below) |
 | Default/max history page size | `DEFAULT_HISTORY_LIMIT` / `MAX_HISTORY_LIMIT` constants in `observation.rs` |
 | Which topics the WS relay subscribes to | `"genesis/+/world/+"` in `mqtt_relay.rs::run` |
+| `world_clock_history`/`world_status_history` row cap | `GENESIS_RETENTION_KEEP_ROWS` env var (default 50,000 rows per table), read by the separate `collector` binary, not this one — see `applications/collector/src/lib.rs::Archive::enforce_retention` |
+| How often the retention sweep runs | `GENESIS_RETENTION_INTERVAL_SECS` env var (default 300), also `collector`-side |
 
 **Not configurable, deliberately:** the admin auth scheme itself is a
 single static bearer token, not a real session/credential system. This
