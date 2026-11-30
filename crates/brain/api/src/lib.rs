@@ -197,6 +197,102 @@ impl Xorshift64Rng {
     }
 }
 
+/// Innate (not learned) wariness toward a closing, salient stimulus.
+///
+/// This is a decision-time veto layer applied *after* any `Brain`
+/// proposes an action, not a change to brain internals — it works
+/// identically regardless of architecture. It never inspects what the
+/// stimulus *is* (no semantic shortcut): callers pass only
+/// `stimulus_direction` (a raw relative bearing, e.g. from a sensed
+/// entity's position) and `closing_salience` (a raw, non-semantic
+/// 0.0..=1.0 strength — e.g. derived from how fast apparent distance is
+/// shrinking tick-over-tick), the same kind of bare signature already
+/// used by `communication::VocalSignal`/`biology::AppearanceSignature`.
+///
+/// See `docs/mechanics/innate-wariness.md` for the full design and why
+/// this produces learned override as an *emergent* property rather
+/// than something this function has to track itself.
+pub struct InnateWarinessConfig {
+    /// Veto probability at maximum salience and zero risk tolerance.
+    /// Scaled down by salience and by risk_tolerance before use.
+    pub base_override_probability: f32,
+    /// Below this salience, no veto is attempted at all.
+    pub salience_threshold: f32,
+}
+
+impl Default for InnateWarinessConfig {
+    fn default() -> Self {
+        Self {
+            base_override_probability: 0.6,
+            salience_threshold: 0.2,
+        }
+    }
+}
+
+fn direction_vector(direction: Direction) -> (f32, f32) {
+    match direction {
+        Direction::North => (0.0, -1.0),
+        Direction::South => (0.0, 1.0),
+        Direction::East => (1.0, 0.0),
+        Direction::West => (-1.0, 0.0),
+    }
+}
+
+/// Whether `kind` moves toward `stimulus_direction` (a raw bearing, not
+/// necessarily normalized — only its sign matters here).
+fn approaches_stimulus(kind: ActionKind, stimulus_direction: (f32, f32)) -> bool {
+    match kind {
+        ActionKind::Move(direction) => {
+            let (dx, dy) = direction_vector(direction);
+            dx * stimulus_direction.0 + dy * stimulus_direction.1 > 0.0
+        }
+        _ => false,
+    }
+}
+
+/// Apply innate wariness to `proposed`. With probability
+/// `config.base_override_probability * closing_salience * (1.0 -
+/// risk_tolerance)` (only considered at all once `closing_salience`
+/// clears `config.salience_threshold`, and only for actions that
+/// actually approach the stimulus), replaces `proposed` with
+/// [`ActionKind::NoOp`] — a freeze response, always legal, never a
+/// semantic "flee" action. Otherwise returns `proposed` unchanged.
+///
+/// This never removes an action from what the brain is *capable* of
+/// proposing next tick — the brain's own policy is never touched. A
+/// brain whose learned policy increasingly favors approaching (because
+/// real experience shows it pays off) proposes that action far more
+/// often regardless of this function's fixed veto rate, so the
+/// *observed* approach rate rises with learning even though the veto
+/// formula itself never changes — overridability is an emergent
+/// consequence of normal learning, not a feature this function tracks.
+pub fn apply_innate_wariness(
+    proposed: ActionIntent,
+    stimulus_direction: (f32, f32),
+    closing_salience: f32,
+    risk_tolerance: f32,
+    config: &InnateWarinessConfig,
+    rng: &mut Xorshift64Rng,
+) -> ActionIntent {
+    let salience = closing_salience.clamp(0.0, 1.0);
+    if salience < config.salience_threshold {
+        return proposed;
+    }
+    if !approaches_stimulus(proposed.kind, stimulus_direction) {
+        return proposed;
+    }
+    let risk_tolerance = risk_tolerance.clamp(0.0, 1.0);
+    let veto_probability =
+        (config.base_override_probability * salience * (1.0 - risk_tolerance)).clamp(0.0, 1.0);
+    if rng.next_f32_unit() < veto_probability {
+        ActionIntent {
+            kind: ActionKind::NoOp,
+        }
+    } else {
+        proposed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +429,85 @@ mod tests {
             let idx = rng.next_index(ALL_ACTIONS.len());
             assert!(idx < ALL_ACTIONS.len());
         }
+    }
+
+    fn veto_rate(risk_tolerance: f32, salience: f32, seed_base: u64, trials: u64) -> f32 {
+        let config = InnateWarinessConfig::default();
+        let approaching = ActionIntent {
+            kind: ActionKind::Move(Direction::North),
+        };
+        let stimulus_north = (0.0, -1.0);
+        let mut vetoed = 0u64;
+        for i in 0..trials {
+            let mut rng = Xorshift64Rng::new(seed_base + i);
+            let result = apply_innate_wariness(
+                approaching,
+                stimulus_north,
+                salience,
+                risk_tolerance,
+                &config,
+                &mut rng,
+            );
+            if result.kind == ActionKind::NoOp {
+                vetoed += 1;
+            }
+        }
+        vetoed as f32 / trials as f32
+    }
+
+    #[test]
+    fn low_risk_tolerance_shows_more_innate_avoidance_than_high_risk_tolerance() {
+        // Same proposed action, same salient/closing stimulus, no brain
+        // or learning involved at all — isolates that the bias itself
+        // is innate (present from the very first decision), not
+        // something that has to be learned first.
+        let cautious = veto_rate(0.1, 1.0, 1000, 2000);
+        let bold = veto_rate(0.9, 1.0, 2000, 2000);
+        assert!(
+            cautious > bold + 0.2,
+            "expected low risk_tolerance to veto much more often: cautious={cautious}, bold={bold}"
+        );
+    }
+
+    #[test]
+    fn below_salience_threshold_never_vetoes() {
+        let rate = veto_rate(0.0, 0.0, 42, 500);
+        assert_eq!(
+            rate, 0.0,
+            "sub-threshold salience must never trigger a veto"
+        );
+    }
+
+    #[test]
+    fn an_action_that_does_not_approach_the_stimulus_is_never_vetoed() {
+        let config = InnateWarinessConfig::default();
+        let away = ActionIntent {
+            kind: ActionKind::Move(Direction::South),
+        };
+        let stimulus_north = (0.0, -1.0);
+        for i in 0..200 {
+            let mut rng = Xorshift64Rng::new(500 + i);
+            let result = apply_innate_wariness(away, stimulus_north, 1.0, 0.0, &config, &mut rng);
+            assert_eq!(
+                result.kind,
+                ActionKind::Move(Direction::South),
+                "moving away from the stimulus must never be vetoed, even at max salience/min risk tolerance"
+            );
+        }
+    }
+
+    #[test]
+    fn veto_never_exceeds_the_configured_maximum_even_at_full_salience_and_zero_risk_tolerance() {
+        // Point (c): this is a *soft* bias — it must remain possible,
+        // never a hard rule that removes the option outright.
+        let rate = veto_rate(0.0, 1.0, 3000, 5000);
+        assert!(
+            rate < 1.0,
+            "a probabilistic veto must never reach 100%: got {rate}"
+        );
+        assert!(
+            (rate - InnateWarinessConfig::default().base_override_probability).abs() < 0.05,
+            "at salience=1.0 and risk_tolerance=0.0, the observed veto rate should match base_override_probability closely: got {rate}"
+        );
     }
 }
