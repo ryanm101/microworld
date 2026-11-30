@@ -851,25 +851,52 @@ async fn main() {
         if matches!(
             state.lifecycle,
             consensus::LifecycleState::Running | consensus::LifecycleState::Pausing
-        ) && population.last_completed_tick != Some(state.authorized_tick)
-        {
-            population.advance_one_tick(state.authorized_tick);
-            println!(
-                "region-node {}: advanced population to tick {} ({} alive)",
-                args.node_id,
-                state.authorized_tick,
-                population.living_count()
-            );
-            if let Some(leader_id) = raft.metrics().borrow().current_leader {
-                if leader_id == args.node_id {
-                    received_reports.insert(args.node_id, state.authorized_tick);
-                } else if let Some(addr) = report_peer_addrs.get(&leader_id) {
-                    let report = RegionTickReport {
-                        region_id: args.node_id,
-                        tick: state.authorized_tick,
-                    };
-                    if let Ok(bytes) = postcard::to_allocvec(&report) {
-                        let _ = report_socket.send_to(&bytes, addr);
+        ) {
+            if population.last_completed_tick != Some(state.authorized_tick) {
+                population.advance_one_tick(state.authorized_tick);
+                println!(
+                    "region-node {}: advanced population to tick {} ({} alive)",
+                    args.node_id,
+                    state.authorized_tick,
+                    population.living_count()
+                );
+            }
+            // Must be checked independently of the advance-just-happened
+            // branch above, not nested inside it: a node that restarts
+            // with its population already restored to exactly the
+            // currently-authorized tick (the normal case — checkpoint-on-
+            // shutdown saves at the last authorized tick) never takes
+            // that branch, yet the leader's own `received_reports` (a
+            // fresh, empty map every process start, including the
+            // leader's own restart) has no memory of this region's prior
+            // report either. Without re-sending here, nobody ever reports
+            // a tick every region has, in fact, already completed, and
+            // the cluster deadlocks permanently — found via a real
+            // cluster restart, not a simulated-transport test, since the
+            // in-process suite always starts populations from empty.
+            //
+            // Deliberately resent on *every* loop pass (not just once per
+            // tick): this side-channel is raw best-effort UDP with no
+            // retry/ack of its own, and a real restart on this host has
+            // been observed to drop exactly one such one-shot datagram
+            // (the first packet on a cold ARP/network path after
+            // container recreation), which previously deadlocked the
+            // cluster permanently since nothing ever tried again. The
+            // repeated send is cheap (one small datagram every 100ms per
+            // node) and self-healing — it stops the moment
+            // `population.last_completed_tick` moves past this tick.
+            if population.last_completed_tick == Some(state.authorized_tick) {
+                if let Some(leader_id) = raft.metrics().borrow().current_leader {
+                    if leader_id == args.node_id {
+                        received_reports.insert(args.node_id, state.authorized_tick);
+                    } else if let Some(addr) = report_peer_addrs.get(&leader_id) {
+                        let report = RegionTickReport {
+                            region_id: args.node_id,
+                            tick: state.authorized_tick,
+                        };
+                        if let Ok(bytes) = postcard::to_allocvec(&report) {
+                            let _ = report_socket.send_to(&bytes, addr);
+                        }
                     }
                 }
             }
