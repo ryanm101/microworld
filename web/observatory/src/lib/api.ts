@@ -7,10 +7,12 @@ import type {
   IndividualDetail,
   IndividualSummary,
   Position,
+  RegionMapSummary,
   ReplaySnapshot,
   TerrainGrid,
   TerrainTile,
   TraitSummary,
+  WorldMap,
   WorldStatus,
 } from './types';
 
@@ -150,6 +152,32 @@ function isTerrainGrid(value: unknown): value is TerrainGrid {
   );
 }
 
+function isRegionMapSummary(value: unknown): value is RegionMapSummary {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.region_id === 'number' &&
+    isPosition(v.origin) &&
+    typeof v.latest_tick === 'number' &&
+    typeof v.living_count === 'number' &&
+    typeof v.total_count === 'number' &&
+    Array.isArray(v.individuals) &&
+    v.individuals.every(isIndividualSummary)
+  );
+}
+
+function isWorldMap(value: unknown): value is WorldMap {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.world_id === 'number' && Array.isArray(v.regions) && v.regions.every(isRegionMapSummary)
+  );
+}
+
 function isActionValueStats(value: unknown): value is ActionValueStats {
   if (typeof value !== 'object' || value === null) {
     return false;
@@ -268,6 +296,10 @@ export function fetchIndividualDetail(
     `${apiBase}/worlds/${encodeURIComponent(worldId)}/replay/${encodeURIComponent(regionId)}/${encodeURIComponent(tick)}/individuals/${encodeURIComponent(individualId)}`,
     isIndividualDetail,
   );
+}
+
+export function fetchWorldMap(apiBase: string, worldId: string): Promise<ApiResult<WorldMap>> {
+  return fetchJson(`${apiBase}/worlds/${encodeURIComponent(worldId)}/map`, isWorldMap);
 }
 
 export function fetchTerrain(

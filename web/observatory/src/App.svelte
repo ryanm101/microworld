@@ -9,6 +9,7 @@
   import IndividualDetailPanel from './components/IndividualDetailPanel.svelte';
   import CognitiveView from './components/CognitiveView.svelte';
   import TerrainView from './components/TerrainView.svelte';
+  import WorldMapView from './components/WorldMapView.svelte';
 
   // Config, not hardcoded: set via .env / VITE_* at build time.
   const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080';
@@ -61,6 +62,8 @@
     </form>
     <p class="source">Reading world <strong>{activeWorldId}</strong> from {apiBase}</p>
   </header>
+
+  <WorldMapView {apiBase} worldId={activeWorldId} />
 
   <div class="panels">
     <StatusPanel result={statusResult} />

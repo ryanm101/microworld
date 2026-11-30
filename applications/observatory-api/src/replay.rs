@@ -263,6 +263,108 @@ async fn get_latest_tick(
         })
 }
 
+/// Every region id with at least one snapshot for this world, discovered
+/// by listing `{checkpoint_dir}/world-{id}/` subdirectories named
+/// `region-<id>` — there is no separate registry of "which regions
+/// exist" anywhere else (each region-node process is an independent,
+/// opt-in snapshot writer; see `applications/region-node`'s
+/// `--replay-snapshot-dir`). Sorted for a stable, predictable map
+/// rendering order.
+fn discover_regions(checkpoint_dir: &std::path::Path, world_id: u64) -> Vec<u64> {
+    let dir = checkpoint_dir.join(format!("world-{world_id}"));
+    let mut regions: Vec<u64> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_prefix("region-")?
+                .parse::<u64>()
+                .ok()
+        })
+        .collect();
+    regions.sort_unstable();
+    regions
+}
+
+#[derive(Debug, Serialize)]
+pub struct RegionMapSummary {
+    pub region_id: u64,
+    /// Where this region's local (0,0) tile sits in the shared global
+    /// grid (`geography::region_origin`) — the frontend uses this to
+    /// place each region's terrain/individuals on one combined map
+    /// without needing to know the layout math itself.
+    pub origin: Position,
+    pub latest_tick: u64,
+    pub living_count: usize,
+    pub total_count: usize,
+    pub individuals: Vec<IndividualSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorldMap {
+    pub world_id: u64,
+    pub regions: Vec<RegionMapSummary>,
+}
+
+/// One combined snapshot across every region that currently has replay
+/// data, each at its own latest tick (regions don't necessarily share
+/// exactly the same latest tick, since snapshot-writing and pruning
+/// happen independently per region-node process). A region that exists
+/// on disk but whose latest checkpoint fails to load/decode is silently
+/// skipped rather than failing the whole map — one corrupt/mid-write
+/// file must never blank out every other region's data.
+async fn get_world_map(
+    Path(world_id_raw): Path<String>,
+    State(state): State<ReplayState>,
+) -> Result<Json<WorldMap>, ApiError> {
+    let world_id = parse_u64(&world_id_raw, "world_id")?;
+
+    let regions = discover_regions(&state.checkpoint_dir, world_id)
+        .into_iter()
+        .filter_map(|region_id| {
+            let tick = latest_snapshot_tick(&state.checkpoint_dir, world_id, region_id)?;
+            let path = checkpoint_path(&state.checkpoint_dir, world_id, region_id, tick);
+            let checkpoint = persistence::load_checkpoint_readonly(&path).ok()?;
+            let payload = checkpoint.decode_population().ok()?;
+            let individuals = individual_summaries(&payload.population);
+            let living_count = individuals.iter().filter(|i| i.alive).count();
+            let total_count = individuals.len();
+            let origin = geography::region_origin(identifiers::RegionId::new(region_id)).into();
+            Some(RegionMapSummary {
+                region_id,
+                origin,
+                latest_tick: tick,
+                living_count,
+                total_count,
+                individuals,
+            })
+        })
+        .collect();
+
+    Ok(Json(WorldMap { world_id, regions }))
+}
+
+fn individual_summaries(population: &[persistence::IndividualRecord]) -> Vec<IndividualSummary> {
+    population
+        .iter()
+        .map(|individual| IndividualSummary {
+            id: individual.id.value(),
+            region: individual.region.value(),
+            position: individual.position.into(),
+            age_ticks: individual.biology.age_ticks(),
+            health: individual.biology.health(),
+            alive: individual.biology.is_alive(),
+            generation: individual
+                .genealogy
+                .as_ref()
+                .map(|g| g.generation)
+                .unwrap_or(0),
+        })
+        .collect()
+}
+
 async fn get_replay_snapshot(
     Path((world_id_raw, region_id_raw, tick_raw)): Path<(String, String, String)>,
     State(state): State<ReplayState>,
@@ -277,25 +379,10 @@ async fn get_replay_snapshot(
             resource: "checkpoint",
         })?;
 
-    let population = checkpoint.decode_population().ok().map(|payload| {
-        payload
-            .population
-            .iter()
-            .map(|individual| IndividualSummary {
-                id: individual.id.value(),
-                region: individual.region.value(),
-                position: individual.position.into(),
-                age_ticks: individual.biology.age_ticks(),
-                health: individual.biology.health(),
-                alive: individual.biology.is_alive(),
-                generation: individual
-                    .genealogy
-                    .as_ref()
-                    .map(|g| g.generation)
-                    .unwrap_or(0),
-            })
-            .collect()
-    });
+    let population = checkpoint
+        .decode_population()
+        .ok()
+        .map(|payload| individual_summaries(&payload.population));
 
     Ok(Json(ReplaySnapshot {
         world_id,
@@ -376,6 +463,7 @@ async fn get_cognitive_summary(
 
 pub fn router(state: ReplayState) -> Router {
     Router::new()
+        .route("/worlds/:world_id/map", get(get_world_map))
         .route(
             "/worlds/:world_id/replay/:region_id/latest",
             get(get_latest_tick),
@@ -553,6 +641,31 @@ mod tests {
         std::fs::write(region_dir.join("not-a-snapshot.txt"), b"x").unwrap();
         std::fs::write(region_dir.join("tick-abc.bin"), b"x").unwrap();
         assert_eq!(latest_snapshot_tick(dir.path(), 1, 2), None);
+    }
+
+    #[test]
+    fn discover_regions_finds_every_region_subdirectory_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        let world_dir = dir.path().join("world-1");
+        for region in ["region-3", "region-1", "region-2"] {
+            std::fs::create_dir_all(world_dir.join(region)).unwrap();
+        }
+        assert_eq!(discover_regions(dir.path(), 1), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn discover_regions_is_empty_when_the_world_has_no_regions_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(discover_regions(dir.path(), 1), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn discover_regions_ignores_non_region_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let world_dir = dir.path().join("world-1");
+        std::fs::create_dir_all(world_dir.join("region-5")).unwrap();
+        std::fs::write(world_dir.join("not-a-region.txt"), b"x").unwrap();
+        assert_eq!(discover_regions(dir.path(), 1), vec![5]);
     }
 
     #[test]

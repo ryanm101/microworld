@@ -42,6 +42,20 @@ export type TerrainGrid = {
   tiles: TerrainTile[];
 };
 
+export type RegionMapSummary = {
+  region_id: number;
+  origin: Position;
+  latest_tick: number;
+  living_count: number;
+  total_count: number;
+  individuals: IndividualSummary[];
+};
+
+export type WorldMap = {
+  world_id: number;
+  regions: RegionMapSummary[];
+};
+
 export type ReplaySnapshot = {
   world_id: number;
   region_id: number;
