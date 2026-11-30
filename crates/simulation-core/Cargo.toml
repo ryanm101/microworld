@@ -1,0 +1,18 @@
+[package]
+name = "simulation-core"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+identifiers = { path = "../identifiers" }
+geography = { path = "../geography" }
+ecology = { path = "../ecology" }
+biology = { path = "../biology" }
+senses = { path = "../senses" }
+motor = { path = "../motor" }
+memory = { path = "../memory" }
+migration = { path = "../migration" }
+brain-api = { path = "../brain/api" }
+
+[dev-dependencies]
+brain-tabular = { path = "../brain/tabular" }
