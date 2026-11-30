@@ -24,7 +24,7 @@
         </tr>
       </thead>
       <tbody>
-        {#each result.data as entry (entry.authorized_tick)}
+        {#each result.data as entry (entry.id)}
           <tr>
             <td class="tick">{entry.authorized_tick}</td>
           </tr>

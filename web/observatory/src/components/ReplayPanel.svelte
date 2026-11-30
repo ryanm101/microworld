@@ -71,40 +71,42 @@
         Checkpoint at tick {result.data.captured_tick} recorded zero individuals in this region.
       </p>
     {:else}
-      <table data-testid="replay-population-table">
-        <caption class="visually-hidden">
-          Individuals in region {result.data.region_id} at tick {result.data.captured_tick}
-        </caption>
-        <thead>
-          <tr>
-            <th scope="col">ID</th>
-            <th scope="col">Age (ticks)</th>
-            <th scope="col">Health</th>
-            <th scope="col">Alive</th>
-            <th scope="col">Generation</th>
-            <th scope="col"><span class="visually-hidden">Actions</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each result.data.population as individual (individual.id)}
-            <tr aria-current={selectedIndividualId === individual.id ? 'true' : undefined}>
-              <td class="mono">{individual.id}</td>
-              <td class="mono">{individual.age_ticks.toFixed(0)}</td>
-              <td class="mono">{individual.health.toFixed(2)}</td>
-              <td>
-                <span class="alive-dot" data-alive={individual.alive} aria-hidden="true"></span>
-                {individual.alive ? 'Alive' : 'Dead'}
-              </td>
-              <td class="mono">{individual.generation}</td>
-              <td>
-                <button type="button" onclick={() => selectIndividual(individual.id)}>
-                  View
-                </button>
-              </td>
+      <div class="table-scroll">
+        <table data-testid="replay-population-table">
+          <caption class="visually-hidden">
+            Individuals in region {result.data.region_id} at tick {result.data.captured_tick}
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">Age (ticks)</th>
+              <th scope="col">Health</th>
+              <th scope="col">Alive</th>
+              <th scope="col">Generation</th>
+              <th scope="col"><span class="visually-hidden">Actions</span></th>
             </tr>
-          {/each}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {#each result.data.population as individual (individual.id)}
+              <tr aria-current={selectedIndividualId === individual.id ? 'true' : undefined}>
+                <td class="mono">{individual.id}</td>
+                <td class="mono">{individual.age_ticks.toFixed(0)}</td>
+                <td class="mono">{individual.health.toFixed(2)}</td>
+                <td>
+                  <span class="alive-dot" data-alive={individual.alive} aria-hidden="true"></span>
+                  {individual.alive ? 'Alive' : 'Dead'}
+                </td>
+                <td class="mono">{individual.generation}</td>
+                <td>
+                  <button type="button" onclick={() => selectIndividual(individual.id)}>
+                    View
+                  </button>
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
     {/if}
   </div>
 </section>
@@ -145,8 +147,19 @@
     width: 5rem;
   }
 
+  /* The grid column this panel sits in (see App.svelte's `.panels`) can be
+     as narrow as ~220px, far less than this table's natural width —
+     without this, the table silently overflows into the next grid
+     column, where it's invisible (hidden behind that panel's opaque
+     background) yet still intercepts clicks meant for its own "View"
+     buttons. */
+  .table-scroll {
+    overflow-x: auto;
+  }
+
   table {
     width: 100%;
+    min-width: 28rem;
     border-collapse: collapse;
   }
 
