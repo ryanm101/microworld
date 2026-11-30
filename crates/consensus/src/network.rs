@@ -10,7 +10,6 @@ use openraft::Raft;
 use platform_api::Transport;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -82,7 +81,12 @@ type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<RpcResult>>>>;
 pub struct NetworkShared<T: Transport + Send + 'static> {
     channel: Arc<Mutex<ReliableChannel<T>>>,
     pending: PendingMap,
-    next_correlation_id: AtomicU64,
+    // A `Mutex<u64>`, not `AtomicU64`: the Xtensa ESP32-S3 target has no
+    // native 64-bit atomic instructions, so `std::sync::atomic::AtomicU64`
+    // doesn't exist there. Correlation IDs are not a hot path (one per
+    // outbound RPC), so a brief lock costs nothing meaningful and keeps
+    // this portable across every target this project builds for.
+    next_correlation_id: Mutex<u64>,
     local_raft: RwLock<Option<Raft<TypeConfig>>>,
 }
 
@@ -91,7 +95,7 @@ impl<T: Transport + Send + 'static> NetworkShared<T> {
         Arc::new(Self {
             channel: Arc::new(Mutex::new(channel)),
             pending: Arc::new(Mutex::new(HashMap::new())),
-            next_correlation_id: AtomicU64::new(1),
+            next_correlation_id: Mutex::new(1),
             local_raft: RwLock::new(None),
         })
     }
@@ -103,7 +107,10 @@ impl<T: Transport + Send + 'static> NetworkShared<T> {
     }
 
     fn next_id(&self) -> u64 {
-        self.next_correlation_id.fetch_add(1, Ordering::Relaxed)
+        let mut guard = self.next_correlation_id.lock().unwrap();
+        let id = *guard;
+        *guard += 1;
+        id
     }
 
     /// Drives the underlying `ReliableChannel` forward: polls the
