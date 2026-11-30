@@ -361,6 +361,10 @@ mod tests {
         persistence::IndividualRecord {
             id: identifiers::IndividualId::new(id),
             region: identifiers::RegionId::new(7),
+            position: geography::GlobalPosition {
+                x: id as i64,
+                y: id as i64 * 2,
+            },
             traits: biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 9_000.0, 0.5),
             biology: biology::BiologicalState::founder(biology::Sex::Female),
             genealogy: None,

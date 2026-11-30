@@ -12,6 +12,7 @@ brain-tabular = { path = "../../crates/brain/tabular" }
 brain-linear = { path = "../../crates/brain/linear" }
 brain-feed-forward = { path = "../../crates/brain/feed_forward" }
 brain-recurrent = { path = "../../crates/brain/recurrent" }
+geography = { path = "../../crates/geography" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 axum = { version = "0.7", features = ["ws"] }

@@ -370,6 +370,7 @@ async fn replay_reconstructs_a_real_checkpoint_without_mutating_it_on_disk() {
     let individual = persistence::IndividualRecord {
         id: IndividualId::new(1),
         region: RegionId::new(region_id),
+        position: geography::GlobalPosition { x: 5, y: 5 },
         traits: biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 10_000.0, 0.5),
         biology: biology::BiologicalState::founder(biology::Sex::Female),
         genealogy: None,
@@ -453,6 +454,7 @@ async fn individual_detail_returns_real_data_and_404s_for_an_unknown_individual_
     let mut with_genealogy = persistence::IndividualRecord {
         id: IndividualId::new(42),
         region: RegionId::new(region_id),
+        position: geography::GlobalPosition { x: 8, y: 12 },
         traits: biology::Traits::new(0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 12_000.0, 0.6),
         biology: biology::BiologicalState::founder(biology::Sex::Male),
         genealogy: None,
@@ -558,6 +560,7 @@ async fn cognitive_summary_reports_real_learned_state_from_a_genuinely_trained_b
     let individual = persistence::IndividualRecord {
         id: IndividualId::new(1),
         region: RegionId::new(region_id),
+        position: geography::GlobalPosition { x: 3, y: 3 },
         traits: biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 10_000.0, 0.5),
         biology: biology::BiologicalState::founder(biology::Sex::Female),
         genealogy: None,

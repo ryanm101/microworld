@@ -10,6 +10,7 @@ biology = { path = "../biology" }
 reproduction = { path = "../reproduction" }
 brain-api = { path = "../brain/api" }
 memory = { path = "../memory" }
+geography = { path = "../geography" }
 serde.workspace = true
 postcard.workspace = true
 thiserror.workspace = true

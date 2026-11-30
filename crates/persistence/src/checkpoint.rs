@@ -210,6 +210,12 @@ pub fn content_checksum(checkpoint_bytes: &[u8]) -> u32 {
 pub struct IndividualRecord {
     pub id: IndividualId,
     pub region: RegionId,
+    /// The individual's tile position in the shared global coordinate
+    /// space (`geography::region_origin` maps a region to its origin in
+    /// this same space). Added for the observatory's spatial rendering
+    /// — previously no checkpoint captured where an individual actually
+    /// was, only its biological/cognitive state.
+    pub position: geography::GlobalPosition,
     pub traits: biology::Traits,
     pub biology: biology::BiologicalState,
     /// `None` for a founder (no parents); `Some` for anyone born during
@@ -323,6 +329,7 @@ mod tests {
         IndividualRecord {
             id: IndividualId::new(id),
             region: RegionId::new(1),
+            position: geography::GlobalPosition { x: 3, y: 4 },
             traits: biology::Traits::new(
                 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 50_000.0, 0.5,
             ),
@@ -483,6 +490,7 @@ mod tests {
         let individual = IndividualRecord {
             id: IndividualId::new(7),
             region: RegionId::new(2),
+            position: geography::GlobalPosition { x: 17, y: 9 },
             traits: biology::Traits::new(
                 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 60_000.0, 0.6,
             ),
@@ -517,6 +525,10 @@ mod tests {
         let restored_individual = &restored.population[0];
         assert_eq!(restored_individual.id, IndividualId::new(7));
         assert_eq!(restored_individual.region, RegionId::new(2));
+        assert_eq!(
+            restored_individual.position,
+            geography::GlobalPosition { x: 17, y: 9 }
+        );
         assert_eq!(
             restored_individual.genealogy,
             Some(reproduction::Genealogy {

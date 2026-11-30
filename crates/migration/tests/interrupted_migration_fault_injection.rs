@@ -68,6 +68,7 @@ fn real_individual_payload() -> Vec<u8> {
     let individual = IndividualRecord {
         id: IndividualId::new(42),
         region: RegionId::new(0),
+        position: geography::GlobalPosition { x: 1, y: 1 },
         traits: biology::Traits::new(0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 60_000.0, 0.6),
         biology: biology::BiologicalState::founder(biology::Sex::Male),
         genealogy: Some(reproduction::Genealogy {
