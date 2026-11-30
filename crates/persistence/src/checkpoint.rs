@@ -163,6 +163,32 @@ impl Checkpoint {
     }
 }
 
+/// The checksum a [`crate::RegionCheckpointRef`] should record for a
+/// region's checkpoint bytes, and what [`crate::verify_region_checkpoint`]
+/// recomputes to check against it — the manifest's external record of
+/// "these are the exact bytes I approved for this region", which
+/// `from_bytes`'s internal self-check alone cannot provide: a
+/// different-but-internally-valid checkpoint (e.g. the wrong backup
+/// file, or a tampered one with its own freshly-computed internal CRC)
+/// passes `from_bytes` while still not being what the manifest recorded.
+///
+/// Deliberately computed over `checkpoint_bytes` *excluding* the
+/// trailing 4-byte embedded CRC that `to_bytes` appends — **not** over
+/// the full buffer. CRC-32 has a well-known property that computing a
+/// CRC over `(data || CRC(data))` always yields the same fixed constant
+/// regardless of `data`'s content (appending a message's own CRC to
+/// itself makes the combined polynomial exactly divisible). Checksumming
+/// the full `to_bytes()` output — body plus its own embedded CRC —
+/// would silently produce that same constant for every valid checkpoint
+/// no matter what it contains, making this check a no-op that always
+/// "passes" against itself. Checksumming the body alone avoids that
+/// trap and genuinely varies with content, exactly like the internal
+/// check `from_bytes` already performs.
+pub fn content_checksum(checkpoint_bytes: &[u8]) -> u32 {
+    let body_len = checkpoint_bytes.len().saturating_sub(4);
+    crc32(&checkpoint_bytes[..body_len])
+}
+
 /// One individual's full checkpointable acquired+inherited state
 /// (SPEC-survival-learning.md §13.2/B4.4): identity, phenotype,
 /// biological state, genealogy, brain, and the two memory systems with
@@ -219,6 +245,28 @@ mod tests {
             42,
             vec![1, 2, 3, 4, 5],
         )
+    }
+
+    #[test]
+    fn content_checksum_differs_for_checkpoints_with_different_payloads() {
+        // Regression test for a real bug: checksumming the *entire*
+        // to_bytes() output (body + its own embedded trailing CRC)
+        // always produces the same fixed constant regardless of body
+        // content — a CRC-32 property (CRC(data || CRC(data)) is
+        // content-independent), which silently made this check a no-op.
+        let a = Checkpoint::new(CheckpointId::new(1), WorldId::new(1), 10, vec![9, 9, 9]);
+        let b = Checkpoint::new(CheckpointId::new(1), WorldId::new(1), 10, vec![1, 2, 3]);
+        assert_ne!(
+            content_checksum(&a.to_bytes()),
+            content_checksum(&b.to_bytes()),
+            "two checkpoints differing only in payload must have different content checksums"
+        );
+    }
+
+    #[test]
+    fn content_checksum_is_stable_for_identical_bytes() {
+        let bytes = sample().to_bytes();
+        assert_eq!(content_checksum(&bytes), content_checksum(&bytes));
     }
 
     #[test]

@@ -207,16 +207,17 @@ fn restore_command_rejects_an_incomplete_manifest() {
 #[test]
 fn restore_command_succeeds_for_a_fully_matching_manifest() {
     let checkpoint = Checkpoint::new(CheckpointId::new(1), WorldId::new(1), 10, vec![1, 2, 3]);
+    let checkpoint_bytes = checkpoint.to_bytes();
     let mut manifest = GlobalManifest::new(WorldId::new(1), 10, [1].into_iter().collect());
     manifest.record(
         1,
         RegionCheckpointRef {
             checkpoint_id: checkpoint.checkpoint_id,
-            checksum: 0,
+            checksum: persistence::content_checksum(&checkpoint_bytes),
         },
     );
     let mut bytes = BTreeMap::new();
-    bytes.insert(1, checkpoint.to_bytes());
+    bytes.insert(1, checkpoint_bytes);
 
     let restored = genesis_cli::restore_command(&manifest, &bytes).unwrap();
     assert_eq!(restored.len(), 1);

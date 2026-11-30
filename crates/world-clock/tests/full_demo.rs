@@ -255,7 +255,7 @@ async fn run_scenario() {
             snapshot_payload.clone(),
         );
         let bytes = checkpoint.to_bytes();
-        let checksum = protocol::crc32(&bytes);
+        let checksum = persistence::content_checksum(&bytes);
         // "Durably persist" the checkpoint for real, on disk, in that
         // region's own storage directory — not just held in memory.
         std::fs::write(

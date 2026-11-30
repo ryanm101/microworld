@@ -544,7 +544,7 @@ mod tests {
             region_id,
             RegionCheckpointRef {
                 checkpoint_id: checkpoint.checkpoint_id,
-                checksum: 0,
+                checksum: persistence::content_checksum(&checkpoint.to_bytes()),
             },
         );
         let manifest_path = dir.path().join(format!("manifest-{name_suffix}.bin"));

@@ -28,6 +28,22 @@ pub enum RestoreError {
         found: identifiers::CheckpointId,
         expected: identifiers::CheckpointId,
     },
+    #[error(
+        "region {region_id}'s checkpoint is for world {found:?}, but this manifest is for world {expected:?} — refusing to restore a checkpoint from an unrelated world"
+    )]
+    WorldIdMismatch {
+        region_id: u64,
+        found: identifiers::WorldId,
+        expected: identifiers::WorldId,
+    },
+    #[error(
+        "region {region_id}'s checkpoint bytes checksum {found:#010x} does not match the manifest's recorded {expected:#010x} — this is not the exact file the manifest approved, even though it decodes and is internally self-consistent"
+    )]
+    ContentChecksumMismatch {
+        region_id: u64,
+        found: u32,
+        expected: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,11 +101,26 @@ pub fn verify_region_checkpoint(
 ) -> Result<Checkpoint, RestoreError> {
     let checkpoint = Checkpoint::from_bytes(checkpoint_bytes)
         .map_err(|source| RestoreError::InvalidCheckpoint { region_id, source })?;
+    if checkpoint.world_id != manifest.world_id {
+        return Err(RestoreError::WorldIdMismatch {
+            region_id,
+            found: checkpoint.world_id,
+            expected: manifest.world_id,
+        });
+    }
     if checkpoint.checkpoint_id != checkpoint_ref.checkpoint_id {
         return Err(RestoreError::CheckpointIdMismatch {
             region_id,
             found: checkpoint.checkpoint_id,
             expected: checkpoint_ref.checkpoint_id,
+        });
+    }
+    let found_checksum = crate::content_checksum(checkpoint_bytes);
+    if found_checksum != checkpoint_ref.checksum {
+        return Err(RestoreError::ContentChecksumMismatch {
+            region_id,
+            found: found_checksum,
+            expected: checkpoint_ref.checksum,
         });
     }
     if checkpoint.captured_tick != manifest.captured_tick {
@@ -128,7 +159,7 @@ mod tests {
                 region_id,
                 RegionCheckpointRef {
                     checkpoint_id: checkpoint.checkpoint_id,
-                    checksum: 0, // content integrity is covered by Checkpoint::from_bytes itself
+                    checksum: crate::content_checksum(&bytes),
                 },
             );
             bytes_by_region.insert(region_id, bytes);
@@ -220,10 +251,24 @@ mod tests {
 
     #[test]
     fn a_checkpoint_captured_at_the_wrong_tick_fails_the_restore() {
-        let (manifest, mut bytes) = manifest_with(&[1, 2], 10);
-        // Swap in a checkpoint that is internally valid but was captured
-        // at a different tick than the manifest claims.
-        bytes.insert(2, checkpoint_for(2, 11).to_bytes());
+        let (mut manifest, mut bytes) = manifest_with(&[1, 2], 10);
+        // Swap in a checkpoint that is internally valid, has the *same*
+        // checkpoint_id, and whose own checksum is honestly re-recorded
+        // (isolating this from a checksum mismatch) — but which was
+        // captured at a different tick than the manifest's overall
+        // `captured_tick` claims. This models the manifest's top-level
+        // tick drifting from what a region actually reported, not a
+        // substituted/corrupted file.
+        let retick = checkpoint_for(2, 11);
+        let retick_bytes = retick.to_bytes();
+        manifest.record(
+            2,
+            RegionCheckpointRef {
+                checkpoint_id: retick.checkpoint_id,
+                checksum: crate::content_checksum(&retick_bytes),
+            },
+        );
+        bytes.insert(2, retick_bytes);
 
         let result = restore(&manifest, &bytes);
         assert!(matches!(
@@ -234,6 +279,64 @@ mod tests {
                 expected: 10
             })
         ));
+    }
+
+    #[test]
+    fn a_checkpoint_from_a_different_world_is_rejected_even_when_id_and_tick_match() {
+        // codex_review1.md R2, repro 1: a checkpoint whose checkpoint_id
+        // and tick both match what the manifest expects, but which
+        // belongs to an entirely different world, must not be accepted
+        // just because the narrower identity fields line up.
+        let (mut manifest, mut bytes) = manifest_with(&[1, 2], 10);
+        let wrong_world =
+            Checkpoint::new(CheckpointId::new(2), WorldId::new(999), 10, vec![9, 9, 9]);
+        let wrong_world_bytes = wrong_world.to_bytes();
+        // Register its own honest checksum/id — the exploit is about
+        // world identity, not a checksum/id substitution trick.
+        manifest.record(
+            2,
+            RegionCheckpointRef {
+                checkpoint_id: wrong_world.checkpoint_id,
+                checksum: crate::content_checksum(&wrong_world_bytes),
+            },
+        );
+        bytes.insert(2, wrong_world_bytes);
+
+        let result = restore(&manifest, &bytes);
+        assert!(
+            matches!(
+                result,
+                Err(RestoreError::WorldIdMismatch {
+                    region_id: 2,
+                    found,
+                    expected,
+                }) if found == WorldId::new(999) && expected == WorldId::new(1)
+            ),
+            "a checkpoint for an unrelated world must never be accepted, even if its id and tick happen to match: {result:?}"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_with_tampered_content_is_rejected_even_with_a_fresh_valid_internal_crc() {
+        // codex_review1.md R2, repro 2: swapping in a different payload
+        // that shares the same checkpoint_id/world_id/tick as what the
+        // manifest expects, re-serialized with its own fresh, internally
+        // valid CRC, must still be rejected — it is not the exact file
+        // the manifest's recorded content checksum approved.
+        let (manifest, mut bytes) = manifest_with(&[1, 2], 10);
+        let tampered = Checkpoint::new(CheckpointId::new(2), WorldId::new(1), 10, vec![1, 2, 3]);
+        bytes.insert(2, tampered.to_bytes());
+
+        let result = restore(&manifest, &bytes);
+        assert!(
+            matches!(
+                result,
+                Err(RestoreError::ContentChecksumMismatch { region_id: 2, .. })
+            ),
+            "a checkpoint with different content but the same id/world/tick must still be \
+             rejected — passing Checkpoint::from_bytes's own internal CRC check is not proof \
+             this is the file the manifest approved: {result:?}"
+        );
     }
 
     // verify_region_checkpoint is used standalone by a single node
@@ -247,7 +350,7 @@ mod tests {
         let mut manifest = GlobalManifest::new(WorldId::new(1), 42, [7].into_iter().collect());
         let checkpoint_ref = RegionCheckpointRef {
             checkpoint_id: checkpoint.checkpoint_id,
-            checksum: 0,
+            checksum: crate::content_checksum(&bytes),
         };
         manifest.record(7, checkpoint_ref);
 
@@ -266,7 +369,7 @@ mod tests {
         let bytes = checkpoint.to_bytes();
         let checkpoint_ref = RegionCheckpointRef {
             checkpoint_id: checkpoint.checkpoint_id,
-            checksum: 0,
+            checksum: crate::content_checksum(&bytes),
         };
         let manifest = GlobalManifest::new(WorldId::new(1), 42, [7].into_iter().collect());
 
