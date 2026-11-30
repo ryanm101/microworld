@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { fetchReplaySnapshot } from '../lib/api';
+  import { onMount } from 'svelte';
+  import { fetchLatestTick, fetchReplaySnapshot } from '../lib/api';
   import type { ApiResult, ReplaySnapshot } from '../lib/types';
 
   let {
@@ -20,18 +21,43 @@
   let tickInput = $state('0');
   let result = $state<ApiResult<ReplaySnapshot>>({ status: 'empty' });
 
-  async function loadSnapshot(event: SubmitEvent) {
-    event.preventDefault();
-    activeRegionId = regionIdInput;
-    activeTick = tickInput;
+  async function loadSnapshotFor(regionId: string, tick: string) {
+    activeRegionId = regionId;
+    activeTick = tick;
     selectedIndividualId = null;
     result = { status: 'loading' };
-    result = await fetchReplaySnapshot(apiBase, worldId, activeRegionId, activeTick);
+    result = await fetchReplaySnapshot(apiBase, worldId, regionId, tick);
+  }
+
+  async function loadSnapshot(event: SubmitEvent) {
+    event.preventDefault();
+    await loadSnapshotFor(regionIdInput, tickInput);
+  }
+
+  /** The live cluster ticks fast and only retains a bounded window of
+   * snapshots (see region-node's --replay-snapshot-keep), so a
+   * hand-typed tick is stale within seconds — this is the only reliable
+   * way to land on a tick that still exists. */
+  async function loadLatest() {
+    activeRegionId = regionIdInput;
+    result = { status: 'loading' };
+    const latest = await fetchLatestTick(apiBase, worldId, regionIdInput);
+    if (latest.status !== 'ok') {
+      activeTick = tickInput;
+      result = latest;
+      return;
+    }
+    tickInput = String(latest.data);
+    await loadSnapshotFor(regionIdInput, tickInput);
   }
 
   function selectIndividual(id: number) {
     selectedIndividualId = id;
   }
+
+  onMount(() => {
+    loadLatest();
+  });
 </script>
 
 <section aria-labelledby="replay-heading">
@@ -47,6 +73,7 @@
     <label for="replay-tick-input">Tick</label>
     <input id="replay-tick-input" type="text" inputmode="numeric" bind:value={tickInput} />
     <button type="submit">Load snapshot</button>
+    <button type="button" onclick={loadLatest}>Load latest</button>
   </form>
 
   <div aria-live="polite" aria-atomic="true">

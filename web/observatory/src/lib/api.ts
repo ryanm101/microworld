@@ -226,6 +226,25 @@ export async function fetchClockHistory(
   return { status: 'ok', data: result.data.data };
 }
 
+function isLatestTick(value: unknown): value is { tick: number } {
+  return typeof value === 'object' && value !== null && typeof (value as Record<string, unknown>).tick === 'number';
+}
+
+export async function fetchLatestTick(
+  apiBase: string,
+  worldId: string,
+  regionId: string,
+): Promise<ApiResult<number>> {
+  const result = await fetchJson(
+    `${apiBase}/worlds/${encodeURIComponent(worldId)}/replay/${encodeURIComponent(regionId)}/latest`,
+    isLatestTick,
+  );
+  if (result.status !== 'ok') {
+    return result;
+  }
+  return { status: 'ok', data: result.data.tick };
+}
+
 export function fetchReplaySnapshot(
   apiBase: string,
   worldId: string,

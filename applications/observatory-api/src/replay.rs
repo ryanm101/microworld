@@ -219,6 +219,50 @@ fn checkpoint_path(
         .join(format!("tick-{tick}.bin"))
 }
 
+/// Highest `tick-<N>.bin` present for a region, or `None` if the
+/// region's snapshot directory doesn't exist yet or has nothing in it —
+/// callers treat that as 404, not an error, since "simulation hasn't
+/// written a snapshot yet" is an expected, routine state.
+fn latest_snapshot_tick(
+    checkpoint_dir: &std::path::Path,
+    world_id: u64,
+    region_id: u64,
+) -> Option<u64> {
+    let dir = checkpoint_dir
+        .join(format!("world-{world_id}"))
+        .join(format!("region-{region_id}"));
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_prefix("tick-")?
+                .strip_suffix(".bin")?
+                .parse::<u64>()
+                .ok()
+        })
+        .max()
+}
+
+#[derive(Debug, Serialize)]
+struct LatestTick {
+    tick: u64,
+}
+
+async fn get_latest_tick(
+    Path((world_id_raw, region_id_raw)): Path<(String, String)>,
+    State(state): State<ReplayState>,
+) -> Result<Json<LatestTick>, ApiError> {
+    let world_id = parse_u64(&world_id_raw, "world_id")?;
+    let region_id = parse_u64(&region_id_raw, "region_id")?;
+    latest_snapshot_tick(&state.checkpoint_dir, world_id, region_id)
+        .map(|tick| Json(LatestTick { tick }))
+        .ok_or(ApiError::NotFound {
+            resource: "checkpoint",
+        })
+}
+
 async fn get_replay_snapshot(
     Path((world_id_raw, region_id_raw, tick_raw)): Path<(String, String, String)>,
     State(state): State<ReplayState>,
@@ -332,6 +376,10 @@ async fn get_cognitive_summary(
 
 pub fn router(state: ReplayState) -> Router {
     Router::new()
+        .route(
+            "/worlds/:world_id/replay/:region_id/latest",
+            get(get_latest_tick),
+        )
         .route(
             "/worlds/:world_id/replay/:region_id/:tick",
             get(get_replay_snapshot),
@@ -478,6 +526,33 @@ mod tests {
             path,
             std::path::PathBuf::from("/data/checkpoints/world-1/region-2/tick-300.bin")
         );
+    }
+
+    #[test]
+    fn latest_snapshot_tick_returns_the_highest_tick_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let region_dir = dir.path().join("world-1").join("region-2");
+        std::fs::create_dir_all(&region_dir).unwrap();
+        for tick in [10, 30, 20] {
+            std::fs::write(region_dir.join(format!("tick-{tick}.bin")), b"x").unwrap();
+        }
+        assert_eq!(latest_snapshot_tick(dir.path(), 1, 2), Some(30));
+    }
+
+    #[test]
+    fn latest_snapshot_tick_is_none_when_the_region_directory_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(latest_snapshot_tick(dir.path(), 1, 2), None);
+    }
+
+    #[test]
+    fn latest_snapshot_tick_ignores_malformed_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let region_dir = dir.path().join("world-1").join("region-2");
+        std::fs::create_dir_all(&region_dir).unwrap();
+        std::fs::write(region_dir.join("not-a-snapshot.txt"), b"x").unwrap();
+        std::fs::write(region_dir.join("tick-abc.bin"), b"x").unwrap();
+        assert_eq!(latest_snapshot_tick(dir.path(), 1, 2), None);
     }
 
     #[test]
