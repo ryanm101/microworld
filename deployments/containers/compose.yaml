@@ -37,6 +37,7 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
       - --bootstrap
@@ -56,6 +57,7 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
 
@@ -74,6 +76,7 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
 
@@ -92,6 +95,7 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
 
@@ -110,6 +114,7 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
 
@@ -128,6 +133,7 @@ services:
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
 

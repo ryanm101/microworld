@@ -17,6 +17,7 @@ biology = { path = "../../crates/biology" }
 brain-tabular = { path = "../../crates/brain/tabular" }
 migration = { path = "../../crates/migration" }
 geography = { path = "../../crates/geography" }
+motor = { path = "../../crates/motor" }
 memory = { path = "../../crates/memory" }
 openraft = { version = "0.9", features = ["serde"] }
 postcard.workspace = true

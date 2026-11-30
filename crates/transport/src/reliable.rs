@@ -86,7 +86,7 @@ pub struct ReliableChannel<T: Transport> {
     current_tick: u64,
     reassembler: FragmentReassembler,
     pending_outbound: std::collections::HashMap<(NodeId, u64), PendingSend>,
-    delivered_dedup: BoundedSet<(NodeId, u64)>,
+    delivered_dedup: BoundedSet<(NodeId, IncarnationId, u64)>,
     inbound_queue: VecDeque<DeliveredMessage>,
 }
 
@@ -193,7 +193,13 @@ impl<T: Transport> ReliableChannel<T> {
     fn handle_application_fragment(&mut self, envelope: Envelope) {
         let source = envelope.source_node_id;
         let message_id = envelope.message_id;
-        let key = (source, message_id);
+        // Keyed by the sender's incarnation, not just its `NodeId`: a
+        // restarted peer's `message_id` counter resets to low numbers,
+        // which would otherwise collide with this same peer's stale
+        // dedup entries from before the restart and cause its genuinely
+        // new messages to be silently treated as already-delivered
+        // duplicates (re-acked, never handed to the application).
+        let key = (source, envelope.source_incarnation, message_id);
 
         if self.delivered_dedup.contains(&key) {
             // Already delivered to the application; the sender likely
@@ -337,11 +343,19 @@ mod tests {
         node_id: NodeId,
         network: Arc<Mutex<SimulatedNetwork>>,
     ) -> ReliableChannel<SimulatedTransport> {
+        channel_with_incarnation(node_id, network, IncarnationId::new(1))
+    }
+
+    fn channel_with_incarnation(
+        node_id: NodeId,
+        network: Arc<Mutex<SimulatedNetwork>>,
+        incarnation: IncarnationId,
+    ) -> ReliableChannel<SimulatedTransport> {
         ReliableChannel::new(
             node_id,
             SimulatedTransport::new(node_id, network),
             WorldId::new(1),
-            IncarnationId::new(1),
+            incarnation,
             config(),
         )
     }
@@ -398,6 +412,51 @@ mod tests {
             !a.has_pending_outbound(node_b, 1000),
             "sender should have cleared the message once acked"
         );
+    }
+
+    #[test]
+    fn a_restarted_peers_reused_message_id_is_not_mistaken_for_a_stale_duplicate() {
+        // Regression test for a real production incident: `region-node`
+        // process restarts reset their local message-id counter to low
+        // numbers again. A long-lived receiver's dedup cache must not
+        // treat the new incarnation's reused low message-ids as
+        // duplicates of the old incarnation's identically-numbered ones
+        // — doing so silently re-acks without ever delivering to the
+        // application, which stalled Raft catch-up permanently after a
+        // container restart in the real cluster.
+        let net = Arc::new(Mutex::new(SimulatedNetwork::new(
+            SimulatedNetworkConfig {
+                loss_probability: 0.0,
+                duplication_probability: 0.0,
+                latency_min_ticks: 0,
+                latency_max_ticks: 1,
+            },
+            1,
+        )));
+        let node_a = NodeId::new(1);
+        let node_b = NodeId::new(2);
+        let mut b = channel(node_b, net.clone());
+
+        {
+            let mut a = channel_with_incarnation(node_a, net.clone(), IncarnationId::new(1));
+            a.send(node_b, 1, b"first incarnation's message");
+            run_until_idle(&net, &mut [&mut a, &mut b], 20);
+        }
+        let first = b.try_receive().expect("first message should be delivered");
+        assert_eq!(first.payload, b"first incarnation's message");
+
+        // `node_a` "restarts": a brand new channel, same node id, a
+        // strictly greater incarnation, and its message-id counter back
+        // at 1 — the exact collision a bare `(NodeId, u64)` dedup key
+        // would wrongly treat as the message just received above.
+        let mut a_restarted = channel_with_incarnation(node_a, net.clone(), IncarnationId::new(2));
+        a_restarted.send(node_b, 1, b"second incarnation's message");
+        run_until_idle(&net, &mut [&mut a_restarted, &mut b], 20);
+
+        let second = b
+            .try_receive()
+            .expect("the restarted peer's message must still be delivered, not silently dropped as a stale duplicate");
+        assert_eq!(second.payload, b"second incarnation's message");
     }
 
     #[test]

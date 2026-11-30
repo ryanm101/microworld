@@ -39,7 +39,7 @@ use consensus::{run_pump, GenesisNetworkFactory, GenesisStorage, NetworkShared};
 use identifiers::{IncarnationId, NodeId, WorldId};
 use openraft::storage::Adaptor;
 use openraft::{BasicNode, Config, Raft};
-use platforms_linux::UdpTransport;
+use platforms_linux::{FilesystemStorage, UdpTransport};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
@@ -457,6 +457,57 @@ impl RegionPopulation {
             .filter(|i| i.biology.is_alive())
             .count()
     }
+
+    /// Restores a population from a previously-written
+    /// `--population-checkpoint-out` file if one exists and decodes
+    /// cleanly, otherwise falls back to a fresh `bootstrap`. This is
+    /// the read side of the checkpoint feature — until this existed,
+    /// the flag only ever wrote a file nothing read back, so every
+    /// restart silently re-bootstrapped a brand-new population and
+    /// discarded the old one's identity/learned state entirely.
+    fn restore_or_bootstrap(world_seed: u64, node_id: u64, checkpoint_path: Option<&str>) -> Self {
+        if let Some(path) = checkpoint_path {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Some(restored) = Self::try_restore_from_bytes(&bytes, world_seed, node_id) {
+                    println!(
+                        "region-node {node_id}: restored {} individuals from population checkpoint at tick {}",
+                        restored.individuals.len(),
+                        restored.last_completed_tick.unwrap_or(0)
+                    );
+                    return restored;
+                }
+                println!(
+                    "region-node {node_id}: population checkpoint at {path} exists but did not decode cleanly, starting fresh"
+                );
+            }
+        }
+        Self::bootstrap(world_seed, node_id)
+    }
+
+    fn try_restore_from_bytes(bytes: &[u8], world_seed: u64, node_id: u64) -> Option<Self> {
+        let checkpoint = persistence::Checkpoint::from_bytes(bytes).ok()?;
+        let payload = checkpoint.decode_population().ok()?;
+        let region_id = identifiers::RegionId::new(node_id);
+        let runtime = simulation_core::RegionRuntime::generate(world_seed, region_id);
+        let individuals: Vec<_> = payload
+            .population
+            .iter()
+            .filter_map(record_to_individual)
+            .collect();
+        if individuals.is_empty() && !payload.population.is_empty() {
+            // Every record failed to decode (e.g. an unsupported brain
+            // architecture) — treat this as a decode failure rather
+            // than silently restoring an empty region.
+            return None;
+        }
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+        Some(Self {
+            regions,
+            individuals,
+            last_completed_tick: Some(checkpoint.captured_tick),
+        })
+    }
 }
 
 /// Converts one in-process individual into its durable checkpoint
@@ -484,6 +535,65 @@ fn individual_to_record(
         ),
         spatial_memory: ind.spatial_memory.clone(),
     }
+}
+
+/// The reverse of [`individual_to_record`] — reconstructs an
+/// in-process `SimIndividual` from its durable checkpoint shape.
+/// Returns `None` for anything this pass's restore path doesn't
+/// support (e.g. a brain architecture other than `Tabular`, which is
+/// the only one `RegionPopulation::bootstrap` ever actually produces)
+/// rather than guessing or panicking.
+fn record_to_individual(
+    record: &persistence::IndividualRecord,
+) -> Option<simulation_core::SimIndividual> {
+    let origin = geography::region_origin(record.region);
+    let local_x = u32::try_from(record.position.x - origin.x).ok()?;
+    let local_y = u32::try_from(record.position.y - origin.y).ok()?;
+    let brain = brain_tabular::TabularBrain::from_snapshot(
+        &record.brain,
+        record.id.value(),
+        brain_tabular::TabularConfig::default(),
+    )
+    .ok()?;
+    Some(simulation_core::SimIndividual {
+        id: record.id,
+        region: record.region,
+        position: motor::LocalPosition {
+            x: local_x,
+            y: local_y,
+        },
+        traits: record.traits,
+        biology: record.biology,
+        brain: Box::new(brain),
+        pending: None,
+        spatial_memory: record.spatial_memory.clone(),
+    })
+}
+
+/// Reads, increments, and durably persists a per-node incarnation
+/// counter under `storage_dir`. A *fresh* `IncarnationId` is required
+/// on every process start — reusing the same one across a restart (the
+/// bug this fixes: the hardcoded `IncarnationId::new(1)` every process
+/// used to pass to `ReliableChannel`) means peers' dedup/sequence
+/// tracking for the old process instance can silently collide with the
+/// new one's traffic, since both present identical (source,
+/// incarnation) identity despite being unrelated processes. See
+/// `identifiers::IncarnationId::next`'s own doc comment — this is
+/// exactly the hardware-replacement fencing scenario it was built for,
+/// just triggered by an ordinary container restart instead.
+fn next_durable_incarnation(storage: &mut dyn platform_api::Storage) -> IncarnationId {
+    const PATH: &str = "incarnation";
+    let current = match storage.read(PATH) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes)
+            .trim()
+            .parse::<u64>()
+            .map(IncarnationId::new)
+            .unwrap_or(IncarnationId::new(0)),
+        Err(_) => IncarnationId::new(0),
+    };
+    let next = current.next();
+    let _ = storage.write_atomic(PATH, next.value().to_string().as_bytes());
+    next
 }
 
 /// Builds the on-shutdown population-dump checkpoint bytes for
@@ -516,9 +626,13 @@ async fn main() {
 
     verify_local_checkpoint_or_die(args.node_id, &args.checkpoint_path, &args.manifest_path);
 
-    let mut population = RegionPopulation::bootstrap(args.world_id, args.node_id);
+    let mut population = RegionPopulation::restore_or_bootstrap(
+        args.world_id,
+        args.node_id,
+        args.population_checkpoint_out.as_deref(),
+    );
     println!(
-        "region-node {}: bootstrapped {} founders ({} alive)",
+        "region-node {}: population ready: {} individuals ({} alive)",
         args.node_id,
         population.individuals.len(),
         population.living_count()
@@ -555,11 +669,19 @@ async fn main() {
         udp.local_addr()
     );
 
+    let mut incarnation_storage = FilesystemStorage::new(&args.storage_dir);
+    let incarnation = next_durable_incarnation(&mut incarnation_storage);
+    println!(
+        "region-node {}: incarnation {}",
+        args.node_id,
+        incarnation.value()
+    );
+
     let channel = ReliableChannel::new(
         node_id,
         udp,
         WorldId::new(1),
-        IncarnationId::new(1),
+        incarnation,
         ReliableChannelConfig {
             max_fragment_size: 1024,
             retry_interval_ticks: 50,
@@ -815,12 +937,43 @@ async fn main() {
 mod tests {
     use super::{
         build_telemetry_sink, emit_telemetry, individual_to_record, mqtt_sink_config,
-        population_checkpoint_bytes, report_port, resolve_peer_addr,
-        resolve_peer_addr_with_timeout, should_ack_region, RegionPopulation, RegionTickReport,
-        FOUNDERS_PER_REGION,
+        next_durable_incarnation, population_checkpoint_bytes, record_to_individual, report_port,
+        resolve_peer_addr, resolve_peer_addr_with_timeout, should_ack_region, RegionPopulation,
+        RegionTickReport, FOUNDERS_PER_REGION,
     };
+    use platforms_linux::FilesystemStorage;
     use std::collections::HashMap;
     use std::time::Duration;
+
+    #[test]
+    fn next_durable_incarnation_starts_at_one_for_a_brand_new_storage_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = FilesystemStorage::new(dir.path());
+        assert_eq!(next_durable_incarnation(&mut storage).value(), 1);
+    }
+
+    #[test]
+    fn next_durable_incarnation_strictly_increases_across_separate_storage_handles() {
+        // Separate `FilesystemStorage` instances simulate separate process
+        // starts against the same persistent `/data` volume — the real
+        // scenario a container restart produces, and the exact case the
+        // old hardcoded `IncarnationId::new(1)` got wrong every time.
+        let dir = tempfile::tempdir().unwrap();
+        let first = next_durable_incarnation(&mut FilesystemStorage::new(dir.path()));
+        let second = next_durable_incarnation(&mut FilesystemStorage::new(dir.path()));
+        let third = next_durable_incarnation(&mut FilesystemStorage::new(dir.path()));
+        assert_eq!(first.value(), 1);
+        assert_eq!(second.value(), 2);
+        assert_eq!(third.value(), 3);
+    }
+
+    #[test]
+    fn next_durable_incarnation_is_unaffected_by_unrelated_storage_dir_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = FilesystemStorage::new(dir.path());
+        platform_api::Storage::write_atomic(&mut storage, "consensus.log", b"unrelated").unwrap();
+        assert_eq!(next_durable_incarnation(&mut storage).value(), 1);
+    }
 
     #[test]
     fn report_port_is_the_raft_port_offset_by_one_thousand() {
@@ -914,6 +1067,59 @@ mod tests {
             assert_eq!(original.position, round_tripped.position);
             assert_eq!(original.genealogy, round_tripped.genealogy);
         }
+    }
+
+    #[test]
+    fn record_to_individual_reconstructs_id_position_and_vitals() {
+        let region_id = identifiers::RegionId::new(2);
+        let population = RegionPopulation::bootstrap(9, 2);
+        let original = &population.individuals[0];
+        let record = individual_to_record(region_id, original);
+
+        let restored = record_to_individual(&record).expect("a Tabular record must decode");
+        assert_eq!(restored.id, original.id);
+        assert_eq!(restored.region, region_id);
+        assert_eq!(restored.position, original.position);
+        assert_eq!(restored.biology.is_alive(), original.biology.is_alive());
+    }
+
+    #[test]
+    fn restore_or_bootstrap_falls_back_to_a_fresh_population_with_no_checkpoint_path() {
+        let population = RegionPopulation::restore_or_bootstrap(9, 2, None);
+        assert_eq!(population.individuals.len(), FOUNDERS_PER_REGION as usize);
+        assert_eq!(population.last_completed_tick, None);
+    }
+
+    #[test]
+    fn restore_or_bootstrap_falls_back_to_a_fresh_population_when_the_file_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("population.checkpoint");
+        std::fs::write(&path, b"not a valid checkpoint").unwrap();
+        let population = RegionPopulation::restore_or_bootstrap(9, 2, Some(path.to_str().unwrap()));
+        assert_eq!(population.individuals.len(), FOUNDERS_PER_REGION as usize);
+        assert_eq!(population.last_completed_tick, None);
+    }
+
+    #[test]
+    fn restore_or_bootstrap_genuinely_restores_a_real_written_checkpoint_not_a_fresh_bootstrap() {
+        let region_id = identifiers::RegionId::new(3);
+        let mut population = RegionPopulation::bootstrap(9, 3);
+        population.advance_one_tick(1);
+        population.advance_one_tick(2);
+        let original_ids: Vec<_> = population.individuals.iter().map(|i| i.id).collect();
+
+        let bytes = population_checkpoint_bytes(9, region_id, 2, &population.individuals);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("population.checkpoint");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let restored = RegionPopulation::restore_or_bootstrap(9, 3, Some(path.to_str().unwrap()));
+        // The real assertion: this is the *same* population (same ids,
+        // same count, already past tick 2), not a fresh bootstrap that
+        // happens to also produce `FOUNDERS_PER_REGION` individuals.
+        assert_eq!(restored.last_completed_tick, Some(2));
+        let restored_ids: Vec<_> = restored.individuals.iter().map(|i| i.id).collect();
+        assert_eq!(restored_ids, original_ids);
     }
 
     #[test]
