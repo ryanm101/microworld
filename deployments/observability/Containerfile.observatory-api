@@ -1,0 +1,24 @@
+# Builds the observatory-api binary and packages it into a minimal
+# runtime image. Build context is the repository root (see
+# deployments/observability/compose.yaml). Builder/runtime pairing
+# (rust:1-bookworm / debian:bookworm-slim) matches
+# deployments/containers/Containerfile's region-node image, pinned there
+# after a real GLIBC version mismatch bug — keep them consistent.
+#
+# Cache mounts persist the cargo registry and target dir across builds;
+# see deployments/containers/Containerfile for the same pattern and why
+# the binary is copied out of the cache mount before the RUN step ends.
+FROM rust:1-bookworm AS builder
+WORKDIR /build
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release -p observatory-api \
+    && cp target/release/observatory-api /tmp/observatory-api
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /tmp/observatory-api /usr/local/bin/observatory-api
+ENTRYPOINT ["/usr/local/bin/observatory-api"]

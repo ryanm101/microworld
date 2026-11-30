@@ -143,6 +143,31 @@ rows), the same bug *class* already found and fixed for MQTT client
 ids in `telemetry::unique_client_id`. Any new test here needs a
 genuinely unique id, not just "probably unique."
 
+## Running containerized
+
+`observatory-api` and the frontend (`web/observatory`) are containerized
+alongside Mosquitto/Postgres in `deployments/observability/compose.yaml`
+(`Containerfile.observatory-api`, `Containerfile.frontend`), so
+`make observability-up` now brings up the whole observation stack, not
+just the broker/database:
+
+- `observatory-api`: container port 8080, published on host **8081**
+  (not 8080, to avoid colliding with a manually-run instance during
+  development).
+- frontend: served via nginx, container port 80, published on host
+  **8082**. `VITE_API_BASE_URL` is baked in at build time (Vite resolves
+  `import.meta.env.VITE_*` at build time, not runtime) pointing at the
+  host-published API port — the browser reaches it from outside the
+  Podman network, so it must be the host port, not the internal service
+  name.
+- Both Containerfiles use Podman/Buildah cache mounts
+  (`--mount=type=cache`) on the cargo registry/target dir and npm's
+  cache, matching `deployments/containers/Containerfile` (region-node),
+  which got the same retrofit — a source-only change no longer forces a
+  full dependency recompile. Verified: a trivial `observatory-api`
+  source change dropped rebuild time from ~43s to ~10s (cargo step
+  alone: 35s → 1.7s).
+
 ## Cognitive view (W4.2's last remaining gap, closed)
 
 `GET /worlds/:world_id/replay/:region_id/:tick/individuals/:individual_id/cognitive`

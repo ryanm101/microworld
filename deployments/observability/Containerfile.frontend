@@ -1,0 +1,24 @@
+# Builds the observatory frontend (Svelte + Vite + PixiJS) and serves
+# the static output via nginx. Build context is the repository root
+# (see deployments/observability/compose.yaml) — consistent with every
+# other Containerfile in this project, to avoid relative dockerfile/
+# context path ambiguity across compose tool versions.
+#
+# `npm ci` is split into its own layer, before app source is copied, so
+# editing source doesn't force a full dependency reinstall — combined
+# with a cache mount on npm's own cache dir for faster installs even
+# when package-lock.json does change.
+FROM node:22-alpine AS builder
+WORKDIR /build
+COPY web/observatory/package.json web/observatory/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY web/observatory/. .
+# Baked in at build time — Vite resolves `import.meta.env.VITE_*` at
+# build time, not runtime, so this must be a build arg, not an env var
+# on the running container.
+ARG VITE_API_BASE_URL=http://localhost:8081
+ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
+RUN npm run build
+
+FROM docker.io/library/nginx:alpine
+COPY --from=builder /build/dist /usr/share/nginx/html

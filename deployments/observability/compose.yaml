@@ -35,6 +35,33 @@ services:
       timeout: 2s
       retries: 15
 
+  observatory-api:
+    build:
+      context: ../..
+      dockerfile: deployments/observability/Containerfile.observatory-api
+    ports: ["8081:8080"]
+    environment:
+      GENESIS_OBSERVATORY_BIND: "0.0.0.0:8080"
+      GENESIS_DATABASE_URL: "postgresql://genesis:genesis@postgres:5432/genesis_observatory"
+      GENESIS_MQTT_HOST: "mosquitto"
+      GENESIS_MQTT_PORT: "1883"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [genesis-observability]
+
+  observatory-frontend:
+    build:
+      context: ../..
+      dockerfile: deployments/observability/Containerfile.frontend
+      args:
+        # Resolved from the browser on the host, not from inside the
+        # Podman network — must be the host-published port, not the
+        # internal service name/port.
+        VITE_API_BASE_URL: "http://localhost:8081"
+    ports: ["8082:80"]
+    networks: [genesis-observability]
+
 networks:
   genesis-observability:
     driver: bridge

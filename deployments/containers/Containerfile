@@ -1,14 +1,25 @@
 # Builds the region-node binary and packages it into a minimal runtime
 # image. Build context is the repository root (see compose.yaml).
+#
+# Cache mounts (`--mount=type=cache`, supported by Podman/Buildah 4.x+)
+# persist the cargo registry and the build's target dir across separate
+# `podman build` invocations, keyed by the mount target — so changing
+# this project's own source no longer forces a full from-scratch
+# recompile of every dependency. The compiled binary is copied out of
+# the cache-mounted target dir before the RUN step ends, since anything
+# left inside a cache mount is NOT committed to the image layer.
 FROM rust:1-bookworm AS builder
 WORKDIR /build
 COPY . .
-RUN cargo build --release -p region-node
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release -p region-node \
+    && cp target/release/region-node /tmp/region-node
 
 FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /data
-COPY --from=builder /build/target/release/region-node /usr/local/bin/region-node
+COPY --from=builder /tmp/region-node /usr/local/bin/region-node
 ENTRYPOINT ["/usr/local/bin/region-node"]
