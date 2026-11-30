@@ -162,6 +162,18 @@ impl GenesisStorage {
     pub fn management_state(&self) -> ManagementState {
         self.inner.lock().unwrap().state_machine.clone()
     }
+
+    /// True if this store already holds persisted Raft state (a saved
+    /// vote and/or a non-empty log) from a previous run. A `--bootstrap`
+    /// node must check this before calling `Raft::initialize` — openraft
+    /// correctly refuses to re-initialize a cluster that already has
+    /// committed entries, so blindly calling `initialize` on every
+    /// startup crashes any node that's ever been part of a cluster
+    /// before, including on an ordinary restart with its disk intact.
+    pub fn has_existing_state(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.vote.is_some() || !inner.log.is_empty()
+    }
 }
 
 fn storage_io_error<E: std::fmt::Display>(e: E) -> StorageError<NodeId> {
@@ -407,6 +419,54 @@ mod tests {
         assert_eq!(state.last_log_id.unwrap().index, 1);
         let entries = restarted.try_get_log_entries(0..=1).await.unwrap();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn a_fresh_store_has_no_existing_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus.durable");
+        let store = GenesisStorage::open_durable(&path).unwrap();
+        assert!(
+            !store.has_existing_state(),
+            "a brand-new store with no prior run must report no existing state, \
+             so a --bootstrap node correctly calls initialize() on a true first start"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_with_a_saved_vote_reports_existing_state_even_with_no_log_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus.durable");
+        {
+            let mut store = GenesisStorage::open_durable(&path).unwrap();
+            store.save_vote(&vote(1, 1)).await.unwrap();
+        }
+        let restarted = GenesisStorage::open_durable(&path).unwrap();
+        assert!(
+            restarted.has_existing_state(),
+            "a saved vote alone (no log entries yet) still means this node has \
+             participated in the cluster before and must not be re-initialized"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_with_log_entries_reports_existing_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus.durable");
+        {
+            let mut store = GenesisStorage::open_durable(&path).unwrap();
+            let entry = Entry {
+                log_id: LogId::new(CommittedLeaderId::new(1, 1), 1),
+                payload: EntryPayload::Normal(ManagementCommand::SetWorldIdentity { world_id: 1 }),
+            };
+            store.append_to_log(vec![entry]).await.unwrap();
+        }
+        let restarted = GenesisStorage::open_durable(&path).unwrap();
+        assert!(
+            restarted.has_existing_state(),
+            "a non-empty log from a previous run must be detected, this is the \
+             exact case that crashed a full-cluster restart with --bootstrap"
+        );
     }
 
     #[tokio::test]

@@ -716,7 +716,20 @@ async fn main() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let pump = tokio::spawn(run_pump(shared, shutdown_rx));
 
-    if args.bootstrap {
+    if args.bootstrap && storage.has_existing_state() {
+        // This node has already been part of an initialized cluster in
+        // a previous run (it has a saved vote and/or log entries on
+        // disk) — openraft correctly refuses to re-initialize a cluster
+        // that already has committed entries. Calling `initialize` here
+        // unconditionally on every startup used to crash any full-cluster
+        // restart that preserved its volumes, since this is exactly the
+        // state a restart (not a true first boot) always finds. Skip
+        // straight to normal rejoin, same as every non-bootstrap node.
+        println!(
+            "region-node {}: existing Raft state found, skipping initialize (this is a restart, not a first boot)",
+            args.node_id
+        );
+    } else if args.bootstrap {
         let mut members = BTreeMap::new();
         for &voter in &args.voters {
             members.insert(voter, BasicNode::default());
