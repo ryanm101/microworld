@@ -250,6 +250,46 @@ async fn a_malformed_world_id_returns_400_not_a_crash() {
 }
 
 #[tokio::test]
+async fn terrain_endpoint_rejects_a_malformed_region_id_without_panicking() {
+    if std::env::var("GENESIS_OBSERVABILITY_INTEGRATION").as_deref() != Ok("1") {
+        eprintln!(
+            "skipping: set GENESIS_OBSERVABILITY_INTEGRATION=1 after `make observability-up`"
+        );
+        return;
+    }
+    let (base_url, _config, _world_id, _checkpoint_dir) = start_test_server().await;
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!("{base_url}/worlds/1/regions/../../etc/terrain"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+#[tokio::test]
+async fn terrain_endpoint_returns_real_varied_tiles_for_a_valid_region() {
+    if std::env::var("GENESIS_OBSERVABILITY_INTEGRATION").as_deref() != Ok("1") {
+        eprintln!(
+            "skipping: set GENESIS_OBSERVABILITY_INTEGRATION=1 after `make observability-up`"
+        );
+        return;
+    }
+    let (base_url, _config, _world_id, _checkpoint_dir) = start_test_server().await;
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!("{base_url}/worlds/1/regions/0/terrain?seed=99"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let tiles = body["tiles"].as_array().unwrap();
+    assert_eq!(tiles.len(), 64 * 64);
+    assert_eq!(body["seed"], 99);
+}
+
+#[tokio::test]
 async fn websocket_relay_delivers_a_message_actually_published_to_real_mosquitto() {
     if std::env::var("GENESIS_OBSERVABILITY_INTEGRATION").as_deref() != Ok("1") {
         eprintln!(

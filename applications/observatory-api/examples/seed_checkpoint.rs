@@ -21,9 +21,7 @@ use identifiers::{CheckpointId, IndividualId, RegionId, WorldId};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 || args.len() > 6 {
-        eprintln!(
-            "usage: seed_checkpoint <dir> <world_id> <region_id> <start_tick> [tick_count]"
-        );
+        eprintln!("usage: seed_checkpoint <dir> <world_id> <region_id> <start_tick> [tick_count]");
         std::process::exit(1);
     }
     let dir = &args[1];

@@ -13,6 +13,11 @@ export type ClockHistoryResponse = {
   next_cursor: number | null;
 };
 
+export type Position = {
+  x: number;
+  y: number;
+};
+
 export type IndividualSummary = {
   id: number;
   region: number;
@@ -20,6 +25,21 @@ export type IndividualSummary = {
   health: number;
   alive: boolean;
   generation: number;
+  position: Position;
+};
+
+export type TerrainTile = {
+  x: number;
+  y: number;
+  terrain: string;
+  elevation: number;
+};
+
+export type TerrainGrid = {
+  region_id: number;
+  seed: number;
+  size: number;
+  tiles: TerrainTile[];
 };
 
 export type ReplaySnapshot = {
@@ -57,6 +77,7 @@ export type IndividualDetail = {
   temperature: number;
   pain: number;
   carried_resources: number;
+  position: Position;
   traits: TraitSummary;
   brain_architecture: string;
   generation: number;

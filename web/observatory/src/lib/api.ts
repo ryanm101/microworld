@@ -6,7 +6,10 @@ import type {
   CognitiveSummary,
   IndividualDetail,
   IndividualSummary,
+  Position,
   ReplaySnapshot,
+  TerrainGrid,
+  TerrainTile,
   TraitSummary,
   WorldStatus,
 } from './types';
@@ -41,6 +44,11 @@ function isClockHistoryResponse(value: unknown): value is ClockHistoryResponse {
   );
 }
 
+function isPosition(value: unknown): value is Position {
+  const v = value as Record<string, unknown>;
+  return typeof value === 'object' && value !== null && typeof v.x === 'number' && typeof v.y === 'number';
+}
+
 function isIndividualSummary(value: unknown): value is IndividualSummary {
   const v = value as Record<string, unknown>;
   return (
@@ -51,7 +59,8 @@ function isIndividualSummary(value: unknown): value is IndividualSummary {
     typeof v.age_ticks === 'number' &&
     typeof v.health === 'number' &&
     typeof v.alive === 'boolean' &&
-    typeof v.generation === 'number'
+    typeof v.generation === 'number' &&
+    isPosition(v.position)
   );
 }
 
@@ -109,7 +118,35 @@ function isIndividualDetail(value: unknown): value is IndividualDetail {
     typeof v.generation === 'number' &&
     (v.parent_a === null || typeof v.parent_a === 'number') &&
     (v.parent_b === null || typeof v.parent_b === 'number') &&
+    isPosition(v.position) &&
     isTraitSummary(v.traits)
+  );
+}
+
+function isTerrainTile(value: unknown): value is TerrainTile {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.x === 'number' &&
+    typeof v.y === 'number' &&
+    typeof v.terrain === 'string' &&
+    typeof v.elevation === 'number'
+  );
+}
+
+function isTerrainGrid(value: unknown): value is TerrainGrid {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.region_id === 'number' &&
+    typeof v.seed === 'number' &&
+    typeof v.size === 'number' &&
+    Array.isArray(v.tiles) &&
+    v.tiles.every(isTerrainTile)
   );
 }
 
@@ -211,6 +248,18 @@ export function fetchIndividualDetail(
   return fetchJson(
     `${apiBase}/worlds/${encodeURIComponent(worldId)}/replay/${encodeURIComponent(regionId)}/${encodeURIComponent(tick)}/individuals/${encodeURIComponent(individualId)}`,
     isIndividualDetail,
+  );
+}
+
+export function fetchTerrain(
+  apiBase: string,
+  worldId: string,
+  regionId: string,
+  seed: number,
+): Promise<ApiResult<TerrainGrid>> {
+  return fetchJson(
+    `${apiBase}/worlds/${encodeURIComponent(worldId)}/regions/${encodeURIComponent(regionId)}/terrain?seed=${seed}`,
+    isTerrainGrid,
   );
 }
 

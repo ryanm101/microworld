@@ -30,10 +30,26 @@ pub struct ReplayState {
     pub checkpoint_dir: PathBuf,
 }
 
+/// A tile position in the shared global coordinate space (see
+/// `geography::GlobalPosition`), reshaped for the API boundary rather
+/// than leaking the internal crate's type directly.
+#[derive(Debug, Serialize)]
+pub struct Position {
+    pub x: i64,
+    pub y: i64,
+}
+
+impl From<geography::GlobalPosition> for Position {
+    fn from(p: geography::GlobalPosition) -> Self {
+        Position { x: p.x, y: p.y }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct IndividualSummary {
     pub id: u64,
     pub region: u64,
+    pub position: Position,
     pub age_ticks: f32,
     pub health: f32,
     pub alive: bool,
@@ -58,6 +74,7 @@ pub struct ReplaySnapshot {
 pub struct IndividualDetail {
     pub id: u64,
     pub region: u64,
+    pub position: Position,
     pub alive: bool,
     pub sex: &'static str,
     pub age_ticks: f32,
@@ -103,6 +120,7 @@ fn find_individual(
         .map(|record| IndividualDetail {
             id: record.id.value(),
             region: record.region.value(),
+            position: record.position.into(),
             alive: record.biology.is_alive(),
             sex: match record.biology.sex() {
                 biology::Sex::Male => "male",
@@ -222,6 +240,7 @@ async fn get_replay_snapshot(
             .map(|individual| IndividualSummary {
                 id: individual.id.value(),
                 region: individual.region.value(),
+                position: individual.position.into(),
                 age_ticks: individual.biology.age_ticks(),
                 health: individual.biology.health(),
                 alive: individual.biology.is_alive(),
@@ -325,12 +344,131 @@ pub fn router(state: ReplayState) -> Router {
             "/worlds/:world_id/replay/:region_id/:tick/individuals/:individual_id/cognitive",
             get(get_cognitive_summary),
         )
+        .route(
+            "/worlds/:world_id/regions/:region_id/terrain",
+            get(get_terrain),
+        )
         .with_state(state)
+}
+
+/// Terrain is never persisted in a checkpoint — `geography::generate_region`
+/// is a pure, deterministic function of `(seed, region)`, so a real running
+/// world's terrain would come from its world seed, the same way any other
+/// deterministic-from-seed state in this project works. **No world seed is
+/// persisted anywhere in the real deployed system today** (`region-node`'s
+/// consensus state has no such field — it doesn't run simulation content at
+/// all yet), so this endpoint takes an explicit `?seed=` query parameter
+/// rather than pretending to read "the" world's real seed from state that
+/// doesn't exist. This is deterministic terrain visualization grounded in a
+/// seed you choose, not a claim that it's the actual terrain of a live
+/// world — an honest scoping, not a shortcut.
+const DEFAULT_TERRAIN_SEED: u64 = 1;
+
+#[derive(Debug, serde::Deserialize)]
+struct TerrainParams {
+    seed: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TerrainTile {
+    pub x: i64,
+    pub y: i64,
+    pub terrain: String,
+    pub elevation: f32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TerrainGrid {
+    pub region_id: u64,
+    pub seed: u64,
+    pub size: u32,
+    pub tiles: Vec<TerrainTile>,
+}
+
+fn terrain_grid_for(region_id: u64, seed: u64) -> TerrainGrid {
+    let region = identifiers::RegionId::new(region_id);
+    let map = geography::generate_region(seed, region);
+    let mut tiles = Vec::with_capacity((geography::REGION_SIZE * geography::REGION_SIZE) as usize);
+    for local_y in 0..geography::REGION_SIZE {
+        for local_x in 0..geography::REGION_SIZE {
+            let tile = map.tile_at(local_x, local_y);
+            tiles.push(TerrainTile {
+                x: tile.position.x,
+                y: tile.position.y,
+                terrain: format!("{:?}", tile.terrain),
+                elevation: tile.elevation,
+            });
+        }
+    }
+    TerrainGrid {
+        region_id,
+        seed,
+        size: geography::REGION_SIZE,
+        tiles,
+    }
+}
+
+async fn get_terrain(
+    Path((world_id_raw, region_id_raw)): Path<(String, String)>,
+    axum::extract::Query(params): axum::extract::Query<TerrainParams>,
+) -> Result<Json<TerrainGrid>, ApiError> {
+    let _world_id = parse_u64(&world_id_raw, "world_id")?;
+    let region_id = parse_u64(&region_id_raw, "region_id")?;
+    let seed = params.seed.unwrap_or(DEFAULT_TERRAIN_SEED);
+    Ok(Json(terrain_grid_for(region_id, seed)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_grid_is_deterministic_given_the_same_seed_and_region() {
+        let a = terrain_grid_for(2, 42);
+        let b = terrain_grid_for(2, 42);
+        assert_eq!(a.tiles.len(), b.tiles.len());
+        for (ta, tb) in a.tiles.iter().zip(b.tiles.iter()) {
+            assert_eq!(ta.x, tb.x);
+            assert_eq!(ta.y, tb.y);
+            assert_eq!(ta.terrain, tb.terrain);
+            assert_eq!(ta.elevation, tb.elevation);
+        }
+    }
+
+    #[test]
+    fn terrain_grid_has_the_full_region_size_and_real_variation() {
+        let grid = terrain_grid_for(0, 7);
+        assert_eq!(
+            grid.tiles.len(),
+            (geography::REGION_SIZE * geography::REGION_SIZE) as usize
+        );
+
+        // Negative case: this must be real varied terrain, not every
+        // tile collapsed to the same type/elevation (which would mean
+        // the generator was effectively a no-op or mis-wired).
+        let distinct_terrains: std::collections::HashSet<_> =
+            grid.tiles.iter().map(|t| t.terrain.clone()).collect();
+        assert!(
+            distinct_terrains.len() > 1,
+            "expected real terrain variation, got only {distinct_terrains:?}"
+        );
+        let distinct_elevations: std::collections::HashSet<_> =
+            grid.tiles.iter().map(|t| t.elevation.to_bits()).collect();
+        assert!(
+            distinct_elevations.len() > 1,
+            "expected real elevation variation, got a flat/placeholder grid"
+        );
+    }
+
+    #[test]
+    fn terrain_grid_differs_for_different_seeds() {
+        let a = terrain_grid_for(0, 1);
+        let b = terrain_grid_for(0, 2);
+        assert_ne!(
+            a.tiles.iter().map(|t| t.elevation).collect::<Vec<_>>(),
+            b.tiles.iter().map(|t| t.elevation).collect::<Vec<_>>(),
+        );
+    }
 
     #[test]
     fn checkpoint_path_only_ever_substitutes_parsed_integers() {
