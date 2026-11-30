@@ -10,7 +10,7 @@
 use brain_api::{action_index, ALL_ACTIONS};
 use motor::ActionIntent;
 use senses::{Observation, TOTAL_LEN};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Tunable knobs for [`TabularBrain`]. See `docs/mechanics/brain.md`
 /// for what each one actually changes.
@@ -59,7 +59,7 @@ impl Default for TabularConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct StateKey([i8; TOTAL_LEN]);
 
 fn discretize(observation: &Observation, buckets_per_dimension: u8) -> StateKey {
@@ -93,6 +93,15 @@ pub struct TabularBrain {
     /// the least-recently-*written* entry when evicting. A `decide()`
     /// read never touches this — only `learn()` writes do.
     last_written_at: HashMap<QKey, u64>,
+    /// The same information as `last_written_at`, indexed the other way
+    /// round as `(clock, key)` pairs, so eviction can find the globally
+    /// oldest entry in O(log n) via `.iter().next()` instead of an O(n)
+    /// scan over every entry in `last_written_at` — the naive scan was
+    /// re-run on every single learn() once a brain hit its capacity, so
+    /// its cost scaled with the full table size (up to
+    /// `max_q_table_entries`) on every tick for the rest of that
+    /// individual's life, not just once.
+    write_order: BTreeSet<(u64, QKey)>,
     clock: u64,
 }
 
@@ -103,8 +112,22 @@ impl TabularBrain {
             rng: brain_api::Xorshift64Rng::new(seed),
             q_values: HashMap::new(),
             last_written_at: HashMap::new(),
+            write_order: BTreeSet::new(),
             clock: 0,
         }
+    }
+
+    /// Records that `key` was just written at `clock`, keeping
+    /// `last_written_at` and `write_order` in sync — a key already
+    /// present must have its *old* `(clock, key)` entry removed from
+    /// `write_order` first, or eviction would see a stale, no-longer-
+    /// accurate position for it alongside the new one.
+    fn record_write(&mut self, key: QKey, clock: u64) {
+        if let Some(&old_clock) = self.last_written_at.get(&key) {
+            self.write_order.remove(&(old_clock, key));
+        }
+        self.last_written_at.insert(key, clock);
+        self.write_order.insert((clock, key));
     }
 
     pub fn with_defaults(seed: u64) -> Self {
@@ -119,11 +142,13 @@ impl TabularBrain {
     /// replay bit-for-bit, but every learned Q-value does).
     ///
     /// Eviction *recency order* is not preserved across a round-trip:
-    /// every restored entry is treated as written at the same instant,
-    /// so the very next eviction (if the table is already at
-    /// `max_q_table_entries`) picks arbitrarily among them rather than
-    /// genuinely-oldest-first. This is a deliberate, documented scope
-    /// limit, not a silent bug — see `docs/mechanics/brain.md`.
+    /// each restored entry gets a freshly assigned, incrementing clock
+    /// value in snapshot (originally-written) order, not its real
+    /// original write time — so a later eviction treats "earliest in
+    /// the snapshot" as "oldest", which may not match genuine
+    /// chronological write order from before the snapshot was taken.
+    /// This is a deliberate, documented scope limit, not a silent bug —
+    /// see `docs/mechanics/brain.md`.
     pub fn from_snapshot(
         snapshot: &brain_api::BrainSnapshot,
         seed: u64,
@@ -155,7 +180,8 @@ impl TabularBrain {
             let key = (StateKey(state), action);
             brain.q_values.insert(key, q);
             brain.clock += 1;
-            brain.last_written_at.insert(key, brain.clock);
+            let clock = brain.clock;
+            brain.record_write(key, clock);
         }
         Ok(brain)
     }
@@ -234,12 +260,12 @@ impl TabularBrain {
 
     fn evict_least_recently_written_if_over_capacity(&mut self) {
         while self.q_values.len() > self.config.max_q_table_entries {
-            let Some((&lru_key, _)) = self.last_written_at.iter().min_by_key(|(_, &tick)| tick)
-            else {
+            let Some(&(clock, lru_key)) = self.write_order.iter().next() else {
                 break;
             };
             self.q_values.remove(&lru_key);
             self.last_written_at.remove(&lru_key);
+            self.write_order.remove(&(clock, lru_key));
         }
     }
 }
@@ -297,7 +323,8 @@ impl brain_api::Brain for TabularBrain {
 
         self.q_values.insert(key, updated_q);
         self.clock += 1;
-        self.last_written_at.insert(key, self.clock);
+        let clock = self.clock;
+        self.record_write(key, clock);
         self.evict_least_recently_written_if_over_capacity();
     }
 

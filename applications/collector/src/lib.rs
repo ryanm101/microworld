@@ -106,6 +106,30 @@ impl Archive {
             .await?;
         Ok(())
     }
+
+    /// Deletes every row older than the `keep_rows` most recent ones, in
+    /// each history table. The `id < (... OFFSET $1 LIMIT 1)` form finds
+    /// the cutoff id directly rather than a `NOT IN (SELECT ...)` over
+    /// the whole table; if a table has fewer than `keep_rows` rows, the
+    /// subquery returns no row and the comparison matches nothing, which
+    /// is exactly the desired no-op rather than a special case to guard.
+    pub async fn enforce_retention(&self, keep_rows: i64) -> Result<(), tokio_postgres::Error> {
+        self.client
+            .execute(
+                "DELETE FROM world_clock_history WHERE id < \
+                 (SELECT id FROM world_clock_history ORDER BY id DESC OFFSET $1 LIMIT 1)",
+                &[&keep_rows],
+            )
+            .await?;
+        self.client
+            .execute(
+                "DELETE FROM world_status_history WHERE id < \
+                 (SELECT id FROM world_status_history ORDER BY id DESC OFFSET $1 LIMIT 1)",
+                &[&keep_rows],
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +137,15 @@ pub struct CollectorConfig {
     pub mqtt_host: String,
     pub mqtt_port: u16,
     pub database_url: String,
+    /// Max rows kept per history table before older ones are deleted —
+    /// see `Archive::enforce_retention`. Both history tables otherwise
+    /// grow forever (confirmed in production: ~88k rows after a few
+    /// hours with nothing ever pruning them), and nothing in this
+    /// project reads further back than `observatory-api`'s
+    /// `/clock/history?limit=` endpoint ever queries.
+    pub retention_keep_rows: i64,
+    /// How often the retention sweep runs.
+    pub retention_interval: std::time::Duration,
 }
 
 impl CollectorConfig {
@@ -130,6 +163,15 @@ impl CollectorConfig {
             database_url: std::env::var("GENESIS_DATABASE_URL").unwrap_or_else(|_| {
                 "postgresql://genesis:genesis@localhost:5432/genesis_observatory".to_string()
             }),
+            retention_keep_rows: std::env::var("GENESIS_RETENTION_KEEP_ROWS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(50_000),
+            retention_interval: std::env::var("GENESIS_RETENTION_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .map(std::time::Duration::from_secs)
+                .unwrap_or(std::time::Duration::from_secs(300)),
         }
     }
 }
@@ -209,6 +251,8 @@ mod tests {
         std::env::remove_var("GENESIS_MQTT_HOST");
         std::env::remove_var("GENESIS_MQTT_PORT");
         std::env::remove_var("GENESIS_DATABASE_URL");
+        std::env::remove_var("GENESIS_RETENTION_KEEP_ROWS");
+        std::env::remove_var("GENESIS_RETENTION_INTERVAL_SECS");
         let config = CollectorConfig::from_env();
         assert_eq!(config.mqtt_host, "localhost");
         assert_eq!(config.mqtt_port, 1883);
@@ -216,5 +260,20 @@ mod tests {
             config.database_url,
             "postgresql://genesis:genesis@localhost:5432/genesis_observatory"
         );
+        assert_eq!(config.retention_keep_rows, 50_000);
+        assert_eq!(config.retention_interval, std::time::Duration::from_secs(300));
+
+        // Same test function, not a separate #[test] — env vars are
+        // process-global and cargo test runs tests in parallel threads by
+        // default, so a second test touching the same vars concurrently
+        // would be flaky. Checking the override path here instead keeps
+        // it deterministic.
+        std::env::set_var("GENESIS_RETENTION_KEEP_ROWS", "123");
+        std::env::set_var("GENESIS_RETENTION_INTERVAL_SECS", "60");
+        let overridden = CollectorConfig::from_env();
+        std::env::remove_var("GENESIS_RETENTION_KEEP_ROWS");
+        std::env::remove_var("GENESIS_RETENTION_INTERVAL_SECS");
+        assert_eq!(overridden.retention_keep_rows, 123);
+        assert_eq!(overridden.retention_interval, std::time::Duration::from_secs(60));
     }
 }

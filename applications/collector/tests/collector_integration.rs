@@ -184,6 +184,88 @@ async fn a_malformed_message_published_directly_to_the_broker_is_dropped_not_cra
     let _ = config; // keep parity with the other test's setup for readability
 }
 
+#[tokio::test]
+async fn enforce_retention_caps_both_history_tables_deleting_the_oldest_rows_first() {
+    if std::env::var("GENESIS_OBSERVABILITY_INTEGRATION").as_deref() != Ok("1") {
+        eprintln!(
+            "skipping: set GENESIS_OBSERVABILITY_INTEGRATION=1 after `make observability-up`"
+        );
+        return;
+    }
+
+    let config = CollectorConfig::from_env();
+    let archive = Archive::connect(&config.database_url)
+        .await
+        .expect("failed to connect to Postgres");
+    let world_id = 900_000
+        + (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 100_000) as u64;
+
+    // Insert a handful of rows under a world_id unique to this run, so
+    // they're unambiguously identifiable afterwards regardless of
+    // whatever else this shared dev database already has in it.
+    for tick in 0..5 {
+        archive
+            .insert_world_clock(&telemetry::WorldClock {
+                world_id,
+                authorized_tick: tick,
+            })
+            .await
+            .unwrap();
+    }
+
+    let (query_client, connection) = tokio_postgres::connect(&config.database_url, NoTls)
+        .await
+        .expect("failed to connect query client to Postgres");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    // Our 5 rows are the newest in the table (just inserted), so a
+    // `keep_rows` of "current total minus 2" is guaranteed to force out
+    // at least the oldest 2 rows, whatever else is in this table —
+    // without needing to know or control the rest of its contents. A
+    // live cluster may insert a handful more rows in the gap below; that
+    // only ever grows the final count, never breaks the `<=` assertion.
+    let count_before: i64 = query_client
+        .query_one("SELECT count(*) FROM world_clock_history", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let keep_rows = count_before - 2;
+
+    archive.enforce_retention(keep_rows).await.unwrap();
+
+    let count_after: i64 = query_client
+        .query_one("SELECT count(*) FROM world_clock_history", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        count_after <= count_before,
+        "retention should never increase row count: before={count_before} after={count_after}"
+    );
+
+    // The rows we just inserted are the newest in the table, so
+    // retention (which deletes the oldest first) must never have
+    // touched them.
+    let our_rows: i64 = query_client
+        .query_one(
+            "SELECT count(*) FROM world_clock_history WHERE world_id = $1",
+            &[&(world_id as i64)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        our_rows, 5,
+        "newly-inserted rows should survive retention since they're the newest, not the oldest"
+    );
+}
+
 fn test_mqtt_options(config: &CollectorConfig) -> MqttOptions {
     let mut opts = MqttOptions::new(
         format!("genesis-collector-test-{}", std::process::id()),

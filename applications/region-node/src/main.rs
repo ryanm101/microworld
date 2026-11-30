@@ -662,8 +662,53 @@ fn replay_snapshot_path(
         .join(format!("tick-{tick}.bin"))
 }
 
-/// Writes one real replay snapshot and prunes older ones for the same
-/// region, keeping only the most recent `keep`.
+/// Pure/in-memory half of a replay snapshot: no I/O, so it's safe to call
+/// directly from the async main loop without blocking a tokio worker
+/// thread. Split out from the actual disk write (below) specifically so
+/// the main loop can build these bytes inline, then hand only the
+/// already-serialized `Vec<u8>` — not the `Box<dyn Brain>`-containing
+/// `SimIndividual`s themselves, which aren't `Send`-cheap to clone —
+/// off to `spawn_blocking` for the write.
+fn replay_snapshot_bytes(
+    world_id: u64,
+    region_id: u64,
+    tick: u64,
+    individuals: &[simulation_core::SimIndividual],
+) -> Vec<u8> {
+    population_checkpoint_bytes(
+        world_id,
+        identifiers::RegionId::new(region_id),
+        tick,
+        individuals,
+    )
+}
+
+/// The blocking half: writes already-serialized snapshot bytes to disk
+/// and prunes older ones for the same region, keeping only the most
+/// recent `keep`. Call via `tokio::task::spawn_blocking` from async
+/// code — this does real filesystem I/O (`create_dir_all`/`write`/
+/// `read_dir`/`remove_file`), none of which is safe to run directly on
+/// a tokio worker thread without stalling whatever else that thread was
+/// about to poll (UDP reads, Raft RPCs, ...).
+fn write_replay_snapshot_bytes(
+    dir: &str,
+    world_id: u64,
+    region_id: u64,
+    tick: u64,
+    bytes: &[u8],
+    keep: usize,
+) -> std::io::Result<()> {
+    let path = replay_snapshot_path(dir, world_id, region_id, tick);
+    let parent = path.parent().expect("snapshot path always has a parent");
+    std::fs::create_dir_all(parent)?;
+    std::fs::write(&path, bytes)?;
+    prune_old_snapshots(parent, keep)
+}
+
+/// Convenience wrapper combining both halves synchronously — test-only;
+/// the real async main loop calls the two halves separately instead (see
+/// above), so this has no non-test caller.
+#[cfg(test)]
 fn write_replay_snapshot(
     dir: &str,
     world_id: u64,
@@ -672,17 +717,8 @@ fn write_replay_snapshot(
     individuals: &[simulation_core::SimIndividual],
     keep: usize,
 ) -> std::io::Result<()> {
-    let path = replay_snapshot_path(dir, world_id, region_id, tick);
-    let parent = path.parent().expect("snapshot path always has a parent");
-    std::fs::create_dir_all(parent)?;
-    let bytes = population_checkpoint_bytes(
-        world_id,
-        identifiers::RegionId::new(region_id),
-        tick,
-        individuals,
-    );
-    std::fs::write(&path, bytes)?;
-    prune_old_snapshots(parent, keep)
+    let bytes = replay_snapshot_bytes(world_id, region_id, tick, individuals);
+    write_replay_snapshot_bytes(dir, world_id, region_id, tick, &bytes, keep)
 }
 
 /// Deletes all but the `keep` highest-tick `tick-*.bin` files in `dir` —
@@ -912,18 +948,30 @@ async fn main() {
         }
 
         let state = storage.management_state();
+        // Computed once per loop pass and reused below (tick-ack
+        // submission) — not just a micro-optimisation: every node runs
+        // this same loop against identical replicated state, so without
+        // a leader check here, all 6 would independently detect the same
+        // tick change and each publish its own MQTT telemetry message.
+        // That was confirmed happening in production (6 duplicate
+        // `world_clock_history` rows per tick in Postgres, with no
+        // retention policy to ever clean them up) — only the leader
+        // should be the single source of truth for this world's telemetry.
+        let is_leader = raft.metrics().borrow().current_leader == Some(args.node_id);
         if last_logged_tick != Some(state.authorized_tick) {
             println!(
                 "region-node {}: lifecycle={:?} authorized_tick={}",
                 args.node_id, state.lifecycle, state.authorized_tick
             );
             last_logged_tick = Some(state.authorized_tick);
-            emit_telemetry(
-                &mut *telemetry_sink,
-                state.world_id,
-                state.lifecycle,
-                state.authorized_tick,
-            );
+            if is_leader {
+                emit_telemetry(
+                    &mut *telemetry_sink,
+                    state.world_id,
+                    state.lifecycle,
+                    state.authorized_tick,
+                );
+            }
         }
         // Drain any `RegionTickReport`s other region-node processes have
         // sent us — harmless to do even while a follower, since a
@@ -955,18 +1003,34 @@ async fn main() {
                 );
                 if let Some(dir) = &args.replay_snapshot_dir {
                     if state.authorized_tick % args.replay_snapshot_interval == 0 {
-                        if let Err(e) = write_replay_snapshot(
-                            dir,
+                        // Serializing is pure/in-memory and cheap to do
+                        // inline; only the actual disk write goes to the
+                        // blocking pool (see replay_snapshot_bytes's doc
+                        // comment for why individuals aren't moved there
+                        // directly).
+                        let bytes = replay_snapshot_bytes(
                             args.world_id,
                             args.node_id,
                             state.authorized_tick,
                             &population.individuals,
-                            args.replay_snapshot_keep,
-                        ) {
-                            eprintln!(
-                                "region-node {}: failed to write replay snapshot at tick {}: {e}",
-                                args.node_id, state.authorized_tick
-                            );
+                        );
+                        let dir = dir.clone();
+                        let world_id = args.world_id;
+                        let node_id = args.node_id;
+                        let tick = state.authorized_tick;
+                        let keep = args.replay_snapshot_keep;
+                        let write_result = tokio::task::spawn_blocking(move || {
+                            write_replay_snapshot_bytes(&dir, world_id, node_id, tick, &bytes, keep)
+                        })
+                        .await;
+                        match write_result {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => eprintln!(
+                                "region-node {node_id}: failed to write replay snapshot at tick {tick}: {e}"
+                            ),
+                            Err(e) => eprintln!(
+                                "region-node {node_id}: replay snapshot write task panicked: {e}"
+                            ),
                         }
                     }
                 }
@@ -1029,7 +1093,6 @@ async fn main() {
         // still out of scope for this pass, so "the real workload" means
         // per-individual sense/decide/move/metabolize — not the full
         // simulation.
-        let is_leader = raft.metrics().borrow().current_leader == Some(args.node_id);
         if is_leader
             && matches!(
                 state.lifecycle,

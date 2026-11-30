@@ -15,9 +15,31 @@ async fn main() {
         config.mqtt_host, config.mqtt_port, config.database_url
     );
 
-    let archive = Archive::connect(&config.database_url)
-        .await
-        .expect("failed to connect to Postgres");
+    let archive = std::sync::Arc::new(
+        Archive::connect(&config.database_url)
+            .await
+            .expect("failed to connect to Postgres"),
+    );
+
+    // Both history tables otherwise grow forever — see
+    // `Archive::enforce_retention`'s doc comment. Runs as its own task
+    // rather than inline in the message loop so a slow retention sweep
+    // (a full table scan + delete) never delays processing incoming
+    // telemetry.
+    {
+        let archive = archive.clone();
+        let keep_rows = config.retention_keep_rows;
+        let interval = config.retention_interval;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                ticker.tick().await;
+                if let Err(e) = archive.enforce_retention(keep_rows).await {
+                    eprintln!("collector: retention sweep failed: {e}");
+                }
+            }
+        });
+    }
 
     let mut opts = MqttOptions::new(
         telemetry::unique_client_id("genesis-collector"),
