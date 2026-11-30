@@ -5,3 +5,8 @@ platforms/esp32/.embuild
 .vscode/
 .claude/
 .idea/
+
+# Host bind-mount shared between deployments/containers/compose.yaml
+# (writer) and deployments/observability/compose.yaml (reader) for real
+# per-tick replay snapshots — see the comments in both compose files.
+/data/replay-snapshots/

@@ -8,7 +8,14 @@ version: "3.8"
 # up/down independently of the simulation cluster is the point (per the
 # spec: "the observatory must never be required for the simulation to
 # run"). Both compose files can run at once; they're on separate
-# networks and don't share services.
+# networks and don't share services — except for one filesystem path:
+# `../../data/replay-snapshots` is a host bind-mount that
+# `deployments/containers/compose.yaml`'s region-node services write
+# real per-tick replay snapshots into, and observatory-api below reads
+# read-only, via `GENESIS_CHECKPOINT_DIR`. This is the only coupling
+# between the two stacks; observatory-api's replay/individual/cognitive
+# endpoints just 404 (not crash) if the simulation cluster isn't up or
+# hasn't written anything yet.
 
 services:
   mosquitto:
@@ -58,6 +65,9 @@ services:
       GENESIS_DATABASE_URL: "postgresql://genesis:genesis@postgres:5432/genesis_observatory"
       GENESIS_MQTT_HOST: "mosquitto"
       GENESIS_MQTT_PORT: "1883"
+      GENESIS_CHECKPOINT_DIR: "/replay-snapshots"
+    volumes:
+      - ../../data/replay-snapshots:/replay-snapshots:ro,z
     depends_on:
       postgres:
         condition: service_healthy

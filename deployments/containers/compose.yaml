@@ -15,6 +15,15 @@ version: "3.8"
 # region-node falls back to its in-memory telemetry sink (logged, not
 # fatal) — per this project's hard rule that the observatory must never
 # be required for the simulation to run.
+#
+# ../../data/replay-snapshots is a host bind-mount (not a named volume),
+# shared by path with `deployments/observability/compose.yaml`'s
+# observatory-api service — the only way to pass real per-tick replay
+# data between these two independent compose projects/networks. Each
+# region-node writes under its own region subpath, so sharing the mount
+# across all 6 services is safe (no cross-region write collisions); if
+# the directory is missing/unwritable, snapshot writes fail loudly in
+# that node's logs but never stop the simulation itself.
 x-region-node: &region-node
   build:
     context: ../..
@@ -25,7 +34,7 @@ services:
   region-1:
     <<: *region-node
     hostname: region-1
-    volumes: ["region-1-data:/data"]
+    volumes: ["region-1-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
     command:
       - --node-id=1
       - --bind=0.0.0.0:9001
@@ -40,12 +49,14 @@ services:
       - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
       - --bootstrap
 
   region-2:
     <<: *region-node
     hostname: region-2
-    volumes: ["region-2-data:/data"]
+    volumes: ["region-2-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
     command:
       - --node-id=2
       - --bind=0.0.0.0:9001
@@ -60,11 +71,13 @@ services:
       - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
 
   region-3:
     <<: *region-node
     hostname: region-3
-    volumes: ["region-3-data:/data"]
+    volumes: ["region-3-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
     command:
       - --node-id=3
       - --bind=0.0.0.0:9001
@@ -79,11 +92,13 @@ services:
       - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
 
   region-4:
     <<: *region-node
     hostname: region-4
-    volumes: ["region-4-data:/data"]
+    volumes: ["region-4-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
     command:
       - --node-id=4
       - --bind=0.0.0.0:9001
@@ -98,11 +113,13 @@ services:
       - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
 
   region-5:
     <<: *region-node
     hostname: region-5
-    volumes: ["region-5-data:/data"]
+    volumes: ["region-5-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
     command:
       - --node-id=5
       - --bind=0.0.0.0:9001
@@ -117,11 +134,13 @@ services:
       - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
 
   region-6:
     <<: *region-node
     hostname: region-6
-    volumes: ["region-6-data:/data"]
+    volumes: ["region-6-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
     command:
       - --node-id=6
       - --bind=0.0.0.0:9001
@@ -136,6 +155,8 @@ services:
       - --population-checkpoint-out=/data/population.checkpoint
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
 
 networks:
   genesis-net:

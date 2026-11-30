@@ -97,6 +97,22 @@ struct Args {
     /// see `crates/persistence` and `genesis-cli`'s checkpoint command
     /// for that real path.
     population_checkpoint_out: Option<String>,
+    /// Optional directory to periodically write real per-tick replay
+    /// snapshots to, in the exact layout `observatory-api`'s replay
+    /// endpoints expect (`{dir}/world-{id}/region-{id}/tick-{tick}.bin` —
+    /// see `applications/observatory-api/src/replay.rs::checkpoint_path`).
+    /// `None` by default: the observatory must never be required for the
+    /// simulation to run, so this is opt-in only.
+    replay_snapshot_dir: Option<String>,
+    /// How many ticks apart to write a snapshot. Writing every single
+    /// tick would be wasteful disk I/O for a cluster that's just being
+    /// watched occasionally; configurable rather than hardcoded.
+    replay_snapshot_interval: u64,
+    /// How many of the most recent snapshots to keep per region before
+    /// deleting older ones — an unbounded per-tick archive on a
+    /// long-running cluster would otherwise grow disk usage without
+    /// bound.
+    replay_snapshot_keep: usize,
 }
 
 fn parse_args() -> Args {
@@ -113,6 +129,9 @@ fn parse_args() -> Args {
     let mut mqtt_port = None;
     let mut world_id = 1u64;
     let mut population_checkpoint_out = None;
+    let mut replay_snapshot_dir = None;
+    let mut replay_snapshot_interval = 10u64;
+    let mut replay_snapshot_keep = 50usize;
 
     for arg in std::env::args().skip(1) {
         if arg == "--bootstrap" {
@@ -135,6 +154,12 @@ fn parse_args() -> Args {
             world_id = v.parse().expect("--world-id must be a u64");
         } else if let Some(v) = arg.strip_prefix("--population-checkpoint-out=") {
             population_checkpoint_out = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--replay-snapshot-dir=") {
+            replay_snapshot_dir = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--replay-snapshot-interval=") {
+            replay_snapshot_interval = v.parse().expect("--replay-snapshot-interval must be a u64");
+        } else if let Some(v) = arg.strip_prefix("--replay-snapshot-keep=") {
+            replay_snapshot_keep = v.parse().expect("--replay-snapshot-keep must be a usize");
         } else if let Some(v) = arg.strip_prefix("--peer=") {
             let (id, addr) = v.split_once('=').expect("--peer must be ID=HOST:PORT");
             peers.push((id.parse().expect("peer id must be a u64"), addr.to_string()));
@@ -167,6 +192,9 @@ fn parse_args() -> Args {
         }),
         world_id,
         population_checkpoint_out,
+        replay_snapshot_dir,
+        replay_snapshot_interval,
+        replay_snapshot_keep,
     }
 }
 
@@ -619,6 +647,71 @@ fn population_checkpoint_bytes(
     .to_bytes()
 }
 
+/// Path layout `observatory-api`'s replay endpoints expect: must match
+/// `applications/observatory-api/src/replay.rs::checkpoint_path` exactly
+/// or the API's reads silently 404.
+fn replay_snapshot_path(
+    dir: &str,
+    world_id: u64,
+    region_id: u64,
+    tick: u64,
+) -> std::path::PathBuf {
+    std::path::Path::new(dir)
+        .join(format!("world-{world_id}"))
+        .join(format!("region-{region_id}"))
+        .join(format!("tick-{tick}.bin"))
+}
+
+/// Writes one real replay snapshot and prunes older ones for the same
+/// region, keeping only the most recent `keep`.
+fn write_replay_snapshot(
+    dir: &str,
+    world_id: u64,
+    region_id: u64,
+    tick: u64,
+    individuals: &[simulation_core::SimIndividual],
+    keep: usize,
+) -> std::io::Result<()> {
+    let path = replay_snapshot_path(dir, world_id, region_id, tick);
+    let parent = path.parent().expect("snapshot path always has a parent");
+    std::fs::create_dir_all(parent)?;
+    let bytes = population_checkpoint_bytes(
+        world_id,
+        identifiers::RegionId::new(region_id),
+        tick,
+        individuals,
+    );
+    std::fs::write(&path, bytes)?;
+    prune_old_snapshots(parent, keep)
+}
+
+/// Deletes all but the `keep` highest-tick `tick-*.bin` files in `dir` —
+/// an unbounded per-tick archive on a long-running cluster would
+/// otherwise grow disk usage without bound. Any entry that isn't a
+/// well-formed `tick-<u64>.bin` name is ignored rather than erroring —
+/// a stray file in this directory must never crash the simulation loop.
+fn prune_old_snapshots(dir: &std::path::Path, keep: usize) -> std::io::Result<()> {
+    let mut ticks: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let tick: u64 = name
+                .strip_prefix("tick-")?
+                .strip_suffix(".bin")?
+                .parse()
+                .ok()?;
+            Some((tick, e.path()))
+        })
+        .collect();
+    ticks.sort_by_key(|(tick, _)| *tick);
+    if ticks.len() > keep {
+        for (_, path) in &ticks[..ticks.len() - keep] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let args = parse_args();
@@ -860,6 +953,23 @@ async fn main() {
                     state.authorized_tick,
                     population.living_count()
                 );
+                if let Some(dir) = &args.replay_snapshot_dir {
+                    if state.authorized_tick % args.replay_snapshot_interval == 0 {
+                        if let Err(e) = write_replay_snapshot(
+                            dir,
+                            args.world_id,
+                            args.node_id,
+                            state.authorized_tick,
+                            &population.individuals,
+                            args.replay_snapshot_keep,
+                        ) {
+                            eprintln!(
+                                "region-node {}: failed to write replay snapshot at tick {}: {e}",
+                                args.node_id, state.authorized_tick
+                            );
+                        }
+                    }
+                }
             }
             // Must be checked independently of the advance-just-happened
             // branch above, not nested inside it: a node that restarts
@@ -977,9 +1087,10 @@ async fn main() {
 mod tests {
     use super::{
         build_telemetry_sink, emit_telemetry, individual_to_record, mqtt_sink_config,
-        next_durable_incarnation, population_checkpoint_bytes, record_to_individual, report_port,
-        resolve_peer_addr, resolve_peer_addr_with_timeout, should_ack_region, RegionPopulation,
-        RegionTickReport, FOUNDERS_PER_REGION,
+        next_durable_incarnation, population_checkpoint_bytes, prune_old_snapshots,
+        record_to_individual, replay_snapshot_path, report_port, resolve_peer_addr,
+        resolve_peer_addr_with_timeout, should_ack_region, write_replay_snapshot,
+        RegionPopulation, RegionTickReport, FOUNDERS_PER_REGION,
     };
     use platforms_linux::FilesystemStorage;
     use std::collections::HashMap;
@@ -1043,6 +1154,83 @@ mod tests {
     fn should_ack_region_rejects_a_region_with_no_report_at_all() {
         let received: HashMap<u64, u64> = HashMap::new();
         assert!(!should_ack_region(5, &received, 1));
+    }
+
+    #[test]
+    fn replay_snapshot_path_matches_the_layout_observatory_api_reads() {
+        let path = replay_snapshot_path("/snaps", 9, 3, 128);
+        assert_eq!(
+            path,
+            std::path::Path::new("/snaps/world-9/region-3/tick-128.bin")
+        );
+    }
+
+    #[test]
+    fn write_replay_snapshot_creates_a_decodable_checkpoint_at_the_expected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let population = RegionPopulation::bootstrap(42, 7);
+        write_replay_snapshot(
+            dir.path().to_str().unwrap(),
+            9,
+            7,
+            5,
+            &population.individuals,
+            50,
+        )
+        .unwrap();
+        let path = replay_snapshot_path(dir.path().to_str().unwrap(), 9, 7, 5);
+        let bytes = std::fs::read(&path).unwrap();
+        let checkpoint = persistence::Checkpoint::from_bytes(&bytes).unwrap();
+        assert_eq!(checkpoint.captured_tick, 5);
+        let decoded = checkpoint.decode_population().unwrap();
+        assert_eq!(decoded.population.len(), population.individuals.len());
+    }
+
+    #[test]
+    fn write_replay_snapshot_prunes_older_ticks_beyond_the_keep_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let population = RegionPopulation::bootstrap(42, 7);
+        for tick in [1, 2, 3] {
+            write_replay_snapshot(
+                dir.path().to_str().unwrap(),
+                9,
+                7,
+                tick,
+                &population.individuals,
+                2,
+            )
+            .unwrap();
+        }
+        let region_dir = dir.path().join("world-9").join("region-7");
+        let mut remaining: Vec<u64> = std::fs::read_dir(&region_dir)
+            .unwrap()
+            .map(|e| {
+                let name = e.unwrap().file_name().to_string_lossy().to_string();
+                name.strip_prefix("tick-")
+                    .unwrap()
+                    .strip_suffix(".bin")
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec![2, 3]);
+    }
+
+    #[test]
+    fn prune_old_snapshots_ignores_malformed_filenames_instead_of_erroring() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("not-a-snapshot.txt"), b"stray file").unwrap();
+        std::fs::write(dir.path().join("tick-abc.bin"), b"malformed tick").unwrap();
+        std::fs::write(dir.path().join("tick-1.bin"), b"real").unwrap();
+        prune_old_snapshots(dir.path(), 0).unwrap();
+        // The one well-formed tick file is pruned (keep=0); the
+        // malformed/stray entries are left untouched, not treated as
+        // errors or as prunable snapshots.
+        assert!(!dir.path().join("tick-1.bin").exists());
+        assert!(dir.path().join("not-a-snapshot.txt").exists());
+        assert!(dir.path().join("tick-abc.bin").exists());
     }
 
     #[test]
