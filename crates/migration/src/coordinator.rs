@@ -31,6 +31,11 @@ pub struct MigrationCoordinator {
     pub individual_id: u64,
     pub source_region: u64,
     pub destination_region: u64,
+    /// The node this transaction's payload is sent *from*. The
+    /// destination side uses this to pick its own message out of a
+    /// channel that may carry other transactions' traffic too — see
+    /// `drive_destination`.
+    pub source_node: NodeId,
     pub destination_node: NodeId,
     /// The transport-layer message id used for the payload transfer.
     /// Caller-chosen; must be unique per transaction on this channel.
@@ -109,19 +114,35 @@ impl MigrationCoordinator {
         }
     }
 
-    /// Advances the destination side: if the payload has arrived on
-    /// `channel` (and only then), prepares/commits/activates and
-    /// returns the received bytes. Returns `Ok(None)` if nothing has
-    /// arrived yet — the destination genuinely cannot do anything
-    /// before that, there is no state to advance speculatively.
+    /// Advances the destination side: if *this transaction's* payload
+    /// has arrived on `channel` (and only then), prepares/commits/
+    /// activates and returns the received bytes. Returns `Ok(None)` if
+    /// nothing matching has arrived yet — the destination genuinely
+    /// cannot do anything before that, there is no state to advance
+    /// speculatively.
+    ///
+    /// Matches strictly on `source_node`/`message_id` rather than
+    /// taking whatever is next in the channel's queue: `channel` may be
+    /// shared by several concurrent migration transactions (or carry
+    /// unrelated application traffic), and consuming the wrong message
+    /// would let one transaction activate using another's payload.
+    /// Non-matching messages are left in the queue for their actual
+    /// owner, never dropped.
     pub async fn drive_destination<T: Transport>(
         &self,
         raft: &Raft<TypeConfig>,
         channel: &mut ReliableChannel<T>,
     ) -> Result<Option<Vec<u8>>, MigrationError> {
-        let Some(delivered) = channel.try_receive() else {
+        if !channel.has_matching_inbound(self.source_node, self.message_id) {
             return Ok(None);
-        };
+        }
+        // Only check presence above, don't consume yet: these commands
+        // are idempotent (a retried/already-completed step is a safe
+        // no-op), so if any of them fails, the next call to this
+        // function will see the same message still queued and retry
+        // from wherever it left off. Removing the message before these
+        // commands succeeded would lose the payload permanently on any
+        // mid-sequence failure, with no way to recover it.
         issue_migration_command(
             raft,
             ManagementCommand::PrepareMigrationDestination {
@@ -143,6 +164,12 @@ impl MigrationCoordinator {
             },
         )
         .await?;
+        let delivered = channel
+            .try_receive_matching(self.source_node, self.message_id)
+            .expect(
+                "presence was just confirmed above and nothing else can drain this channel \
+                 within one coordinator call",
+            );
         Ok(Some(delivered.payload))
     }
 }

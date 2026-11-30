@@ -256,6 +256,35 @@ impl<T: Transport> ReliableChannel<T> {
         self.inbound_queue.pop_front()
     }
 
+    /// Non-destructive check for [`try_receive_matching`](Self::try_receive_matching):
+    /// true if a message matching `source`/`message_id` is queued right
+    /// now. Lets a caller confirm a message has arrived before doing
+    /// work that must not run twice, then only actually consume it once
+    /// that work has durably succeeded.
+    pub fn has_matching_inbound(&self, source: NodeId, message_id: u64) -> bool {
+        self.inbound_queue
+            .iter()
+            .any(|message| message.source == source && message.message_id == message_id)
+    }
+
+    /// Finds and removes the first queued message matching `source` and
+    /// `message_id`, leaving every other queued message untouched (and
+    /// in its original relative order) for whichever caller actually
+    /// owns it. Unlike [`try_receive`](Self::try_receive), this never
+    /// hands a caller a message that wasn't addressed to it — essential
+    /// when multiple independent transactions share one channel.
+    pub fn try_receive_matching(
+        &mut self,
+        source: NodeId,
+        message_id: u64,
+    ) -> Option<DeliveredMessage> {
+        let position = self
+            .inbound_queue
+            .iter()
+            .position(|message| message.source == source && message.message_id == message_id)?;
+        self.inbound_queue.remove(position)
+    }
+
     pub fn inbound_queue_len(&self) -> usize {
         self.inbound_queue.len()
     }
@@ -432,6 +461,52 @@ mod tests {
             b.try_receive().is_none(),
             "a duplicate redelivery of an already-delivered message must not reach the app layer again"
         );
+    }
+
+    #[test]
+    fn try_receive_matching_only_takes_the_message_it_was_asked_for() {
+        let net = Arc::new(Mutex::new(SimulatedNetwork::new(
+            SimulatedNetworkConfig {
+                loss_probability: 0.0,
+                duplication_probability: 0.0,
+                latency_min_ticks: 0,
+                latency_max_ticks: 0,
+            },
+            7,
+        )));
+        let node_a = NodeId::new(1);
+        let node_b = NodeId::new(2);
+        let node_c = NodeId::new(3);
+        let mut a = channel(node_a, net.clone());
+        let mut b = channel(node_b, net.clone());
+        let mut c = channel(node_c, net.clone());
+
+        a.send(node_c, 1, b"from a");
+        b.send(node_c, 1, b"from b"); // deliberately colliding message_id
+        run_until_idle(&net, &mut [&mut a, &mut b, &mut c], 10);
+
+        // Asking for node_a's message must not disturb node_b's, even
+        // though it shares the same message_id and is already queued.
+        assert!(
+            !c.has_matching_inbound(node_b, 2),
+            "no message with this id exists yet from b"
+        );
+        assert!(c.has_matching_inbound(node_a, 1));
+        assert!(c.has_matching_inbound(node_b, 1));
+
+        let from_a = c
+            .try_receive_matching(node_a, 1)
+            .expect("a's message should be present");
+        assert_eq!(from_a.payload, b"from a");
+
+        // b's message must still be there, untouched by a's removal.
+        assert!(c.has_matching_inbound(node_b, 1));
+        let from_b = c
+            .try_receive_matching(node_b, 1)
+            .expect("b's message should still be present");
+        assert_eq!(from_b.payload, b"from b");
+
+        assert!(c.try_receive().is_none(), "queue should now be empty");
     }
 
     #[test]

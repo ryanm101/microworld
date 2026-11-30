@@ -207,6 +207,7 @@ async fn a_migration_with_no_faults_completes_and_delivers_the_payload_intact() 
         individual_id: 42,
         source_region: 0,
         destination_region: 1,
+        source_node,
         destination_node,
         message_id: 777,
     };
@@ -276,6 +277,7 @@ async fn an_interrupted_migration_never_duplicates_or_loses_the_individual() {
         individual_id: 42,
         source_region: 0,
         destination_region: 1,
+        source_node,
         destination_node,
         message_id: 777,
     };
@@ -374,6 +376,7 @@ async fn retrying_drive_source_repeatedly_is_safe_and_does_not_duplicate_the_tra
     // happens must not create extra transactions or corrupt state.
     let net = new_network(3);
     let cluster = single_node_cluster(1, &net).await;
+    let source_node = NodeId::new(10);
     let destination_node = NodeId::new(20);
 
     let coordinator = MigrationCoordinator {
@@ -381,10 +384,11 @@ async fn retrying_drive_source_repeatedly_is_safe_and_does_not_duplicate_the_tra
         individual_id: 1,
         source_region: 0,
         destination_region: 1,
+        source_node,
         destination_node,
         message_id: 1,
     };
-    let mut source_channel = payload_channel(NodeId::new(10), &net);
+    let mut source_channel = payload_channel(source_node, &net);
     let payload = real_individual_payload();
 
     for _ in 0..10 {
@@ -405,6 +409,104 @@ async fn retrying_drive_source_repeatedly_is_safe_and_does_not_duplicate_the_tra
         state.migrations[&5].state,
         MigrationTransactionState::SourceFrozen
     );
+}
+
+#[tokio::test]
+async fn a_coordinator_never_consumes_a_concurrent_transactions_message() {
+    // R1 regression: `drive_destination` used to pop whatever was next
+    // in the channel's inbound queue and treat it as its own, so a
+    // second transaction's message arriving first could be consumed
+    // and activated by the wrong coordinator. Two independent
+    // transactions share one destination channel here — exactly the
+    // scenario that triggers the bug if it regresses.
+    let net = new_network(4);
+    let cluster = single_node_cluster(1, &net).await;
+
+    let source_a = NodeId::new(11);
+    let source_b = NodeId::new(12);
+    let destination_node = NodeId::new(21);
+    let mut source_a_channel = payload_channel(source_a, &net);
+    let mut source_b_channel = payload_channel(source_b, &net);
+    let mut destination_channel = payload_channel(destination_node, &net);
+
+    let coordinator_a = MigrationCoordinator {
+        transaction_id: 101,
+        individual_id: 1,
+        source_region: 0,
+        destination_region: 9,
+        source_node: source_a,
+        destination_node,
+        message_id: 1,
+    };
+    let coordinator_b = MigrationCoordinator {
+        transaction_id: 102,
+        individual_id: 2,
+        source_region: 0,
+        destination_region: 9,
+        source_node: source_b,
+        destination_node,
+        message_id: 1, // deliberately colliding message_id, distinct source
+    };
+
+    let payload_a = {
+        let mut p = real_individual_payload();
+        p.extend_from_slice(b"-A");
+        p
+    };
+    let payload_b = {
+        let mut p = real_individual_payload();
+        p.extend_from_slice(b"-B");
+        p
+    };
+
+    // Establish transaction A (request+freeze) and let its payload
+    // actually arrive at the destination. Transaction B is deliberately
+    // left un-requested and unsent for now — its message must not be
+    // needed, and must not be impersonated, for A's transfer to work.
+    for _ in 0..20 {
+        tick(&net, &mut source_a_channel, &mut destination_channel);
+        let state = cluster.management_state();
+        coordinator_a
+            .drive_source(&cluster.raft, &mut source_a_channel, &payload_a, &state)
+            .await
+            .unwrap();
+    }
+
+    // B's coordinator must report nothing arrived — never A's payload
+    // under B's identity — even though A's message is sitting in the
+    // same destination channel and both share message_id 1.
+    let b_result = coordinator_b
+        .drive_destination(&cluster.raft, &mut destination_channel)
+        .await
+        .unwrap();
+    assert_eq!(
+        b_result, None,
+        "B's coordinator must not consume A's message just because it's next in the queue"
+    );
+
+    // A's own coordinator must still be able to claim it afterward —
+    // the message wasn't lost by B's failed match attempt.
+    let a_result = coordinator_a
+        .drive_destination(&cluster.raft, &mut destination_channel)
+        .await
+        .unwrap();
+    assert_eq!(a_result.as_deref(), Some(payload_a.as_slice()));
+
+    // Now establish and deliver B's transaction too, and confirm it
+    // still resolves correctly to B, not to A (already finished).
+    for _ in 0..20 {
+        tick(&net, &mut source_b_channel, &mut destination_channel);
+        let state = cluster.management_state();
+        coordinator_b
+            .drive_source(&cluster.raft, &mut source_b_channel, &payload_b, &state)
+            .await
+            .unwrap();
+    }
+    let b_result_2 = coordinator_b
+        .drive_destination(&cluster.raft, &mut destination_channel)
+        .await
+        .unwrap();
+    assert_eq!(b_result_2.as_deref(), Some(payload_b.as_slice()));
 }
 
 #[test]
