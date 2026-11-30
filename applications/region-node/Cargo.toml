@@ -12,8 +12,15 @@ transport = { path = "../../crates/transport" }
 platforms-linux = { path = "../../platforms/linux" }
 platform-api = { path = "../../crates/platform-api" }
 telemetry = { path = "../../crates/telemetry" }
+simulation-core = { path = "../../crates/simulation-core" }
+biology = { path = "../../crates/biology" }
+brain-tabular = { path = "../../crates/brain/tabular" }
+migration = { path = "../../crates/migration" }
+geography = { path = "../../crates/geography" }
+memory = { path = "../../crates/memory" }
 openraft = { version = "0.9", features = ["serde"] }
 postcard.workspace = true
+serde.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 
 [dev-dependencies]

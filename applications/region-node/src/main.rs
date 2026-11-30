@@ -24,18 +24,24 @@
 //!
 //! Scoping note: there is no admin wire protocol yet (see
 //! `genesis-cli`'s module doc) — this binary runs the engine but isn't
-//! reachable by `genesis-cli` over the network. Each region acks every
-//! tick immediately (there is no biology/simulation workload in Phase A
-//! to wait on), which is enough to prove the distributed tick barrier,
-//! consensus, and persistence actually work across real processes.
+//! reachable by `genesis-cli` over the network.
+//!
+//! Each region now bootstraps a real `simulation-core`-driven founder
+//! population on startup and genuinely advances it one tick at a time
+//! (sense/decide/move/metabolize/forage — no reproduction, no
+//! cross-region migration yet). A region's own node reports its
+//! completion of each tick to whichever node is currently leader over
+//! a small side-channel UDP socket (`report_port`); the leader only
+//! submits `AckTick` for a region once it holds real evidence that
+//! region finished the tick (`should_ack_region`), not unconditionally.
 
 use consensus::{run_pump, GenesisNetworkFactory, GenesisStorage, NetworkShared};
 use identifiers::{IncarnationId, NodeId, WorldId};
 use openraft::storage::Adaptor;
 use openraft::{BasicNode, Config, Raft};
 use platforms_linux::UdpTransport;
-use std::collections::BTreeMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::collections::{BTreeMap, HashMap};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 use transport::{ReliableChannel, ReliableChannelConfig};
@@ -81,6 +87,16 @@ struct Args {
     mqtt_host: Option<String>,
     mqtt_port: Option<u16>,
     world_id: u64,
+    /// Optional path to dump this region's real population (the
+    /// `simulation_core`-driven founders and whatever's left of them)
+    /// to on a clean shutdown — purely for after-the-fact inspection.
+    /// Deliberately independent of `--checkpoint`/`--manifest`: wiring
+    /// population checkpoints into the cluster's real `Checkpointing`
+    /// lifecycle (leader-coordinated, restorable, part of the
+    /// consistency-checked backup set) is out of scope for this pass —
+    /// see `crates/persistence` and `genesis-cli`'s checkpoint command
+    /// for that real path.
+    population_checkpoint_out: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -96,6 +112,7 @@ fn parse_args() -> Args {
     let mut mqtt_host = None;
     let mut mqtt_port = None;
     let mut world_id = 1u64;
+    let mut population_checkpoint_out = None;
 
     for arg in std::env::args().skip(1) {
         if arg == "--bootstrap" {
@@ -116,6 +133,8 @@ fn parse_args() -> Args {
             mqtt_port = Some(v.parse().expect("--mqtt-port must be a u16"));
         } else if let Some(v) = arg.strip_prefix("--world-id=") {
             world_id = v.parse().expect("--world-id must be a u64");
+        } else if let Some(v) = arg.strip_prefix("--population-checkpoint-out=") {
+            population_checkpoint_out = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--peer=") {
             let (id, addr) = v.split_once('=').expect("--peer must be ID=HOST:PORT");
             peers.push((id.parse().expect("peer id must be a u64"), addr.to_string()));
@@ -147,6 +166,7 @@ fn parse_args() -> Args {
                 .map(|v| v.parse().expect("GENESIS_MQTT_PORT must be a u16"))
         }),
         world_id,
+        population_checkpoint_out,
     }
 }
 
@@ -317,6 +337,178 @@ fn emit_telemetry(
     }
 }
 
+/// How many founders populate a region on first bootstrap — Phase B's
+/// `FIXED` default (SPEC-survival-learning.md §3.3).
+const FOUNDERS_PER_REGION: u32 = 20;
+
+/// A region-node, once it has actually advanced its own real population
+/// through `tick`, reports that to whoever is currently leader over a
+/// small dedicated UDP side-channel (not the Raft RPC transport) — this
+/// is what lets the leader's `AckTick` submission become conditional on
+/// genuine regional work instead of synthesizing an ack for every
+/// region, closing finding I1. Deliberately not wrapped in the full
+/// `ReliableChannel` framing used for Raft RPCs: at-least-once-ish UDP
+/// is enough here, since a report is naturally idempotent (resending
+/// the same `(region_id, tick)` is harmless) and stale reports for a
+/// tick the cluster has already moved past are simply ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RegionTickReport {
+    region_id: u64,
+    tick: u64,
+}
+
+/// The UDP port this node's tick-completion reports are sent/received
+/// on, derived from its Raft RPC bind port by a fixed offset — avoids
+/// needing a second `--peer=`-style address list just for this
+/// side-channel, since every peer's report port is computable from the
+/// same address spec already used for Raft.
+fn report_port(raft_port: u16) -> u16 {
+    raft_port.saturating_add(1000)
+}
+
+/// Whether the leader should submit `AckTick` for `region_id` at
+/// `authorized_tick` right now — the real replacement for "ack every
+/// required region immediately because Phase A had no workload to wait
+/// on". Requires a real `RegionTickReport` received *for this exact
+/// tick* — not an older one, and not assumed. The leader's own region
+/// is treated no differently: it inserts its own report into
+/// `received_reports` locally (see `main`) instead of looping a
+/// datagram back to itself.
+fn should_ack_region(
+    region_id: u64,
+    received_reports: &HashMap<u64, u64>,
+    authorized_tick: u64,
+) -> bool {
+    received_reports.get(&region_id) == Some(&authorized_tick)
+}
+
+/// One region's real, in-process population plus the terrain/foraging
+/// state it lives on — the actual simulation workload this node's
+/// tick-acknowledgement now genuinely waits on, instead of synthesizing
+/// an ack with nothing behind it.
+///
+/// `regions` always holds exactly this node's own region — it's shaped
+/// as the `HashMap` `simulation_core`'s tick orchestration expects (so
+/// a neighbour region could be added later once cross-region migration
+/// is wired up) rather than because this node currently has more than
+/// one entry in it.
+struct RegionPopulation {
+    regions: HashMap<identifiers::RegionId, simulation_core::RegionRuntime>,
+    individuals: Vec<simulation_core::SimIndividual>,
+    /// The highest authorized tick this node has actually finished
+    /// advancing its own population through.
+    last_completed_tick: Option<u64>,
+}
+
+impl RegionPopulation {
+    /// Deterministically generates this region's terrain and a fresh
+    /// `FIXED`-mode founder population from `world_seed` — the same
+    /// geography/ecology/biology/brain wiring already proven in
+    /// `crates/biology/tests/checkpoint_b3_brain_loop.rs` and
+    /// `applications/experiment-runner`, now driving the real
+    /// deployable binary instead of only test/experiment harnesses.
+    fn bootstrap(world_seed: u64, node_id: u64) -> Self {
+        let region_id = identifiers::RegionId::new(node_id);
+        let runtime = simulation_core::RegionRuntime::generate(world_seed, region_id);
+        let start = simulation_core::first_passable_tile(&runtime.map);
+        let individuals = simulation_core::generate_population(
+            world_seed,
+            region_id,
+            FOUNDERS_PER_REGION,
+            start,
+            |seed| Box::new(brain_tabular::TabularBrain::with_defaults(seed)),
+        );
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+        Self {
+            regions,
+            individuals,
+            last_completed_tick: None,
+        }
+    }
+
+    /// Advances every living individual through exactly one real tick.
+    /// Cross-region migration is intentionally not attempted here — this
+    /// node only has its own region's `RegionRuntime` on hand, so a move
+    /// that would cross a boundary is simply not completed (the same
+    /// "no neighbour entry" behaviour `simulation_core` documents),
+    /// rather than requiring the distributed migration transaction path
+    /// this pass deliberately doesn't wire up.
+    fn advance_one_tick(&mut self, tick: u64) {
+        let layout = migration::RegionGridLayout::default();
+        let boundary_config = migration::BoundaryConfig::default();
+        let metabolic_config = biology::MetabolicConfig::default();
+        for individual in &mut self.individuals {
+            simulation_core::advance_individual_one_tick(
+                individual,
+                &mut self.regions,
+                &layout,
+                &boundary_config,
+                &metabolic_config,
+                tick,
+            );
+        }
+        self.last_completed_tick = Some(tick);
+    }
+
+    fn living_count(&self) -> usize {
+        self.individuals
+            .iter()
+            .filter(|i| i.biology.is_alive())
+            .count()
+    }
+}
+
+/// Converts one in-process individual into its durable checkpoint
+/// shape. `genealogy` is always `None` here since this pass doesn't
+/// wire reproduction — every individual region-node creates is a
+/// founder.
+fn individual_to_record(
+    region: identifiers::RegionId,
+    ind: &simulation_core::SimIndividual,
+) -> persistence::IndividualRecord {
+    let origin = geography::region_origin(region);
+    persistence::IndividualRecord {
+        id: ind.id,
+        region,
+        position: geography::GlobalPosition {
+            x: origin.x + i64::from(ind.position.x),
+            y: origin.y + i64::from(ind.position.y),
+        },
+        traits: ind.traits,
+        biology: ind.biology,
+        genealogy: None,
+        brain: ind.brain.snapshot(),
+        associative_memory: memory::AssociativeMemory::new(
+            memory::AssociativeMemoryConfig::default(),
+        ),
+        spatial_memory: ind.spatial_memory.clone(),
+    }
+}
+
+/// Builds the on-shutdown population-dump checkpoint bytes for
+/// `--population-checkpoint-out` (see `Args`). Pure/unit-testable:
+/// actually writing the bytes to disk happens in `main`.
+fn population_checkpoint_bytes(
+    world_id: u64,
+    region_id: identifiers::RegionId,
+    captured_tick: u64,
+    individuals: &[simulation_core::SimIndividual],
+) -> Vec<u8> {
+    let records: Vec<_> = individuals
+        .iter()
+        .map(|ind| individual_to_record(region_id, ind))
+        .collect();
+    persistence::Checkpoint::new_with_population(
+        identifiers::CheckpointId::new(captured_tick),
+        identifiers::WorldId::new(world_id),
+        captured_tick,
+        Vec::new(),
+        records,
+    )
+    .to_bytes()
+}
+
 #[tokio::main]
 async fn main() {
     let args = parse_args();
@@ -324,9 +516,38 @@ async fn main() {
 
     verify_local_checkpoint_or_die(args.node_id, &args.checkpoint_path, &args.manifest_path);
 
+    let mut population = RegionPopulation::bootstrap(args.world_id, args.node_id);
+    println!(
+        "region-node {}: bootstrapped {} founders ({} alive)",
+        args.node_id,
+        population.individuals.len(),
+        population.living_count()
+    );
+
     let mut udp = UdpTransport::bind(args.bind).expect("failed to bind UDP socket");
     for (peer_id, addr_spec) in &args.peers {
         udp.register_peer(NodeId::new(*peer_id), resolve_peer_addr(addr_spec));
+    }
+
+    // A dedicated, unframed side-channel for `RegionTickReport`s (see
+    // its doc comment) — deliberately separate from the Raft RPC
+    // `UdpTransport`/`ReliableChannel` stack above, which this node
+    // still needs to actually reach consensus.
+    let report_socket = UdpSocket::bind(SocketAddr::new(
+        args.bind.ip(),
+        report_port(args.bind.port()),
+    ))
+    .expect("failed to bind tick-report UDP socket");
+    report_socket
+        .set_nonblocking(true)
+        .expect("failed to make tick-report socket non-blocking");
+    let mut report_peer_addrs = HashMap::new();
+    for (peer_id, addr_spec) in &args.peers {
+        let base = resolve_peer_addr(addr_spec);
+        report_peer_addrs.insert(
+            *peer_id,
+            SocketAddr::new(base.ip(), report_port(base.port())),
+        );
     }
     println!(
         "region-node {} listening on {}",
@@ -446,6 +667,7 @@ async fn main() {
 
     let mut last_acked_tick = None;
     let mut last_logged_tick = None;
+    let mut received_reports: HashMap<u64, u64> = HashMap::new();
     let mut telemetry_sink =
         build_telemetry_sink(args.node_id, args.mqtt_host.as_deref(), args.mqtt_port).await;
     loop {
@@ -475,21 +697,66 @@ async fn main() {
                 state.authorized_tick,
             );
         }
-        // Scoping note (found by this binary's own OS-process smoke
-        // test, not caught by the in-process simulated-network suites):
-        // openraft's `client_write` does NOT auto-forward to the leader
-        // — a follower calling it on its own local `Raft` handle always
-        // fails with a ForwardToLeader error. There is no command-
-        // forwarding RPC in this build yet, so only the leader process
-        // can submit any `AckTick`. Since Phase A has no real per-region
-        // simulation workload to gate on, the leader acks on behalf of
-        // every required region as soon as it observes the tick is
-        // authorized — the command still carries each region's real id,
-        // it's only the *submission* that's centralized. Once Phase B
-        // adds real regional workload, each region's own process will
-        // need to submit its own ack, which requires building that
-        // forwarding path — tracked as an open item, not silently
-        // papered over.
+        // Drain any `RegionTickReport`s other region-node processes have
+        // sent us — harmless to do even while a follower, since a
+        // leadership change simply means these become relevant (or stay
+        // irrelevant) without needing to flush or reset anything.
+        let mut report_buf = [0u8; 64];
+        while let Ok((len, _from)) = report_socket.recv_from(&mut report_buf) {
+            if let Ok(report) = postcard::from_bytes::<RegionTickReport>(&report_buf[..len]) {
+                received_reports.insert(report.region_id, report.tick);
+            }
+        }
+
+        // Actually advance this region's real population through the
+        // tick the cluster has authorized, then tell whoever is leader
+        // (possibly this same process) that this region is genuinely
+        // done with it. This is the workload finding I1 flagged as
+        // missing: previously nothing here ever ran a tick of biology.
+        if matches!(
+            state.lifecycle,
+            consensus::LifecycleState::Running | consensus::LifecycleState::Pausing
+        ) && population.last_completed_tick != Some(state.authorized_tick)
+        {
+            population.advance_one_tick(state.authorized_tick);
+            println!(
+                "region-node {}: advanced population to tick {} ({} alive)",
+                args.node_id,
+                state.authorized_tick,
+                population.living_count()
+            );
+            if let Some(leader_id) = raft.metrics().borrow().current_leader {
+                if leader_id == args.node_id {
+                    received_reports.insert(args.node_id, state.authorized_tick);
+                } else if let Some(addr) = report_peer_addrs.get(&leader_id) {
+                    let report = RegionTickReport {
+                        region_id: args.node_id,
+                        tick: state.authorized_tick,
+                    };
+                    if let Ok(bytes) = postcard::to_allocvec(&report) {
+                        let _ = report_socket.send_to(&bytes, addr);
+                    }
+                }
+            }
+        }
+
+        // Scoping note (originally found by this binary's own OS-process
+        // smoke test, not caught by the in-process simulated-network
+        // suites): openraft's `client_write` does NOT auto-forward to
+        // the leader — a follower calling it on its own local `Raft`
+        // handle always fails with a ForwardToLeader error. There is no
+        // generic command-forwarding RPC in this build, so only the
+        // leader process can submit any `AckTick` — the command still
+        // carries each region's real id, it's only the *submission*
+        // that's centralized. What used to be unconditional ("ack every
+        // required region the instant the tick is authorized, since
+        // there was no real regional workload to wait on") is now gated
+        // on `should_ack_region`, which requires a real same-tick
+        // `RegionTickReport` for every region, including this leader's
+        // own (see above). Cross-region migration and reproduction are
+        // still out of scope for this pass, so "the real workload" means
+        // per-individual sense/decide/move/metabolize — not the full
+        // simulation.
         let is_leader = raft.metrics().borrow().current_leader == Some(args.node_id);
         if is_leader
             && matches!(
@@ -501,6 +768,10 @@ async fn main() {
             let mut all_acked = true;
             for &region_id in &state.required_regions {
                 if state.pending_tick_acks.contains(&region_id) {
+                    continue;
+                }
+                if !should_ack_region(region_id, &received_reports, state.authorized_tick) {
+                    all_acked = false;
                     continue;
                 }
                 if world_clock::tick::ack_tick(&raft, region_id, state.authorized_tick)
@@ -516,6 +787,26 @@ async fn main() {
         }
     }
 
+    if let Some(path) = &args.population_checkpoint_out {
+        let bytes = population_checkpoint_bytes(
+            args.world_id,
+            identifiers::RegionId::new(args.node_id),
+            storage.management_state().authorized_tick,
+            &population.individuals,
+        );
+        match std::fs::write(path, &bytes) {
+            Ok(()) => println!(
+                "region-node {}: wrote {}-individual population dump to {path}",
+                args.node_id,
+                population.individuals.len()
+            ),
+            Err(e) => eprintln!(
+                "region-node {}: failed to write population dump to {path}: {e}",
+                args.node_id
+            ),
+        }
+    }
+
     let _ = shutdown_tx.send(());
     let _ = pump.await;
 }
@@ -523,10 +814,130 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_telemetry_sink, emit_telemetry, mqtt_sink_config, resolve_peer_addr,
-        resolve_peer_addr_with_timeout,
+        build_telemetry_sink, emit_telemetry, individual_to_record, mqtt_sink_config,
+        population_checkpoint_bytes, report_port, resolve_peer_addr,
+        resolve_peer_addr_with_timeout, should_ack_region, RegionPopulation, RegionTickReport,
+        FOUNDERS_PER_REGION,
     };
+    use std::collections::HashMap;
     use std::time::Duration;
+
+    #[test]
+    fn report_port_is_the_raft_port_offset_by_one_thousand() {
+        assert_eq!(report_port(9001), 10001);
+    }
+
+    #[test]
+    fn report_port_saturates_instead_of_overflowing_near_the_top_of_the_range() {
+        assert_eq!(report_port(u16::MAX), u16::MAX);
+    }
+
+    #[test]
+    fn should_ack_region_is_true_once_a_report_for_the_exact_authorized_tick_arrives() {
+        let mut received = HashMap::new();
+        received.insert(3u64, 7u64);
+        assert!(should_ack_region(3, &received, 7));
+    }
+
+    #[test]
+    fn should_ack_region_rejects_a_report_for_an_older_tick() {
+        let mut received = HashMap::new();
+        received.insert(3u64, 6u64);
+        assert!(!should_ack_region(3, &received, 7));
+    }
+
+    #[test]
+    fn should_ack_region_rejects_a_region_with_no_report_at_all() {
+        let received: HashMap<u64, u64> = HashMap::new();
+        assert!(!should_ack_region(5, &received, 1));
+    }
+
+    #[test]
+    fn region_tick_report_round_trips_through_postcard() {
+        let report = RegionTickReport {
+            region_id: 4,
+            tick: 123,
+        };
+        let bytes = postcard::to_allocvec(&report).unwrap();
+        let decoded: RegionTickReport = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn region_population_bootstrap_produces_the_configured_founder_count_all_alive() {
+        let population = RegionPopulation::bootstrap(42, 7);
+        assert_eq!(population.individuals.len(), FOUNDERS_PER_REGION as usize);
+        assert_eq!(population.living_count(), FOUNDERS_PER_REGION as usize);
+        assert_eq!(population.last_completed_tick, None);
+    }
+
+    #[test]
+    fn region_population_bootstrap_is_deterministic_for_the_same_seed_and_node() {
+        let a = RegionPopulation::bootstrap(42, 7);
+        let b = RegionPopulation::bootstrap(42, 7);
+        assert_eq!(
+            a.individuals.iter().map(|i| i.id).collect::<Vec<_>>(),
+            b.individuals.iter().map(|i| i.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn region_population_advance_one_tick_records_the_completed_tick() {
+        let mut population = RegionPopulation::bootstrap(1, 1);
+        population.advance_one_tick(5);
+        assert_eq!(population.last_completed_tick, Some(5));
+    }
+
+    #[test]
+    fn individual_to_record_round_trips_through_a_population_checkpoint() {
+        let region_id = identifiers::RegionId::new(2);
+        let population = RegionPopulation::bootstrap(9, 2);
+        let records: Vec<_> = population
+            .individuals
+            .iter()
+            .map(|ind| individual_to_record(region_id, ind))
+            .collect();
+
+        let checkpoint = persistence::Checkpoint::new_with_population(
+            identifiers::CheckpointId::new(1),
+            identifiers::WorldId::new(9),
+            0,
+            Vec::new(),
+            records.clone(),
+        );
+        let decoded = checkpoint.decode_population().unwrap().population;
+
+        assert_eq!(decoded.len(), records.len());
+        for (original, round_tripped) in records.iter().zip(decoded.iter()) {
+            assert_eq!(original.id, round_tripped.id);
+            assert_eq!(original.region, round_tripped.region);
+            assert_eq!(original.position, round_tripped.position);
+            assert_eq!(original.genealogy, round_tripped.genealogy);
+        }
+    }
+
+    #[test]
+    fn population_checkpoint_bytes_round_trips_the_real_bootstrapped_population() {
+        let population = RegionPopulation::bootstrap(9, 2);
+        let region_id = identifiers::RegionId::new(2);
+        let bytes = population_checkpoint_bytes(9, region_id, 0, &population.individuals);
+
+        let checkpoint = persistence::Checkpoint::from_bytes(&bytes).unwrap();
+        let decoded = checkpoint.decode_population().unwrap().population;
+        assert_eq!(decoded.len(), population.individuals.len());
+        assert!(decoded.iter().all(|record| record.region == region_id));
+    }
+
+    #[test]
+    fn population_checkpoint_bytes_is_empty_population_when_no_individuals_remain() {
+        let bytes = population_checkpoint_bytes(9, identifiers::RegionId::new(2), 0, &[]);
+        let checkpoint = persistence::Checkpoint::from_bytes(&bytes).unwrap();
+        assert!(checkpoint
+            .decode_population()
+            .unwrap()
+            .population
+            .is_empty());
+    }
 
     #[test]
     fn mqtt_sink_config_uses_the_given_host_and_port() {

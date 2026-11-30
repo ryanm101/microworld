@@ -158,6 +158,33 @@ passing:
   zero-peer case once Phase B gives nodes real per-region state to make
   the distinction load-bearing.
 
+**Regional workload wired into `region-node` (post-hardening, external-review
+finding I1 in `codex_intention_review.md`):** this used to be the one
+real gap the "Pass (closed during hardening, round 2)" note above
+anticipated — every region unconditionally submitted `AckTick` the
+instant a tick was authorized, since there was no real per-region
+biology to wait on. Fixed: extracted the proven per-individual tick
+transition (sense → decide → learn → move/migrate → metabolize/forage)
+out of `experiment-runner`/`crates/biology/tests/checkpoint_b3_brain_loop.rs`
+into a new shared `crates/simulation-core`; `region-node` now bootstraps
+20 real `TabularBrain` founders per region on startup via
+`simulation_core::generate_population` and genuinely advances them one
+tick at a time. Each node reports its own tick completion to whichever
+node is currently leader over a small side-channel UDP socket
+(`report_port`, bind-port+1000 — openraft's `client_write` doesn't
+forward to the leader, so a full generic command-forwarding RPC would
+have been a much larger change); the leader only submits `AckTick` for
+a region once it holds a real same-tick report for it
+(`should_ack_region`), never unconditionally. Verified live, not just
+by unit test: ran 3 real OS processes, confirmed tick progress stalls
+permanently the instant one region's process is killed (proving the
+gate is real, not cosmetic), and confirmed `--population-checkpoint-out`
+produces a genuine, checkpoint-decodable dump of the surviving
+population on clean shutdown. Explicitly out of scope for this pass
+(unchanged from the original Phase B plan): cross-region migration
+through the distributed consensus path, reproduction, and refactoring
+`experiment-runner` itself to delegate to `simulation-core`.
+
 ### Phase B: Primitive Survival & Learning (`SPEC-survival-learning.md`)
 
 Depends on Checkpoint A5.
