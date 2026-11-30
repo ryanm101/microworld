@@ -38,23 +38,27 @@ use std::collections::HashMap;
 /// (6 regions, same as the 6-container infrastructure layout).
 pub const DEFAULT_REGION_COUNT: u64 = 6;
 pub const DEFAULT_FOUNDERS_PER_REGION: u32 = 20;
-/// Calibrated, not copied from B5.2's scale. This originally described
-/// a calibration sweep against the old single-shared-per-region food
-/// pool, which had a real ecological-collapse cliff (logistic
-/// regeneration permanently failing once region-wide consumption drove
-/// quantity low enough) around tick ~1040-1060. That mechanic is gone —
-/// food is now real per-tile `ecology::ForagingGrid` patches (see
-/// `docs/experiments/learning-signal-diagnosis.md`),
-/// each regenerating independently, so a single region-wide collapse
-/// point no longer applies. Re-verified at 1,000 ticks after the fix:
-/// both conditions land in a real, non-saturated 25.8%-45.8% survival
-/// range (no floor, no ceiling) — still a sound window, kept at 1,000
-/// rather than re-tuned for its own sake. This is NOT long enough for
-/// any pregnancy to reach `FertilityConfig::default().gestation_ticks`
-/// (2,000) — reproductive success is expected to read 0 for both
-/// brains at this tick count; that's an honest limitation of this
-/// window, reported as such, not hidden.
-pub const DEFAULT_TICKS: u32 = 1_000;
+/// Calibrated, not copied from B5.2's scale. Re-calibrated 2026-11-30
+/// after `biology::MetabolicConfig` changed from a flat-linear-then-
+/// binary-threshold starvation/exhaustion model to a continuous,
+/// accelerating curve (see `docs/mechanics/biology.md`) — the old
+/// curve made death take *longer* at this same tick count, so the
+/// previous value (1,000) went fully stale: it produced a 100%/100%
+/// ceiling (zero deaths either condition) rather than a real
+/// comparison. A fresh sweep (see `calibration_sweep_find_a_
+/// non_saturated_tick_window`, `#[ignore]`d — re-run it by hand after
+/// any future change to the drift rate or the metabolic curve) found a
+/// sharp transition, not a wide plateau: ~1,200 ticks is still a
+/// ceiling, ~1,800+ is a floor, with only a few-hundred-tick window
+/// between them. 1,400 lands inside it with real separation and
+/// variance in both conditions (random mean 50.0%, range 39-65%;
+/// tabular mean 30.7%, range 13-57%, 5 seeds each) — not pinned to
+/// either edge. This is still NOT long enough for any pregnancy to
+/// reach `FertilityConfig::default().gestation_ticks` (2,000) —
+/// reproductive success is expected to read 0 for both brains at this
+/// tick count; that's an honest limitation of this window, reported as
+/// such, not hidden.
+pub const DEFAULT_TICKS: u32 = 1_400;
 /// How many distinct world seeds to run per brain type by default.
 /// Five is deliberately modest — see `docs/experiments/
 /// survival-learning-comparison.md` for why this run doesn't claim
@@ -1459,6 +1463,23 @@ mod tests {
                 kind.label(),
                 100.0 * attempted_ingests as f64 / total as f64,
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "ad-hoc calibration sweep, not part of the regular suite"]
+    fn calibration_sweep_find_a_non_saturated_tick_window() {
+        for ticks in [1_000u32, 1_200, 1_400, 1_600, 1_800, 2_000] {
+            for kind in [BrainKind::Random, BrainKind::Tabular] {
+                let rates: Vec<f64> = (100..105)
+                    .map(|seed| run_and_measure(seed, kind, ticks, 6, 20).survival_rate())
+                    .collect();
+                let mean = rates.iter().sum::<f64>() / rates.len() as f64;
+                println!(
+                    "ticks={ticks} kind={:?} mean_survival={mean:.3} per_seed={rates:?}",
+                    kind
+                );
+            }
         }
     }
 }

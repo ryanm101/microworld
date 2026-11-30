@@ -5,37 +5,37 @@ Comparison required by `SPEC-survival-learning.md` Success Criterion 5. Generate
 ## Setup
 
 - World seeds: [100, 101, 102, 103, 104] (5 seeds)
-- Ticks per run: 1000, Regions: 6, Founders/region: 20
-- Provenance (random): `ExperimentProvenance { provenance_version: 1, world_seed: 100, region_seeds: [100, 101, 102, 103, 96, 97], brain_architecture: Random, reward_model_version: 1, founders_per_region: 20 }`
-- Provenance (tabular): `ExperimentProvenance { provenance_version: 1, world_seed: 100, region_seeds: [100, 101, 102, 103, 96, 97], brain_architecture: Tabular, reward_model_version: 1, founders_per_region: 20 }`
+- Ticks per run: 1400, Regions: 6, Founders/region: 20
+- Provenance (random): `ExperimentProvenance { provenance_version: 1, world_seed: 100, region_seeds: [100, 101, 102, 103, 96, 97], brain_architecture: Random, reward_model_version: 2, founders_per_region: 20 }`
+- Provenance (tabular): `ExperimentProvenance { provenance_version: 1, world_seed: 100, region_seeds: [100, 101, 102, 103, 96, 97], brain_architecture: Tabular, reward_model_version: 2, founders_per_region: 20 }`
 
 ## Aggregate results (mean ± sample std. dev. across seeds)
 
 | Metric | Random (control) | Tabular SARSA | Welch's t (tabular vs. random) |
 |---|---|---|---|
-| Survival rate | 0.3217 ± 0.0718 | 0.3433 ± 0.0992 | 0.40 |
+| Survival rate | 0.5000 ± 0.0963 | 0.3067 ± 0.2029 | -1.93 |
 | Reproductive success (births/founder) | 0.0000 ± 0.0000 | 0.0000 ± 0.0000 | N/A (insufficient variance/samples) |
-| Average lifespan (ticks, deaths only) | 686.6452 ± 13.8871 | 638.2420 ± 15.5252 | -5.20 |
+| Average lifespan (ticks, deaths only) | 1327.4795 ± 5.2650 | 1326.3490 ± 12.4692 | -0.19 |
 
 ## Per-seed results
 
 | Seed | Brain | Survival rate | Final pop | Deaths | Births | Avg lifespan | Migrations |
 |---|---|---|---|---|---|---|---|
-| 100 | random | 0.442 | 53 | 67 | 0 | 683.9 | 605 |
-| 101 | random | 0.317 | 38 | 82 | 0 | 699.5 | 879 |
-| 102 | random | 0.275 | 33 | 87 | 0 | 679.0 | 769 |
-| 103 | random | 0.317 | 38 | 82 | 0 | 701.7 | 601 |
-| 104 | random | 0.258 | 31 | 89 | 0 | 669.0 | 715 |
-| 100 | tabular-sarsa | 0.442 | 53 | 67 | 0 | 618.2 | 240 |
-| 101 | tabular-sarsa | 0.250 | 30 | 90 | 0 | 625.3 | 115 |
-| 102 | tabular-sarsa | 0.458 | 55 | 65 | 0 | 653.8 | 108 |
-| 103 | tabular-sarsa | 0.267 | 32 | 88 | 0 | 647.8 | 82 |
-| 104 | tabular-sarsa | 0.300 | 36 | 84 | 0 | 646.2 | 91 |
+| 100 | random | 0.650 | 78 | 42 | 0 | 1325.8 | 754 |
+| 101 | random | 0.517 | 62 | 58 | 0 | 1328.7 | 1143 |
+| 102 | random | 0.392 | 47 | 73 | 0 | 1335.9 | 862 |
+| 103 | random | 0.450 | 54 | 66 | 0 | 1322.2 | 770 |
+| 104 | random | 0.492 | 59 | 61 | 0 | 1324.7 | 830 |
+| 100 | tabular-sarsa | 0.567 | 68 | 52 | 0 | 1342.9 | 209 |
+| 101 | tabular-sarsa | 0.167 | 20 | 100 | 0 | 1312.2 | 171 |
+| 102 | tabular-sarsa | 0.483 | 58 | 62 | 0 | 1334.4 | 108 |
+| 103 | tabular-sarsa | 0.192 | 23 | 97 | 0 | 1317.4 | 93 |
+| 104 | tabular-sarsa | 0.125 | 15 | 105 | 0 | 1324.9 | 133 |
 
 ## Verdict
 
-Survival-rate Welch's t = 0.40. No clear separation on this metric.
+Survival-rate Welch's t = -1.93. No clear separation on this metric.
 
-Average lifespan and full-population (founders + any descendants) persistence as secondary corroborating metrics: tabular SARSA's mean lifespan (638.2 ticks) vs. random's (686.6 ticks) (Welch's t = -5.20). Full extinction (0 individuals left alive) occurred in 0/5 tabular-SARSA seeds, versus 0/5 for random. Note `DEFAULT_TICKS` (1000) is well under `FertilityConfig::default()`'s `gestation_ticks` (2,000), so reproductive success is expected to read ~0 for both brains here — that's a known, accepted limitation of this calibration, not a finding about reproduction itself; see `docs/mechanics/biology.md` for why this window was chosen over a longer one.
+Average lifespan and full-population (founders + any descendants) persistence as secondary corroborating metrics: tabular SARSA's mean lifespan (1326.3 ticks) vs. random's (1327.5 ticks) (Welch's t = -0.19). Full extinction (0 individuals left alive) occurred in 0/5 tabular-SARSA seeds, versus 0/5 for random. Note `DEFAULT_TICKS` (1400) is well under `FertilityConfig::default()`'s `gestation_ticks` (2,000), so reproductive success is expected to read ~0 for both brains here — that's a known, accepted limitation of this calibration, not a finding about reproduction itself; see `docs/mechanics/biology.md` for why this window was chosen over a longer one.
 
-**Honest reading: founder survival rate shows no clear separation between the two conditions, but average lifespan among individuals who died does** (survival Welch's t = 0.40, lifespan Welch's t = -5.20, tabular lower than random). This is a narrower, secondary finding, not a verdict on overall fitness — a brain that dies sooner on average but at a similar overall rate is a different (and more specific) claim than "performs worse." Plausible contributing factors, not individually ruled out by this run: the state-discretisation scheme's granularity and the exploration rate's decay schedule. A follow-up varying these one at a time would be the next step — not attempted here, which is scoped to running and honestly reporting the comparison, not re-tuning the learning algorithm.
+**Honest reading: this run shows no clear evidence that tabular SARSA outperforms or underperforms the random-action control.** Neither founder survival rate nor average lifespan separates the two conditions at this scale/seed count. Per SPEC-survival-learning.md Success Criterion 5, a null result is reported as such, not reframed as either a success or a failure of learning. This does not mean learning and random action are provably equivalent — only that this run's five seeds don't show a detectable difference; more seeds, a longer window, or a different discretisation/exploration-rate configuration could still reveal one.
