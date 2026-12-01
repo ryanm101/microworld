@@ -18,6 +18,15 @@
   let worldIdInput = $state(initialWorldId);
   let activeWorldId = $state(initialWorldId);
 
+  // The two parts of the observatory are deliberately separate views, not
+  // just visually grouped panels: "Live" polls the running cluster and
+  // shows it as it lands; "Historic" queries persisted replay snapshots
+  // from Postgres. Only the active view's components are mounted, so
+  // switching to Historic stops the Live polling loop instead of letting
+  // it run unseen in the background.
+  type Tab = 'live' | 'historic';
+  let activeTab = $state<Tab>('live');
+
   let statusResult = $state<ApiResult<WorldStatus>>({ status: 'loading' });
   let clockResult = $state<ApiResult<ClockHistoryEntry[]>>({ status: 'loading' });
 
@@ -41,60 +50,93 @@
   function viewWorld(event: SubmitEvent) {
     event.preventDefault();
     activeWorldId = worldIdInput;
-    refresh();
+    if (activeTab === 'live') {
+      refresh();
+    }
   }
 
   onMount(() => {
     refresh();
-    const interval = setInterval(refresh, 2000);
+    const interval = setInterval(() => {
+      if (activeTab === 'live') {
+        refresh();
+      }
+    }, 2000);
     return () => clearInterval(interval);
   });
 </script>
 
 <main>
   <header>
-    <h1>Genesis Observatory</h1>
+    <div class="title-row">
+      <h1>Genesis Observatory</h1>
+      <nav class="tabs" aria-label="View">
+        <button
+          type="button"
+          class="tab"
+          class:active={activeTab === 'live'}
+          aria-current={activeTab === 'live'}
+          onclick={() => (activeTab = 'live')}
+        >
+          <span class="live-dot" aria-hidden="true"></span>
+          Live
+        </button>
+        <button
+          type="button"
+          class="tab"
+          class:active={activeTab === 'historic'}
+          aria-current={activeTab === 'historic'}
+          onclick={() => (activeTab = 'historic')}
+        >
+          Historic
+        </button>
+      </nav>
+    </div>
     <form onsubmit={viewWorld}>
       <label for="world-id-input">World ID</label>
       <input id="world-id-input" type="text" bind:value={worldIdInput} inputmode="numeric" />
       <button type="submit">View</button>
-      <button type="button" onclick={refresh}>Refresh now</button>
+      {#if activeTab === 'live'}
+        <button type="button" onclick={refresh}>Refresh now</button>
+      {/if}
     </form>
     <p class="source">Reading world <strong>{activeWorldId}</strong> from {apiBase}</p>
   </header>
 
-  <WorldMapView {apiBase} worldId={activeWorldId} />
+  {#if activeTab === 'live'}
+    <WorldMapView {apiBase} worldId={activeWorldId} />
 
-  <div class="panels">
-    <StatusPanel result={statusResult} />
-    <WorldCanvas {lifecycle} />
-    <ClockHistoryPanel result={clockResult} />
-  </div>
-
-  <div class="panels">
-    <ReplayPanel
-      {apiBase}
-      worldId={activeWorldId}
-      bind:activeRegionId={replayRegionId}
-      bind:activeTick={replayTick}
-      bind:selectedIndividualId
-    />
-    <TerrainView {apiBase} worldId={activeWorldId} regionId={replayRegionId} bind:tick={replayTick} />
-    <IndividualDetailPanel
-      {apiBase}
-      worldId={activeWorldId}
-      regionId={replayRegionId}
-      tick={replayTick}
-      individualId={selectedIndividualId}
-    />
-    <CognitiveView
-      {apiBase}
-      worldId={activeWorldId}
-      regionId={replayRegionId}
-      tick={replayTick}
-      individualId={selectedIndividualId}
-    />
-  </div>
+    <div class="panels">
+      <StatusPanel result={statusResult} />
+      <WorldCanvas {lifecycle} />
+      <ClockHistoryPanel result={clockResult} />
+    </div>
+  {:else}
+    <div class="panels">
+      <ReplayPanel
+        {apiBase}
+        worldId={activeWorldId}
+        bind:activeRegionId={replayRegionId}
+        bind:activeTick={replayTick}
+        bind:selectedIndividualId
+      />
+      <TerrainView {apiBase} worldId={activeWorldId} regionId={replayRegionId} bind:tick={replayTick} />
+      <IndividualDetailPanel
+        {apiBase}
+        worldId={activeWorldId}
+        regionId={replayRegionId}
+        tick={replayTick}
+        individualId={selectedIndividualId}
+      />
+      <CognitiveView
+        {apiBase}
+        worldId={activeWorldId}
+        regionId={replayRegionId}
+        tick={replayTick}
+        individualId={selectedIndividualId}
+      />
+    </div>
+  {/if}
 </main>
 
 <style>
@@ -111,6 +153,55 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-3);
+    padding-bottom: var(--space-4);
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+    flex-wrap: wrap;
+  }
+
+  .tabs {
+    display: flex;
+    gap: var(--space-1);
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius);
+    padding: 2px;
+  }
+
+  .tab {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    background: transparent;
+    border: 1px solid transparent;
+    padding: var(--space-2) var(--space-4);
+    font-size: 0.85rem;
+    color: var(--color-text-muted);
+  }
+
+  .tab:hover {
+    color: var(--color-text);
+    border-color: transparent;
+  }
+
+  .tab.active {
+    background: var(--color-surface-raised);
+    border-color: var(--color-border);
+    color: var(--color-text-heading);
+  }
+
+  .live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--color-status-running);
+    box-shadow: 0 0 0 2px rgba(63, 185, 80, 0.25);
   }
 
   form {

@@ -43,6 +43,12 @@
   // declarative DOM for Svelte to diff against, so there's nothing for
   // fine-grained reactivity on this map to buy us.
   const terrainCache = new Map<number, TerrainGrid>();
+  // Regions whose most recent terrain fetch failed — drawn distinctly from
+  // "still loading" so a persistently-failing region doesn't look identical
+  // to one that's simply mid-fetch (both used to render as the same
+  // near-black fill, indistinguishable from each other or from the canvas
+  // background).
+  const terrainFailed = new Set<number>();
 
   let dragging = false;
   let dragMoved = false;
@@ -96,6 +102,10 @@
     for (const [id, result] of loaded) {
       if (result.status === 'ok') {
         terrainCache.set(id, result.data);
+        terrainFailed.delete(id);
+      } else {
+        terrainFailed.add(id);
+        console.warn(`world map: terrain fetch failed for region ${id}:`, result);
       }
     }
     draw();
@@ -132,12 +142,17 @@
     for (const region of regions) {
       const terrain = terrainCache.get(region.region_id);
       if (terrain) {
+        // tile.x/tile.y are already absolute world coordinates (see
+        // crates/geography's Tile::position, origin + local offset) — the
+        // backend never sends region-local coordinates, so adding
+        // region.origin here would double-offset every tile into the
+        // wrong cell.
         for (const tile of terrain.tiles) {
           ctx.fillStyle = TERRAIN_COLORS[tile.terrain] ?? UNKNOWN_TERRAIN_COLOR;
-          ctx.fillRect(region.origin.x + tile.x, region.origin.y + tile.y, 1, 1);
+          ctx.fillRect(tile.x, tile.y, 1, 1);
         }
       } else {
-        ctx.fillStyle = '#1b2433';
+        ctx.fillStyle = terrainFailed.has(region.region_id) ? '#3a1f24' : '#262b38';
         ctx.fillRect(region.origin.x, region.origin.y, REGION_SIZE, REGION_SIZE);
       }
 
@@ -318,6 +333,14 @@
         <dt>Latest tick</dt>
         <dd class="mono">{selectedRegion.latest_tick}</dd>
       </div>
+      {#if !terrainCache.has(selectedRegion.region_id)}
+        <div>
+          <dt>Terrain</dt>
+          <dd class={terrainFailed.has(selectedRegion.region_id) ? 'state-error' : ''}>
+            {terrainFailed.has(selectedRegion.region_id) ? 'Failed to load, retrying…' : 'Loading…'}
+          </dd>
+        </div>
+      {/if}
     </dl>
   {/if}
 </section>
