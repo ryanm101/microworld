@@ -17,16 +17,30 @@
     selectedIndividualId: number | null;
   } = $props();
 
-  let regionIdInput = $state('1');
-  let tickInput = $state('0');
+  // Seeded from the App-level bound state, not hardcoded literals —
+  // this component is unmounted/remounted every time the Live/Historic
+  // tab switches (see App.svelte), and a hardcoded '1'/'0' here used to
+  // silently snap the selection back to region 1's latest tick on every
+  // return to this tab, discarding whatever the user had picked.
+  let regionIdInput = $state(activeRegionId ?? '1');
+  let tickInput = $state(activeTick ?? '0');
   let result = $state<ApiResult<ReplaySnapshot>>({ status: 'empty' });
+
+  /** Reloads a snapshot without touching `selectedIndividualId` — used
+   * when restoring an existing selection (e.g. remounting after a tab
+   * switch), where the individual the user had selected should survive
+   * a plain data refresh. `loadSnapshotFor` below is for an actual new
+   * region/tick choice, where resetting the selection is correct. */
+  async function fetchSnapshotFor(regionId: string, tick: string) {
+    result = { status: 'loading' };
+    result = await fetchReplaySnapshot(apiBase, worldId, regionId, tick);
+  }
 
   async function loadSnapshotFor(regionId: string, tick: string) {
     activeRegionId = regionId;
     activeTick = tick;
     selectedIndividualId = null;
-    result = { status: 'loading' };
-    result = await fetchReplaySnapshot(apiBase, worldId, regionId, tick);
+    await fetchSnapshotFor(regionId, tick);
   }
 
   async function loadSnapshot(event: SubmitEvent) {
@@ -56,7 +70,15 @@
   }
 
   onMount(() => {
-    loadLatest();
+    if (activeRegionId !== null && activeTick !== null) {
+      // Restoring an existing selection (this component just
+      // remounted after a tab switch, not a genuinely fresh session) —
+      // reload exactly what was already selected instead of resetting
+      // to region 1's latest tick.
+      fetchSnapshotFor(activeRegionId, activeTick);
+    } else {
+      loadLatest();
+    }
   });
 </script>
 

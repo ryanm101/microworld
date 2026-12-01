@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import { fetchClockHistory, fetchWorldStatus } from './lib/api';
   import type { ApiResult, ClockHistoryEntry, WorldStatus } from './lib/types';
   import StatusPanel from './components/StatusPanel.svelte';
@@ -55,13 +54,20 @@
     }
   }
 
-  onMount(() => {
+  // Tied to `activeTab` via `$effect` rather than a single `onMount`
+  // interval gated by an `if` inside the callback: that older shape
+  // left the interval running forever regardless of tab (the `if` was
+  // just a no-op skip), so "Historic stops Live's polling" wasn't
+  // actually true — it was one guard away from silently reintroducing
+  // background polling. Re-running this effect on every `activeTab`
+  // change means its cleanup genuinely clears the old interval before
+  // deciding whether to start a new one.
+  $effect(() => {
+    if (activeTab !== 'live') {
+      return;
+    }
     refresh();
-    const interval = setInterval(() => {
-      if (activeTab === 'live') {
-        refresh();
-      }
-    }, 2000);
+    const interval = setInterval(refresh, 2000);
     return () => clearInterval(interval);
   });
 </script>
