@@ -1241,25 +1241,27 @@ fn write_replay_snapshot(
 /// since its tick numbers start back at 0 while a previous run's much
 /// higher tick numbers are still sitting in the same directory.
 fn prune_old_snapshots(dir: &std::path::Path, keep: usize) -> std::io::Result<()> {
-    let mut snapshots: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)?
+    let mut snapshots: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            // Validates the well-formed-tick-filename shape (and rejects
-            // malformed ones, same as before) without using the parsed
-            // value itself — see the doc comment above for why tick
-            // number is the wrong recency signal.
-            name.strip_prefix("tick-")?
-                .strip_suffix(".bin")?
-                .parse::<u64>()
-                .ok()?;
+            let tick: u64 = name.strip_prefix("tick-")?.strip_suffix(".bin")?.parse().ok()?;
             let modified = e.metadata().ok()?.modified().ok()?;
-            Some((modified, e.path()))
+            Some((modified, tick, e.path()))
         })
         .collect();
-    snapshots.sort_by_key(|(modified, _)| *modified);
+    // Sorted by (mtime, tick number): mtime is the real recency signal
+    // (see the doc comment above); tick number is only a deterministic
+    // tie-break for the rare case two writes land within the same
+    // mtime granularity window. Without it, ties fell back to
+    // `read_dir`'s OS-defined enumeration order (not write order),
+    // which could disagree with `observatory-api::latest_snapshot_tick`
+    // reading the same directory — an adversarial review caught this:
+    // the original tests needed an artificial sleep between writes
+    // specifically to avoid ever hitting that tie.
+    snapshots.sort_by_key(|(modified, tick, _)| (*modified, *tick));
     if snapshots.len() > keep {
-        for (_, path) in &snapshots[..snapshots.len() - keep] {
+        for (_, _, path) in &snapshots[..snapshots.len() - keep] {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -1839,6 +1841,41 @@ mod tests {
             !dir.path().join("tick-999999.bin").exists(),
             "the genuinely older stale-run snapshot should be the one pruned"
         );
+    }
+
+    #[test]
+    fn prune_old_snapshots_breaks_an_exact_mtime_tie_by_tick_number_not_read_dir_order() {
+        // Reproduces a real gap an adversarial review found: without a
+        // deterministic secondary key, two files sharing an mtime fall
+        // back to `read_dir`'s OS-defined enumeration order, not write
+        // order — this function and
+        // `observatory-api::latest_snapshot_tick` reading the same
+        // directory could then disagree about which file is "latest."
+        // Forces an exact tie via `set_modified` rather than hoping a
+        // tight write loop produces one, so this test is deterministic
+        // regardless of the underlying filesystem's real timestamp
+        // granularity.
+        let dir = tempfile::tempdir().unwrap();
+        let low_path = dir.path().join("tick-10.bin");
+        let high_path = dir.path().join("tick-20.bin");
+        std::fs::write(&low_path, b"x").unwrap();
+        std::fs::write(&high_path, b"x").unwrap();
+        let tied_time = std::fs::metadata(&low_path).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&high_path)
+            .unwrap()
+            .set_modified(tied_time)
+            .unwrap();
+
+        prune_old_snapshots(dir.path(), 1).unwrap();
+
+        assert!(
+            dir.path().join("tick-20.bin").exists(),
+            "on an exact mtime tie, the higher tick number must be kept as the deterministic \
+             tie-break, not whichever read_dir happened to enumerate second"
+        );
+        assert!(!dir.path().join("tick-10.bin").exists());
     }
 
     #[test]

@@ -256,7 +256,17 @@ fn latest_snapshot_tick(
             let modified = e.metadata().ok()?.modified().ok()?;
             Some((modified, tick))
         })
-        .max_by_key(|(modified, _)| *modified)
+        // Secondary tie-break by tick number: two writes landing within
+        // the same mtime granularity window would otherwise fall back
+        // to `read_dir`'s OS-defined enumeration order (not write
+        // order — e.g. ext4 commonly orders by a filename hash), which
+        // can disagree between this function and
+        // `region-node::prune_old_snapshots` reading the same
+        // directory. Tick numbers are monotonic within a single run, so
+        // this is a safe, deterministic secondary signal, not a
+        // regression back to "pick by tick number" (that only decides
+        // ties genuine mtime ordering couldn't).
+        .max_by_key(|(modified, tick)| (*modified, *tick))
         .map(|(_, tick)| tick)
 }
 
@@ -663,6 +673,40 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         std::fs::write(region_dir.join("tick-0.bin"), b"fresh run").unwrap();
         assert_eq!(latest_snapshot_tick(dir.path(), 1, 2), Some(0));
+    }
+
+    #[test]
+    fn latest_snapshot_tick_breaks_an_exact_mtime_tie_by_tick_number_not_read_dir_order() {
+        // Reproduces a real gap an adversarial review found: without a
+        // deterministic secondary key, two files sharing an mtime (easy
+        // on filesystems/writers with coarser-than-expected timestamp
+        // resolution) fall back to `read_dir`'s OS-defined enumeration
+        // order, not write order — this function and
+        // `region-node::prune_old_snapshots` reading the same directory
+        // could then disagree about which file is "latest." Forces an
+        // exact tie via `set_modified` rather than hoping a tight write
+        // loop produces one, so this test is deterministic regardless
+        // of the underlying filesystem's real timestamp granularity.
+        let dir = tempfile::tempdir().unwrap();
+        let region_dir = dir.path().join("world-1").join("region-2");
+        std::fs::create_dir_all(&region_dir).unwrap();
+        let low_path = region_dir.join("tick-10.bin");
+        let high_path = region_dir.join("tick-20.bin");
+        std::fs::write(&low_path, b"x").unwrap();
+        std::fs::write(&high_path, b"x").unwrap();
+        let tied_time = std::fs::metadata(&low_path).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&high_path)
+            .unwrap()
+            .set_modified(tied_time)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&low_path).unwrap().modified().unwrap(),
+            std::fs::metadata(&high_path).unwrap().modified().unwrap(),
+            "precondition: both files must have the exact same mtime for this test to mean anything"
+        );
+        assert_eq!(latest_snapshot_tick(dir.path(), 1, 2), Some(20));
     }
 
     #[test]
