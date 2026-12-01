@@ -80,20 +80,26 @@ pub const DEFAULT_SEED_BASE: u64 = 100;
 const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
 
-/// How many tiles away a forager can sense a food patch. Matches
-/// `cognitive_evolution_experiment.rs`'s value — real hunter-gatherer
-/// foraging (SPEC-survival-learning.md §14.2/§17): food is perceived
-/// by relative direction/distance/abundance, never a region-wide
-/// semantic quantity, and is only reachable by actually moving to it.
-const FOOD_SENSING_RANGE: u32 = 12;
+/// How many tiles away a forager can sense a food patch — real
+/// hunter-gatherer foraging (SPEC-survival-learning.md §14.2/§17): food
+/// is perceived by relative direction/distance/abundance, never a
+/// region-wide semantic quantity, and is only reachable by actually
+/// moving to it. Defined once here and reused by every `*_experiment`
+/// module: this is a shared *sensing capability*, not a per-experiment
+/// calibration knob (unlike e.g. `cognitive_evolution_experiment`'s own
+/// `FOOD_CAPACITY`/`FOOD_REGEN_RATE`, which genuinely are tuned per
+/// experiment) — every prior copy of this constant across the crate's
+/// experiment modules used this same value.
+pub(crate) const FOOD_SENSING_RANGE: u32 = 12;
 
 /// How much energy one unit of consumed food restores, in addition to
 /// the equivalent hunger reduction — the previously-missing
 /// energy-restoration mechanic (see
 /// `docs/experiments/learning-signal-diagnosis.md`).
-/// Matches `cognitive_evolution_experiment.rs`'s value for consistency
-/// across this crate's experiments.
-const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
+/// Defined once here and reused by every `*_experiment` module for the
+/// same reason as [`FOOD_SENSING_RANGE`]: a shared physical constant,
+/// not an independently-tuned one.
+pub(crate) const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrainKind {
@@ -310,7 +316,14 @@ fn apply_tick_biology(
     consumed
 }
 
-fn splitmix64(state: &mut u64) -> u64 {
+/// A fast, deterministic 64-bit mixer used by every experiment's birth
+/// seeding (deriving a newborn's brain-init seed from the world seed
+/// plus the newborn's id) — not cryptographic, just needs to scatter
+/// adjacent inputs well. Defined once here and reused by every
+/// `*_experiment` module (rather than redefined per module) because
+/// it's an identical, parameterless algorithm with no per-experiment
+/// variation to justify separate copies.
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

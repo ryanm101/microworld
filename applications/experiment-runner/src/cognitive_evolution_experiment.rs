@@ -27,6 +27,7 @@
 //! scoped to the scientific comparison (C8.1); fixing the checkpoint
 //! schema is a separate, identified follow-up.
 
+use crate::{splitmix64, ENERGY_RESTORED_PER_UNIT_FOOD, FOOD_SENSING_RANGE};
 use biology::{
     apply_cognitive_energy_cost, apply_metabolic_consequences, calculate_reward, generate_founders,
     BiologicalDelta, BiologicalState, CognitiveEnergyCostConfig, MetabolicConfig, RewardWeights,
@@ -290,24 +291,6 @@ struct Individual {
 
 const FIRST_NEWBORN_ID: u64 = 20_000_000;
 
-fn first_passable_tile(region: &RegionMap) -> LocalPosition {
-    for y in 0..REGION_SIZE {
-        for x in 0..REGION_SIZE {
-            if region.tile_at(x, y).terrain.is_passable() {
-                return LocalPosition { x, y };
-            }
-        }
-    }
-    panic!("a generated region must contain at least one passable tile");
-}
-
-/// How many tiles away a forager can sense a food patch — real
-/// hunter-gatherer foraging (SPEC-survival-learning.md §14.2/§17): food
-/// is perceived by relative direction/distance/abundance, never a
-/// region-wide semantic quantity, and is only reachable by actually
-/// moving to it.
-const FOOD_SENSING_RANGE: u32 = 12;
-
 /// Smell is shorter-range than sight: only a signal within this
 /// fraction of `FOOD_SENSING_RANGE` is close enough to register in the
 /// smell channel too, even though the same single grid query serves
@@ -340,14 +323,6 @@ fn sense(biology: &BiologicalState, forage_signal: Option<ForageSignal>) -> Obse
         [0.0; senses::TACTILE_LEN],
         smell,
     )
-}
-
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 /// Calibration finding, worth recording plainly: food/hunger were
@@ -385,13 +360,6 @@ const FOOD_CAPACITY: f32 = 20.0;
 const FOOD_REGEN_RATE: f32 = 0.15;
 const HUNGER_PER_TICK: f32 = 0.0015;
 const ENERGY_PER_TICK: f32 = 0.00005;
-/// Energy restored per unit of food actually consumed — the real
-/// restoration side of the energy budget, previously missing entirely
-/// (energy only ever drained). Calibrated so one successful forage
-/// (consuming up to 0.3 food) restores far more energy than many ticks
-/// of passive drain cost, making finding-and-reaching food a genuine,
-/// worthwhile behavior to learn rather than a rounding error.
-const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
 
 /// `BrainGenomeBounds::default()`'s `max_memory_capacity` (1,000,000)
 /// and `TabularConfig::default()`'s `max_q_table_entries` (50,000) are
