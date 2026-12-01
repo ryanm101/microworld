@@ -137,20 +137,7 @@ impl AssociativeMemory {
     }
 
     fn evict_weakest(&mut self) {
-        let idx = self
-            .entries
-            .iter()
-            .enumerate()
-            .min_by(|(i1, e1), (i2, e2)| {
-                e1.strength
-                    .partial_cmp(&e2.strength)
-                    .expect("strength is never NaN")
-                    .then(e1.last_used_tick.cmp(&e2.last_used_tick))
-                    .then(i1.cmp(i2))
-            })
-            .map(|(idx, _)| idx)
-            .expect("entries is non-empty when evicting");
-        self.entries.remove(idx);
+        crate::evict_weakest(&mut self.entries, |e| (e.strength, e.last_used_tick));
     }
 
     /// Applies one tick of decay to every held association's strength.

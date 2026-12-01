@@ -85,20 +85,7 @@ impl SpatialMemory {
     }
 
     fn evict_weakest(&mut self) {
-        let idx = self
-            .entries
-            .iter()
-            .enumerate()
-            .min_by(|(i1, e1), (i2, e2)| {
-                e1.salience
-                    .partial_cmp(&e2.salience)
-                    .expect("salience is never NaN")
-                    .then(e1.last_visited_tick.cmp(&e2.last_visited_tick))
-                    .then(i1.cmp(i2))
-            })
-            .map(|(idx, _)| idx)
-            .expect("entries is non-empty when evicting");
-        self.entries.remove(idx);
+        crate::evict_weakest(&mut self.entries, |e| (e.salience, e.last_visited_tick));
     }
 
     pub fn decay(&mut self) {

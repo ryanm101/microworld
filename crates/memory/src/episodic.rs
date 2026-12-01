@@ -83,20 +83,7 @@ impl EpisodicMemory {
     }
 
     fn evict_weakest(&mut self) {
-        let idx = self
-            .entries
-            .iter()
-            .enumerate()
-            .min_by(|(i1, e1), (i2, e2)| {
-                e1.emotional_salience
-                    .partial_cmp(&e2.emotional_salience)
-                    .expect("emotional_salience is never NaN")
-                    .then(e1.tick.cmp(&e2.tick))
-                    .then(i1.cmp(i2))
-            })
-            .map(|(idx, _)| idx)
-            .expect("entries is non-empty when evicting");
-        self.entries.remove(idx);
+        crate::evict_weakest(&mut self.entries, |e| (e.emotional_salience, e.tick));
     }
 
     /// All remembered episodes — bounded by `capacity`, never a full
