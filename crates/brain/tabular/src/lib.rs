@@ -31,19 +31,23 @@ pub struct TabularConfig {
     /// inserting a new one evicts whichever entry was least recently
     /// written to.
     ///
-    /// Default is 2,000, not a round "desktop-scale" number like
-    /// 50,000: each entry is stored in *two* maps (`q_values` and
-    /// `last_written_at`), so 50,000 entries has a worst-case footprint
-    /// of ~7.8 MiB for *one individual's* Q-table alone — enough on its
-    /// own to exceed the ESP32-S3's entire 8 MiB of PSRAM before
-    /// accounting for anything else (geography, ecology, other
-    /// individuals, network buffers, the consensus log). 2,000 keeps
-    /// the worst case under ~310 KiB per individual. Real runs in this
-    /// project have visited at most a few thousand unique states per
-    /// individual's lifetime (see `docs/experiments/learning-signal-diagnosis.md`),
-    /// so this is a safety ceiling, not an expected operating point —
-    /// raise it if a specific experiment needs more and has the RAM
-    /// budget to spare.
+    /// Default is 500, sized against the *population*, not just one
+    /// individual: each entry lives in three structures now (`q_values`,
+    /// `last_written_at`, and `write_order`, the `BTreeSet` added for
+    /// O(log n) eviction), and region-node's `FOUNDERS_PER_REGION` is
+    /// 20 — at the old default of 2,000, 20 founders' worth of
+    /// Q-tables alone came to ~8.5 MiB on the ESP32-S3's real 32-bit
+    /// target, *more than the entire 8 MiB PSRAM budget* before
+    /// geography, the consensus log, or network buffers. 500 keeps 20
+    /// founders' worth under ~2.2 MiB total, leaving real headroom (not
+    /// just "doesn't immediately crash") for everything else sharing
+    /// PSRAM and for population growth once reproduction is wired into
+    /// region-node's live loop. See
+    /// `docs/hardware/flash-and-memory-budget.md` for the full
+    /// calculation and
+    /// `founder_population_worst_case_fits_the_esp32_s3_psram_budget`
+    /// for the test that pins this bound — raise this only after
+    /// re-running that math, not by feel.
     pub max_q_table_entries: usize,
 }
 
@@ -54,7 +58,7 @@ impl Default for TabularConfig {
             discount_factor: 0.9,
             exploration_rate: 0.1,
             buckets_per_dimension: 5,
-            max_q_table_entries: 2_000,
+            max_q_table_entries: 500,
         }
     }
 }
@@ -632,32 +636,26 @@ mod tests {
     /// The test the single-individual budget above can't catch:
     /// per-individual footprint times *population* against the real
     /// ESP32-S3-N16R8's 8 MiB of PSRAM. A single individual fitting in
-    /// under 1 MiB says nothing about whether a whole region's founders
-    /// fit -- and at this crate's current defaults, on the real 32-bit
-    /// target, they do not: 20 founders (region-node's
-    /// `FOUNDERS_PER_REGION`) at 2,000 Q-table entries each come to
-    /// ~8.5 MiB for Q-tables alone, before geography, the consensus
+    /// under 1 MiB said nothing about whether a whole region's founders
+    /// fit — at the old default of 2,000 entries, on the real 32-bit
+    /// target, they didn't: 20 founders (region-node's
+    /// `FOUNDERS_PER_REGION`) came to ~8.5 MiB for Q-tables alone, more
+    /// than the entire PSRAM budget before geography, the consensus
     /// log, network buffers, or any population growth from reproduction
     /// (not yet wired into region-node's live loop, but planned).
     ///
-    /// This intentionally fails today rather than silently passing --
-    /// the max_q_table_entries/FOUNDERS_PER_REGION combination needs an
-    /// explicit decision (lower the per-individual cap, cap population,
-    /// or both) before real ESP32 hardware is in the loop, not a
-    /// surprise out-of-memory crash on first boot. See
+    /// Resolved by lowering `max_q_table_entries` to 500 (see its doc
+    /// comment). This asserts real headroom, not just "technically
+    /// fits": the whole founder population's Q-tables must stay under
+    /// half of PSRAM, leaving the other half for everything else
+    /// sharing it and for future population growth. See
     /// `docs/hardware/flash-and-memory-budget.md`.
     #[test]
-    #[ignore = "intentionally red: documents a real, currently-unresolved \
-                capacity problem (population x Q-table cap exceeds the \
-                ESP32-S3's 8 MiB PSRAM) pending a product decision on \
-                max_q_table_entries vs. FOUNDERS_PER_REGION -- see \
-                docs/hardware/flash-and-memory-budget.md. Un-ignore once \
-                that decision lands and the numbers below are updated to \
-                match."]
-    fn founder_population_worst_case_fits_the_esp32_s3_psram_budget() {
+    fn founder_population_worst_case_fits_the_esp32_s3_psram_budget_with_headroom() {
         const FOUNDERS_PER_REGION: usize = 20; // region-node's own constant; kept in sync manually, there's no shared crate to import it from here
         const ESP32_S3_PSRAM_BYTES: usize = 8 * 1024 * 1024;
         const USIZE_BYTES_ON_ESP32: usize = 4; // Xtensa is a 32-bit target
+        const HEADROOM_BUDGET_BYTES: usize = ESP32_S3_PSRAM_BYTES / 2;
 
         let per_individual = worst_case_q_table_bytes(
             TabularConfig::default().max_q_table_entries,
@@ -666,14 +664,16 @@ mod tests {
         let population_total = per_individual * FOUNDERS_PER_REGION;
 
         assert!(
-            population_total < ESP32_S3_PSRAM_BYTES,
+            population_total < HEADROOM_BUDGET_BYTES,
             "{FOUNDERS_PER_REGION} founders x {} Q-table entries each = {:.2} MiB of \
-             worst-case Q-table memory alone, which does not fit in the ESP32-S3's \
-             {} MiB of PSRAM (let alone leave room for geography/consensus \
-             log/network buffers or future population growth) -- lower \
-             max_q_table_entries, lower founder/population count, or both",
+             worst-case Q-table memory -- must stay under {:.0} MiB (half of the \
+             ESP32-S3's {} MiB PSRAM) to leave real headroom for geography/consensus \
+             log/network buffers/population growth, not just barely avoid an \
+             immediate crash -- lower max_q_table_entries, lower founder/population \
+             count, or both",
             TabularConfig::default().max_q_table_entries,
             population_total as f64 / (1024.0 * 1024.0),
+            HEADROOM_BUDGET_BYTES as f64 / (1024.0 * 1024.0),
             ESP32_S3_PSRAM_BYTES / (1024 * 1024),
         );
     }

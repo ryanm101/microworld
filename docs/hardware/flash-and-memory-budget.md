@@ -95,43 +95,38 @@ runtime and stacks, not simulation state). The existing test
 only checks that **one individual's** Q-table stays under 1 MiB — it
 was never extended to check what happens at real population size.
 
-Doing that math (see the new
-`founder_population_worst_case_fits_the_esp32_s3_psram_budget` test,
-currently failing on purpose):
+Doing that math at the old default (`max_q_table_entries: 2_000`,
+three structures per entry now, not two — `q_values`,
+`last_written_at`, and `write_order`, the `BTreeSet` added this
+session for O(log n) eviction): one individual's Q-table, worst case,
+on the ESP32's real 32-bit `usize`, was **~437 KiB** — ×
+`region-node`'s `FOUNDERS_PER_REGION = 20` founders came to **~8.5 MiB**,
+**more than the entire 8 MiB PSRAM budget, from Q-tables alone**,
+before geography data, the in-memory Raft log, network buffers, the
+ESP-IDF/Rust runtime, or any population growth from reproduction (not
+yet wired into region-node's live loop, but planned — see `tasks/`).
 
-- One individual's Q-table at the current default cap
-  (`max_q_table_entries: 2_000`), worst case, on the ESP32's real
-  32-bit `usize`: **~437 KiB** (three structures hold one entry each per
-  (state, action) pair now, not two — `q_values`, `last_written_at`,
-  and `write_order`, the `BTreeSet` added this session for O(log n)
-  eviction; the old test's comment and formula predate that and were
-  updated alongside this doc).
-- `region-node`'s `FOUNDERS_PER_REGION = 20` × that footprint: **~8.5 MiB**
-  — **more than the entire 8 MiB PSRAM budget, from Q-tables alone**,
-  before geography data, the in-memory Raft log, network buffers, the
-  ESP-IDF/Rust runtime, or any population growth from reproduction
-  (not yet wired into region-node's live loop, but planned — see
-  `tasks/`).
+**Resolved:** lowered `max_q_table_entries` to **500** (see its doc
+comment in `crates/brain/tabular/src/lib.rs`). 20 founders' worth of
+Q-tables now comes to ~2.1 MiB — under half of PSRAM, by design, so
+there's real headroom left for geography/consensus log/network
+buffers and for population growth, not just enough to avoid an
+immediate crash. Pinned by
+`founder_population_worst_case_fits_the_esp32_s3_psram_budget_with_headroom`,
+which asserts the population total stays under half of PSRAM, not just
+under all of it.
 
-This is not a future risk. It's the **current** configuration, and it
-doesn't fit. Something has to give before this runs on real hardware:
+This was a learning-capacity/population trade-off, not a pure
+engineering call, and it was made explicitly rather than picked by
+feel — raising `max_q_table_entries` back up (e.g. for a Linux-only
+experiment that doesn't need to fit on real hardware) is fine, but
+should re-run this same math first, not assume the old 2,000 was safe.
 
-- Lower `max_q_table_entries` (less learned state per individual, more
-  population headroom), and/or
-- Lower the per-region founder count for embedded deployments
-  specifically (region-node already takes `FOUNDERS_PER_REGION` as a
-  compile-time constant, not a CLI flag — would need to become
-  configurable if ESP32 is meant to run a smaller population than the
-  Linux dev cluster), and/or
-- Accept that the ESP32 build runs a deliberately smaller simulation
-  than the Linux cluster and document that explicitly, rather than
-  assuming parity.
-
-This is a product/scientific trade-off (how much per-individual learning
-capacity vs. how many individuals), not a pure engineering call — left
-for an explicit decision rather than silently picked here. Whichever
-way it's resolved, update both the test's asserted numbers and this
-document in the same change, so they can't drift apart again.
+**Open follow-up, not yet done:** experiment-runner's scientific
+comparisons (`docs/experiments/*.md`) were generated against the old
+2,000-entry default. Whether lowering it to 500 changes any of their
+conclusions hasn't been checked — the reports may need regenerating.
+Flagged here rather than silently assumed either way.
 
 ## Summary of what changed this session vs. what's still a decision
 
@@ -142,4 +137,5 @@ document in the same change, so they can't drift apart again.
 | Every-write fsync cost on flash-backed storage | Mitigation shipped (`FsyncPolicy`), not yet tuned to a real card's numbers (blocked on HW3.4) |
 | Crash-safety of batched fsync | Fixed (truncated-trailing-record tolerance) |
 | Replay snapshots writing to embedded storage by default | Already safe (opt-in, `None` by default) — just don't turn it on for real boards |
-| Population × Q-table exceeding the 8 MiB PSRAM budget | **Open — needs an explicit decision**, see `founder_population_worst_case_fits_the_esp32_s3_psram_budget` |
+| Population × Q-table exceeding the 8 MiB PSRAM budget | Fixed (`max_q_table_entries` 2,000 → 500; 20 founders now ~2.1 MiB, under half of PSRAM) |
+| Experiment reports generated against the old 2,000-entry default | **Open** — not yet checked whether `docs/experiments/*.md` need regenerating |
