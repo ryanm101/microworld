@@ -75,7 +75,9 @@ pub fn convert_brain(
     // different architecture and discarding its weights — a corrupt
     // snapshot is a real problem worth surfacing, not something to
     // silently ignore just because we weren't going to use its payload.
-    restore_same_architecture(current, seed)?;
+    // This also doubles as the restored brain for the same-architecture
+    // case below, so it's decoded only once.
+    let restored = restore_same_architecture(current, seed)?;
 
     let record = BrainConversionRecord {
         from_architecture: current.architecture,
@@ -84,7 +86,7 @@ pub fn convert_brain(
     };
 
     let brain = if current.architecture == target {
-        restore_same_architecture(current, seed)?
+        restored
     } else {
         fresh_architecture(target, seed)
     };

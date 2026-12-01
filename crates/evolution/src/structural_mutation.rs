@@ -50,6 +50,14 @@ fn clamp(value: f32, min: f32, max: f32) -> f32 {
     value.max(min).min(max)
 }
 
+/// Perturbs `current` by a random amount within `+-magnitude` and
+/// clamps the result into `bound`. Shared by every scalar
+/// hyperparameter in [`mutate_hyperparameters`] so the perturb-then-clamp
+/// logic isn't repeated once per field.
+fn perturb(rng: &mut Xorshift64Rng, current: f32, magnitude: f32, bound: (f32, f32)) -> f32 {
+    clamp(current + next_in_range(rng, -magnitude, magnitude), bound.0, bound.1)
+}
+
 /// Adds one neuron gene with a fresh id (one past the current
 /// maximum, or `0` if the genome has none yet) and a random bias
 /// within `config.neuron_bias_range`.
@@ -158,26 +166,10 @@ pub fn mutate_hyperparameters(
     let m = config.hyperparameter_perturbation_magnitude;
     let mut mutated = genome.clone();
 
-    mutated.learning_rate = clamp(
-        mutated.learning_rate + next_in_range(rng, -m, m),
-        bounds.learning_rate.0,
-        bounds.learning_rate.1,
-    );
-    mutated.discount_factor = clamp(
-        mutated.discount_factor + next_in_range(rng, -m, m),
-        bounds.discount_factor.0,
-        bounds.discount_factor.1,
-    );
-    mutated.exploration_rate = clamp(
-        mutated.exploration_rate + next_in_range(rng, -m, m),
-        bounds.exploration_rate.0,
-        bounds.exploration_rate.1,
-    );
-    mutated.plasticity = clamp(
-        mutated.plasticity + next_in_range(rng, -m, m),
-        bounds.plasticity.0,
-        bounds.plasticity.1,
-    );
+    mutated.learning_rate = perturb(rng, mutated.learning_rate, m, bounds.learning_rate);
+    mutated.discount_factor = perturb(rng, mutated.discount_factor, m, bounds.discount_factor);
+    mutated.exploration_rate = perturb(rng, mutated.exploration_rate, m, bounds.exploration_rate);
+    mutated.plasticity = perturb(rng, mutated.plasticity, m, bounds.plasticity);
 
     let capacity_delta =
         (mutated.memory_capacity as f32 * config.memory_capacity_perturbation_fraction) as i64;
