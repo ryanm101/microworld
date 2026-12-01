@@ -38,27 +38,35 @@ use std::collections::HashMap;
 /// (6 regions, same as the 6-container infrastructure layout).
 pub const DEFAULT_REGION_COUNT: u64 = 6;
 pub const DEFAULT_FOUNDERS_PER_REGION: u32 = 20;
-/// Calibrated, not copied from B5.2's scale. Re-calibrated 2026-11-30
-/// after `biology::MetabolicConfig` changed from a flat-linear-then-
-/// binary-threshold starvation/exhaustion model to a continuous,
-/// accelerating curve (see `docs/mechanics/biology.md`) — the old
-/// curve made death take *longer* at this same tick count, so the
-/// previous value (1,000) went fully stale: it produced a 100%/100%
-/// ceiling (zero deaths either condition) rather than a real
-/// comparison. A fresh sweep (see `calibration_sweep_find_a_
-/// non_saturated_tick_window`, `#[ignore]`d — re-run it by hand after
-/// any future change to the drift rate or the metabolic curve) found a
-/// sharp transition, not a wide plateau: ~1,200 ticks is still a
-/// ceiling, ~1,800+ is a floor, with only a few-hundred-tick window
-/// between them. 1,400 lands inside it with real separation and
-/// variance in both conditions (random mean 50.0%, range 39-65%;
-/// tabular mean 30.7%, range 13-57%, 5 seeds each) — not pinned to
-/// either edge. This is still NOT long enough for any pregnancy to
-/// reach `FertilityConfig::default().gestation_ticks` (2,000) —
-/// reproductive success is expected to read 0 for both brains at this
-/// tick count; that's an honest limitation of this window, reported as
-/// such, not hidden.
-pub const DEFAULT_TICKS: u32 = 1_400;
+/// Calibrated, not copied from B5.2's scale. Re-calibrated 2026-12-01
+/// after `ecology::ForagingConfig::placement_probability`'s default
+/// changed 0.08 -> 0.35 (the live deployed cluster was found to starve
+/// every region to total extinction at 0.08 — see
+/// `docs/mechanics/ecology.md`) and the gathering/hunting energy split
+/// was wired in everywhere: both changes delay and soften the die-off
+/// curve, so the *previous* value (1,400) went fully stale in the
+/// other direction from the 2026-11-30 recalibration below — it now
+/// produced a ~98%/~99% ceiling (both conditions nearly always
+/// surviving) instead of a real comparison. A fresh sweep (see
+/// `calibration_sweep_find_a_non_saturated_tick_window`, `#[ignore]`d —
+/// re-run it by hand after any future change to the food economy or
+/// the metabolic curve) found the same shape as before, just shifted
+/// later and asymmetric: at 1,800 both conditions are still high
+/// (random 81.3%, tabular 75.5%); by 2,200 random has collapsed toward
+/// a floor (20.5%, heading to ~1% by 2,600) while tabular stays stable
+/// (57.7%, barely moving by 2,600) — a genuinely interesting finding
+/// in its own right (learned foraging behavior appears to matter a
+/// great deal at longer horizons), but not what *this* calibration is
+/// for. 2,000 is the point where both conditions still show real,
+/// mid-range variance (random mean 47.8%, range 41.7-55.8%; tabular
+/// mean 63.5%, range 40.0-81.7%, 5 seeds each) — not pinned to either
+/// edge, same philosophy as the previous calibration. This happens to
+/// land exactly at `FertilityConfig::default().gestation_ticks`
+/// (2,000), which isn't quite enough for any pregnancy conceived after
+/// tick 0 to complete — reproductive success is still expected to read
+/// 0 for both brains at this tick count; that's an honest limitation
+/// of this window, reported as such, not hidden.
+pub const DEFAULT_TICKS: u32 = 2_000;
 /// How many distinct world seeds to run per brain type by default.
 /// Five is deliberately modest — see `docs/experiments/
 /// survival-learning-comparison.md` for why this run doesn't claim
@@ -1536,7 +1544,7 @@ mod tests {
     #[test]
     #[ignore = "ad-hoc calibration sweep, not part of the regular suite"]
     fn calibration_sweep_find_a_non_saturated_tick_window() {
-        for ticks in [1_000u32, 1_200, 1_400, 1_600, 1_800, 2_000] {
+        for ticks in [1_400u32, 1_600, 1_800, 2_000, 2_200, 2_400, 2_600] {
             for kind in [BrainKind::Random, BrainKind::Tabular] {
                 let rates: Vec<f64> = (100..105)
                     .map(|seed| run_and_measure(seed, kind, ticks, 6, 20).survival_rate())

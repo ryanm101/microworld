@@ -407,11 +407,11 @@ fn write_report(
          secondary corroborating metrics: tabular SARSA's mean lifespan ({}) vs. random's \
          ({}){}. Full extinction (0 individuals left alive) occurred in {tabular_extinct}/{} \
          tabular-SARSA seeds, versus {random_extinct}/{} for random. Note `DEFAULT_TICKS` \
-         ({DEFAULT_TICKS}) is well under `FertilityConfig::default()`'s `gestation_ticks` \
-         (2,000), so reproductive success is expected to read ~0 for both brains here — that's \
-         a known, accepted limitation of this calibration, not a finding about reproduction \
-         itself; see `docs/mechanics/biology.md` for why this window was chosen over a longer \
-         one.",
+         ({DEFAULT_TICKS}) isn't enough for a pregnancy conceived after tick 0 to complete a \
+         full gestation (`FertilityConfig::default()`'s `gestation_ticks`, 2,000), so \
+         reproductive success is expected to read ~0 for both brains here — that's a known, \
+         accepted limitation of this calibration, not a finding about reproduction itself; see \
+         `docs/mechanics/biology.md` for why this window was chosen over a longer one.",
         fmt_lifespan_mean(&tabular.lifespan_ticks),
         fmt_lifespan_mean(&random.lifespan_ticks),
         lifespan_t
