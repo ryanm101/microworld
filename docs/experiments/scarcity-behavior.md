@@ -13,14 +13,14 @@ Master acceptance criterion: "resource depletion changes learned behaviour." Gen
 
 | Metric | Abundant | Scarce | Welch's t (scarce vs. abundant) |
 |---|---|---|---|
-| Survival rate | 0.8700 ± 0.2636 | 0.0100 ± 0.0224 | 7.27 |
-| Mean tiles moved/tick (search effort) | 0.1910 ± 0.0584 | 0.2217 ± 0.0345 | -1.01 |
-| Mean ticks to first successful Ingest | 178.0 ± 62.0 | 346.5 ± 30.4 | -4.80 |
+| Survival rate | 1.0000 ± 0.0000 | 1.0000 ± 0.0000 | N/A (insufficient variance/samples) |
+| Mean tiles moved/tick (search effort) | 0.2027 ± 0.0799 | 0.3147 ± 0.0546 | -2.59 |
+| Mean ticks to first successful Ingest | 212.3 ± 124.6 | 346.5 ± 30.4 | -2.25 |
 
 ## Verdict
 
-**Search strategy (movement rate): does not measurably differ** — Welch's t = -1.01. Tabular SARSA moves at essentially the same rate whether food is abundant or scarce — there is no evidence of an adaptive search strategy here; the reward model has no direct search-effort term (only biological-state deltas), so there is no explicit pressure to search *differently*.
+**Search strategy (movement rate): differs** — Welch's t = -2.59. Tabular SARSA's wandering rate itself changes under scarcity — a real adaptive search-strategy effect.
 
-**Outcomes (time-to-first-food, survival): differ sharply.** Time-to-first-food t = -4.80, survival t = 7.27. **Honest reading: scarcity changes what happens to individuals, but not how they search for food.** With the same unchanged search behaviour, scarcer food mechanically means longer to find it and more deaths before finding it — a consequence of the environment acting on a fixed strategy, not evidence the strategy itself adapted. This is a narrower, more precise claim than "scarcity changes learned behaviour" — the master criterion as originally framed is not satisfied by this result; only an outcome-level effect is.
+**Outcomes (time-to-first-food, survival): differ sharply.** Time-to-first-food t = -2.25, survival t = N/A. **Honest reading: both behaviour and outcome differ under scarcity** — a stronger result than outcome alone, consistent with the master criterion as framed.
 
 Only 5 seeds back this; treat any of the above as a hypothesis worth confirming with more, not a settled result.

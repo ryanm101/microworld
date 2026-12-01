@@ -13,24 +13,24 @@ Comparison for the master acceptance criterion "Technology" (previously unknown 
 
 | Brain | Early-window fraction | Late-window fraction | Welch's t (late vs. early) |
 |---|---|---|---|
-| Random (control) | 0.389 ± 0.287 (n=5) | 1.000 ± 0.000 (n=1) | N/A |
-| Tabular SARSA | N/A (zero measurable seeds) | 1.000 ± 0.000 (n=1) | N/A |
+| Random (control) | 0.389 ± 0.287 (n=5) | 0.787 ± 0.284 (n=4) | 2.08 |
+| Tabular SARSA | N/A (zero measurable seeds) | 1.000 ± 0.000 (n=2) | N/A |
 
 ## Per-seed results
 
 | Seed | Brain | Survival | Early sharp frac | Late sharp frac |
 |---|---|---|---|---|
-| 300 | random | 0.000 | 0.000 | N/A |
-| 301 | random | 0.188 | 0.333 | 1.000 |
-| 302 | random | 0.188 | 0.800 | N/A |
-| 303 | random | 0.062 | 0.455 | N/A |
-| 304 | random | 0.250 | 0.357 | N/A |
-| 300 | tabular-sarsa | 0.000 | N/A | N/A |
-| 301 | tabular-sarsa | 0.000 | N/A | N/A |
-| 302 | tabular-sarsa | 0.000 | N/A | 1.000 |
-| 303 | tabular-sarsa | 0.000 | N/A | N/A |
-| 304 | tabular-sarsa | 0.000 | N/A | N/A |
+| 300 | random | 1.000 | 0.000 | 0.400 |
+| 301 | random | 1.000 | 0.333 | 1.000 |
+| 302 | random | 1.000 | 0.800 | 0.750 |
+| 303 | random | 1.000 | 0.455 | 1.000 |
+| 304 | random | 1.000 | 0.357 | N/A |
+| 300 | tabular-sarsa | 1.000 | N/A | 1.000 |
+| 301 | tabular-sarsa | 1.000 | N/A | N/A |
+| 302 | tabular-sarsa | 1.000 | N/A | 1.000 |
+| 303 | tabular-sarsa | 1.000 | N/A | N/A |
+| 304 | tabular-sarsa | 1.000 | N/A | N/A |
 
 ## Verdict
 
-**Honest reading: no clear evidence of learned discovery at this scale.** Tabular SARSA's early-to-late shift (t = N/A) is not clearly distinguishable from random's own shift (t = N/A) — either both are flat (no discovery detected) or both show similar drift that isn't attributable to learning specifically. A null result on the discovery claim, reported as such. Plausible next steps, not individually ruled out by this run: more ticks for the Q-table to converge on the sharp-tool pattern, a stronger (less diluted) reward signal from `BASE_PROCESSING_COST`/`ProcessingEffortConfig`, or a smaller/denser tool-patch layout so the signal is easier to find within sensing range.
+**Honest reading: no clear evidence of learned discovery at this scale.** Tabular SARSA's early-to-late shift (t = N/A) is not clearly distinguishable from random's own shift (t = 2.08) — either both are flat (no discovery detected) or both show similar drift that isn't attributable to learning specifically. A null result on the discovery claim, reported as such. Plausible next steps, not individually ruled out by this run: more ticks for the Q-table to converge on the sharp-tool pattern, a stronger (less diluted) reward signal from `BASE_PROCESSING_COST`/`ProcessingEffortConfig`, or a smaller/denser tool-patch layout so the signal is easier to find within sensing range.

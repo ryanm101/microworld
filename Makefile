@@ -56,7 +56,7 @@ demo-containers:
 # experiment-compare SEED=<n>`: quick single-seed spot check printed
 # to stdout only, doesn't touch the report file.
 experiment-compare:
-	cargo run -p experiment-runner --release $(if $(SEED),-- --seed $(SEED))
+	cargo run -p experiment-runner --bin experiment-runner --release $(if $(SEED),-- --seed $(SEED))
 
 # C4.3 communication falsifiability comparison. `make
 # experiment-communication` (no SEED): full 5-seed on-vs-randomized
@@ -64,7 +64,7 @@ experiment-compare:
 # `make experiment-communication SEED=<n>`: quick single-seed spot
 # check printed to stdout only, doesn't touch the report file.
 experiment-communication:
-	cargo run -p experiment-runner --release -- --communication $(if $(SEED),--seed $(SEED))
+	cargo run -p experiment-runner --bin experiment-runner --release -- --communication $(if $(SEED),--seed $(SEED))
 
 # C8.1 cognitive-evolution comparison (natural evolution vs. fixed-
 # tabular control). `make experiment-cognitive-evolution` (no SEED):
@@ -73,7 +73,7 @@ experiment-communication:
 # experiment-cognitive-evolution SEED=<n>`: quick single-seed spot
 # check printed to stdout only, doesn't touch the report file.
 experiment-cognitive-evolution:
-	cargo run -p experiment-runner --release -- --cognitive-evolution $(if $(SEED),--seed $(SEED))
+	cargo run -p experiment-runner --bin experiment-runner --release -- --cognitive-evolution $(if $(SEED),--seed $(SEED))
 
 # Communication-influence: does perceiving a signal change a listener's
 # *next action*, not just its internal prediction (a stronger claim than
@@ -83,7 +83,7 @@ experiment-cognitive-evolution:
 # experiment-communication-influence SEED=<n>`: quick single-seed spot
 # check printed to stdout only, doesn't touch the report file.
 experiment-communication-influence:
-	cargo run -p experiment-runner --release -- --communication-influence $(if $(SEED),--seed $(SEED))
+	cargo run -p experiment-runner --bin experiment-runner --release -- --communication-influence $(if $(SEED),--seed $(SEED))
 
 # Scarcity: does resource depletion change learned *behaviour*, not
 # just survival outcome (master acceptance criterion). `make
@@ -92,7 +92,7 @@ experiment-communication-influence:
 # this experiment reports aggregate behavioural statistics, not a
 # per-seed spot check.
 experiment-scarcity:
-	cargo run -p experiment-runner --release -- --scarcity
+	cargo run -p experiment-runner --bin experiment-runner --release -- --scarcity
 
 # Culture: does a learned sound->outcome association persist in the
 # living population after every generation-0 founder dies (master
@@ -112,7 +112,7 @@ experiment-culture:
 # printed to stdout only, doesn't touch the report file. Standalone
 # binary (not a main.rs mode) — see src/bin/cooperation_experiment.rs.
 experiment-cooperation:
-	cargo run -p experiment-runner --bin cooperation-experiment --release -- $(if $(SEED),--seed $(SEED))
+	cargo run -p experiment-runner --bin cooperation_experiment --release -- $(if $(SEED),--seed $(SEED))
 
 # Technology-discovery acceptance-criterion experiment: does a learning
 # brain discover a measurable preference for sharp materials through
@@ -122,7 +122,7 @@ experiment-cooperation:
 # SEED=<n>`: quick single-seed spot check printed to stdout only.
 # Standalone binary — see src/bin/technology_experiment.rs.
 experiment-technology:
-	cargo run -p experiment-runner --bin technology-experiment --release -- $(if $(SEED),--seed $(SEED))
+	cargo run -p experiment-runner --bin technology_experiment --release -- $(if $(SEED),--seed $(SEED))
 
 # Web-observatory (SPEC-web-observatory.md) support infra, independent
 # of the simulation cluster (cluster-up/cluster-down above) — the

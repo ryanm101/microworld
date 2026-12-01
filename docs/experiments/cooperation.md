@@ -13,25 +13,25 @@ Comparison for the master acceptance criterion "Cooperation" (individuals discov
 
 | Metric | Disabled (control) | Enabled | Welch's t |
 |---|---|---|---|
-| Survival rate | 0.0625 ± 0.1083 | 0.0875 ± 0.0948 | 0.39 |
+| Survival rate | 1.0000 ± 0.0000 | 1.0000 ± 0.0000 | N/A |
 
 ## Per-seed results
 
 | Seed | Condition | Survival | Grasp events | Transfer events | Transfer total |
 |---|---|---|---|---|---|
-| 200 | disabled | 0.000 | 9 | 0 | 0.00 |
-| 201 | disabled | 0.000 | 6 | 0 | 0.00 |
-| 202 | disabled | 0.000 | 2 | 0 | 0.00 |
-| 203 | disabled | 0.062 | 7 | 0 | 0.00 |
-| 204 | disabled | 0.250 | 96 | 0 | 0.00 |
-| 200 | enabled | 0.062 | 9 | 7 | 2.10 |
-| 201 | enabled | 0.062 | 10 | 8 | 2.40 |
-| 202 | enabled | 0.000 | 2 | 0 | 0.00 |
-| 203 | enabled | 0.062 | 9 | 11 | 3.30 |
-| 204 | enabled | 0.250 | 68 | 43 | 12.90 |
+| 200 | disabled | 1.000 | 10 | 0 | 0.00 |
+| 201 | disabled | 1.000 | 7 | 0 | 0.00 |
+| 202 | disabled | 1.000 | 7 | 0 | 0.00 |
+| 203 | disabled | 1.000 | 28 | 0 | 0.00 |
+| 204 | disabled | 1.000 | 99 | 0 | 0.00 |
+| 200 | enabled | 1.000 | 13 | 23 | 6.90 |
+| 201 | enabled | 1.000 | 10 | 11 | 3.30 |
+| 202 | enabled | 1.000 | 7 | 10 | 3.00 |
+| 203 | enabled | 1.000 | 27 | 10 | 3.00 |
+| 204 | enabled | 1.000 | 68 | 43 | 12.90 |
 
 ## Verdict
 
-Across 5 seeds, the `enabled` condition recorded 69 real resource transfer events out of 98 total `Grasp`-gathered food events — cooperation (sharing gathered food with an adjacent individual) is mechanically occurring, not merely theoretically possible.
+Across 5 seeds, the `enabled` condition recorded 97 real resource transfer events out of 125 total `Grasp`-gathered food events — cooperation (sharing gathered food with an adjacent individual) is mechanically occurring, not merely theoretically possible.
 
-**Honest reading: no clear separation in survival rate between conditions (Welch's t = 0.39).** Resource transfer does occur mechanically when enabled (69 real events across 5 seeds), but at this population size and tick count it doesn't translate into a measurably different survival outcome. A genuine null result on the population-level claim, reported as such — not evidence that no individual transfer ever helped, just that no population-level effect was detected at this scale.
+**Honest reading: insufficient variance/samples to compute a Welch's t for this comparison.**
