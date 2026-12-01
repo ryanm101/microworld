@@ -122,11 +122,30 @@ feel — raising `max_q_table_entries` back up (e.g. for a Linux-only
 experiment that doesn't need to fit on real hardware) is fine, but
 should re-run this same math first, not assume the old 2,000 was safe.
 
-**Open follow-up, not yet done:** experiment-runner's scientific
-comparisons (`docs/experiments/*.md`) were generated against the old
-2,000-entry default. Whether lowering it to 500 changes any of their
-conclusions hasn't been checked — the reports may need regenerating.
-Flagged here rather than silently assumed either way.
+**Follow-up done:** `docs/experiments/*.md` were regenerated against
+the new 500-entry default. Two of seven came out unchanged (the cap
+change never mattered there); the rest changed, with the full
+before/after reasoning (including which changes are actually
+attributable to this default vs. an unrelated regeneration gap some of
+those files already had) in that commit's message, not repeated here.
+
+### `founders_per_region`/`max_q_table_entries` are runtime-configurable, not just compile-time constants
+
+Picking one global default can't be right for every deployment —
+a Linux-only experiment that doesn't need to fit on real hardware
+shouldn't be stuck at the ESP32-sized population, and a real embedded
+board might need an even tighter cap than 500 once real MicroSD/PSRAM
+numbers exist. `region-node` takes both as CLI flags
+(`--founders-per-region=`/`--max-q-table-entries=`, env var fallback
+`GENESIS_FOUNDERS_PER_REGION`/`GENESIS_MAX_Q_TABLE_ENTRIES`), defaulting
+to the 20/500 pair derived above if neither is set. On startup it
+prints the real worst-case memory consequence of whatever it was
+configured with (`PopulationConfig::log_memory_budget`) — informational,
+not a hard gate, since a Linux dev host's RAM budget has nothing to do
+with the ESP32-S3's 8 MiB ceiling and there's no single threshold this
+binary could enforce correctly for every target it runs on. Re-check
+this document's math by hand (or against real hardware numbers once
+HW3.4 exists) before trusting a new combination on an actual board.
 
 ## Summary of what changed this session vs. what's still a decision
 

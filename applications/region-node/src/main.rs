@@ -113,6 +113,10 @@ struct Args {
     /// long-running cluster would otherwise grow disk usage without
     /// bound.
     replay_snapshot_keep: usize,
+    /// See [`PopulationConfig`] for why this and `max_q_table_entries`
+    /// are a paired trade-off, not two independent knobs.
+    founders_per_region: u32,
+    max_q_table_entries: usize,
 }
 
 fn parse_args() -> Args {
@@ -132,6 +136,8 @@ fn parse_args() -> Args {
     let mut replay_snapshot_dir = None;
     let mut replay_snapshot_interval = 10u64;
     let mut replay_snapshot_keep = 50usize;
+    let mut founders_per_region = None;
+    let mut max_q_table_entries = None;
 
     for arg in std::env::args().skip(1) {
         if arg == "--bootstrap" {
@@ -160,6 +166,10 @@ fn parse_args() -> Args {
             replay_snapshot_interval = v.parse().expect("--replay-snapshot-interval must be a u64");
         } else if let Some(v) = arg.strip_prefix("--replay-snapshot-keep=") {
             replay_snapshot_keep = v.parse().expect("--replay-snapshot-keep must be a usize");
+        } else if let Some(v) = arg.strip_prefix("--founders-per-region=") {
+            founders_per_region = Some(v.parse().expect("--founders-per-region must be a u32"));
+        } else if let Some(v) = arg.strip_prefix("--max-q-table-entries=") {
+            max_q_table_entries = Some(v.parse().expect("--max-q-table-entries must be a usize"));
         } else if let Some(v) = arg.strip_prefix("--peer=") {
             let (id, addr) = v.split_once('=').expect("--peer must be ID=HOST:PORT");
             peers.push((id.parse().expect("peer id must be a u64"), addr.to_string()));
@@ -195,6 +205,20 @@ fn parse_args() -> Args {
         replay_snapshot_dir,
         replay_snapshot_interval,
         replay_snapshot_keep,
+        founders_per_region: founders_per_region
+            .or_else(|| {
+                std::env::var("GENESIS_FOUNDERS_PER_REGION")
+                    .ok()
+                    .map(|v| v.parse().expect("GENESIS_FOUNDERS_PER_REGION must be a u32"))
+            })
+            .unwrap_or(PopulationConfig::default().founders_per_region),
+        max_q_table_entries: max_q_table_entries
+            .or_else(|| {
+                std::env::var("GENESIS_MAX_Q_TABLE_ENTRIES")
+                    .ok()
+                    .map(|v| v.parse().expect("GENESIS_MAX_Q_TABLE_ENTRIES must be a usize"))
+            })
+            .unwrap_or(PopulationConfig::default().max_q_table_entries),
     }
 }
 
@@ -369,6 +393,65 @@ fn emit_telemetry(
 /// `FIXED` default (SPEC-survival-learning.md §3.3).
 const FOUNDERS_PER_REGION: u32 = 20;
 
+/// Population size x per-individual Q-table capacity is a real memory
+/// trade-off, not two independent knobs — see
+/// `docs/hardware/flash-and-memory-budget.md` for the full math behind
+/// why the defaults here (20 founders, 500 Q-table entries) were
+/// chosen to fit the ESP32-S3's 8 MiB of PSRAM with real headroom to
+/// spare, not just "whatever happened to work on a Linux dev host."
+/// Configurable via `--founders-per-region=`/`--max-q-table-entries=`
+/// (or `GENESIS_FOUNDERS_PER_REGION`/`GENESIS_MAX_Q_TABLE_ENTRIES`) so
+/// a Linux-only experiment that doesn't need to fit on real hardware
+/// can raise either without recompiling — and so whoever eventually
+/// tunes this for real ESP32 deployment (once
+/// `tasks/plan-physical-deployment.md`'s HW3.4 has real MicroSD
+/// numbers) has a lever to pull instead of a constant to edit.
+#[derive(Debug, Clone, Copy)]
+struct PopulationConfig {
+    founders_per_region: u32,
+    max_q_table_entries: usize,
+}
+
+impl Default for PopulationConfig {
+    fn default() -> Self {
+        Self {
+            founders_per_region: FOUNDERS_PER_REGION,
+            max_q_table_entries: brain_tabular::TabularConfig::default().max_q_table_entries,
+        }
+    }
+}
+
+impl PopulationConfig {
+    fn tabular_config(self) -> brain_tabular::TabularConfig {
+        brain_tabular::TabularConfig {
+            max_q_table_entries: self.max_q_table_entries,
+            ..Default::default()
+        }
+    }
+
+    /// Prints the real worst-case memory consequence of this config —
+    /// informational, not a hard gate (a Linux dev host's RAM budget is
+    /// nothing like the ESP32-S3's 8 MiB of PSRAM, so there's no single
+    /// "too much" threshold this binary could enforce correctly for
+    /// every target it runs on). Anyone narrowing in on real hardware
+    /// numbers should read this against
+    /// `docs/hardware/flash-and-memory-budget.md`'s PSRAM budget, not
+    /// just trust it fits because the process started.
+    fn log_memory_budget(self, node_id: u64) {
+        let per_individual =
+            brain_tabular::worst_case_q_table_bytes(self.max_q_table_entries, std::mem::size_of::<usize>());
+        let population_total = per_individual * self.founders_per_region as usize;
+        println!(
+            "region-node {node_id}: population config: {} founders x {} max Q-table entries \
+             = {:.2} MiB worst-case Q-table memory for this region ({:.1} KiB/individual)",
+            self.founders_per_region,
+            self.max_q_table_entries,
+            population_total as f64 / (1024.0 * 1024.0),
+            per_individual as f64 / 1024.0,
+        );
+    }
+}
+
 /// A region-node, once it has actually advanced its own real population
 /// through `tick`, reports that to whoever is currently leader over a
 /// small dedicated UDP side-channel (not the Raft RPC transport) — this
@@ -435,16 +518,29 @@ impl RegionPopulation {
     /// `crates/biology/tests/checkpoint_b3_brain_loop.rs` and
     /// `applications/experiment-runner`, now driving the real
     /// deployable binary instead of only test/experiment harnesses.
+    /// Test-only: `main()` always calls
+    /// [`restore_or_bootstrap_with_config`](Self::restore_or_bootstrap_with_config)
+    /// directly, since it needs the real configured
+    /// [`PopulationConfig`], not the default.
+    #[cfg(test)]
     fn bootstrap(world_seed: u64, node_id: u64) -> Self {
+        Self::bootstrap_with_config(world_seed, node_id, PopulationConfig::default())
+    }
+
+    /// Like [`bootstrap`](Self::bootstrap), but with an explicit
+    /// [`PopulationConfig`] instead of the default
+    /// founders-per-region/Q-table-capacity pair.
+    fn bootstrap_with_config(world_seed: u64, node_id: u64, config: PopulationConfig) -> Self {
         let region_id = identifiers::RegionId::new(node_id);
         let runtime = simulation_core::RegionRuntime::generate(world_seed, region_id);
         let start = simulation_core::first_passable_tile(&runtime.map);
+        let tabular_config = config.tabular_config();
         let individuals = simulation_core::generate_population(
             world_seed,
             region_id,
-            FOUNDERS_PER_REGION,
+            config.founders_per_region,
             start,
-            |seed| Box::new(brain_tabular::TabularBrain::with_defaults(seed)),
+            |seed| Box::new(brain_tabular::TabularBrain::new(seed, tabular_config.clone())),
         );
         let mut regions = HashMap::new();
         regions.insert(region_id, runtime);
@@ -493,10 +589,33 @@ impl RegionPopulation {
     /// the flag only ever wrote a file nothing read back, so every
     /// restart silently re-bootstrapped a brand-new population and
     /// discarded the old one's identity/learned state entirely.
+    /// Test-only, same reason as [`bootstrap`](Self::bootstrap).
+    #[cfg(test)]
     fn restore_or_bootstrap(world_seed: u64, node_id: u64, checkpoint_path: Option<&str>) -> Self {
+        Self::restore_or_bootstrap_with_config(
+            world_seed,
+            node_id,
+            checkpoint_path,
+            PopulationConfig::default(),
+        )
+    }
+
+    /// Like [`restore_or_bootstrap`](Self::restore_or_bootstrap), but
+    /// with an explicit [`PopulationConfig`] — applies even to a
+    /// restored population, not just a fresh bootstrap, since the
+    /// Q-table capacity is a runtime behavior control, not part of
+    /// what a checkpoint persists.
+    fn restore_or_bootstrap_with_config(
+        world_seed: u64,
+        node_id: u64,
+        checkpoint_path: Option<&str>,
+        config: PopulationConfig,
+    ) -> Self {
         if let Some(path) = checkpoint_path {
             if let Ok(bytes) = std::fs::read(path) {
-                if let Some(restored) = Self::try_restore_from_bytes(&bytes, world_seed, node_id) {
+                if let Some(restored) =
+                    Self::try_restore_from_bytes(&bytes, world_seed, node_id, config)
+                {
                     println!(
                         "region-node {node_id}: restored {} individuals from population checkpoint at tick {}",
                         restored.individuals.len(),
@@ -509,18 +628,24 @@ impl RegionPopulation {
                 );
             }
         }
-        Self::bootstrap(world_seed, node_id)
+        Self::bootstrap_with_config(world_seed, node_id, config)
     }
 
-    fn try_restore_from_bytes(bytes: &[u8], world_seed: u64, node_id: u64) -> Option<Self> {
+    fn try_restore_from_bytes(
+        bytes: &[u8],
+        world_seed: u64,
+        node_id: u64,
+        config: PopulationConfig,
+    ) -> Option<Self> {
         let checkpoint = persistence::Checkpoint::from_bytes(bytes).ok()?;
         let payload = checkpoint.decode_population().ok()?;
         let region_id = identifiers::RegionId::new(node_id);
         let runtime = simulation_core::RegionRuntime::generate(world_seed, region_id);
+        let tabular_config = config.tabular_config();
         let individuals: Vec<_> = payload
             .population
             .iter()
-            .filter_map(record_to_individual)
+            .filter_map(|record| record_to_individual(record, tabular_config.clone()))
             .collect();
         if individuals.is_empty() && !payload.population.is_empty() {
             // Every record failed to decode (e.g. an unsupported brain
@@ -573,16 +698,14 @@ fn individual_to_record(
 /// rather than guessing or panicking.
 fn record_to_individual(
     record: &persistence::IndividualRecord,
+    tabular_config: brain_tabular::TabularConfig,
 ) -> Option<simulation_core::SimIndividual> {
     let origin = geography::region_origin(record.region);
     let local_x = u32::try_from(record.position.x - origin.x).ok()?;
     let local_y = u32::try_from(record.position.y - origin.y).ok()?;
-    let brain = brain_tabular::TabularBrain::from_snapshot(
-        &record.brain,
-        record.id.value(),
-        brain_tabular::TabularConfig::default(),
-    )
-    .ok()?;
+    let brain =
+        brain_tabular::TabularBrain::from_snapshot(&record.brain, record.id.value(), tabular_config)
+            .ok()?;
     Some(simulation_core::SimIndividual {
         id: record.id,
         region: record.region,
@@ -782,10 +905,17 @@ async fn main() {
 
     verify_local_checkpoint_or_die(args.node_id, &args.checkpoint_path, &args.manifest_path);
 
-    let mut population = RegionPopulation::restore_or_bootstrap(
+    let population_config = PopulationConfig {
+        founders_per_region: args.founders_per_region,
+        max_q_table_entries: args.max_q_table_entries,
+    };
+    population_config.log_memory_budget(args.node_id);
+
+    let mut population = RegionPopulation::restore_or_bootstrap_with_config(
         args.world_id,
         args.node_id,
         args.population_checkpoint_out.as_deref(),
+        population_config,
     );
     println!(
         "region-node {}: population ready: {} individuals ({} alive)",
@@ -1171,7 +1301,7 @@ mod tests {
         next_durable_incarnation, population_checkpoint_bytes, prune_old_snapshots,
         record_to_individual, replay_snapshot_path, report_port, resolve_peer_addr,
         resolve_peer_addr_with_timeout, should_ack_region, write_replay_snapshot,
-        RegionPopulation, RegionTickReport, FOUNDERS_PER_REGION,
+        PopulationConfig, RegionPopulation, RegionTickReport, FOUNDERS_PER_REGION,
     };
     use platforms_linux::FilesystemStorage;
     use std::collections::HashMap;
@@ -1334,6 +1464,38 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_with_config_honors_a_custom_founders_per_region() {
+        let config = PopulationConfig {
+            founders_per_region: 5,
+            max_q_table_entries: PopulationConfig::default().max_q_table_entries,
+        };
+        let population = RegionPopulation::bootstrap_with_config(42, 7, config);
+        assert_eq!(population.individuals.len(), 5);
+        assert_eq!(population.living_count(), 5);
+    }
+
+    #[test]
+    fn population_config_tabular_config_carries_the_configured_q_table_cap_through() {
+        let config = PopulationConfig {
+            founders_per_region: PopulationConfig::default().founders_per_region,
+            max_q_table_entries: 7,
+        };
+        assert_eq!(config.tabular_config().max_q_table_entries, 7);
+    }
+
+    #[test]
+    fn restore_or_bootstrap_with_config_falls_back_to_the_configured_founder_count_with_no_checkpoint(
+    ) {
+        let config = PopulationConfig {
+            founders_per_region: 3,
+            max_q_table_entries: PopulationConfig::default().max_q_table_entries,
+        };
+        let population =
+            RegionPopulation::restore_or_bootstrap_with_config(9, 2, None, config);
+        assert_eq!(population.individuals.len(), 3);
+    }
+
+    #[test]
     fn region_population_bootstrap_is_deterministic_for_the_same_seed_and_node() {
         let a = RegionPopulation::bootstrap(42, 7);
         let b = RegionPopulation::bootstrap(42, 7);
@@ -1385,7 +1547,8 @@ mod tests {
         let original = &population.individuals[0];
         let record = individual_to_record(region_id, original);
 
-        let restored = record_to_individual(&record).expect("a Tabular record must decode");
+        let restored = record_to_individual(&record, brain_tabular::TabularConfig::default())
+            .expect("a Tabular record must decode");
         assert_eq!(restored.id, original.id);
         assert_eq!(restored.region, region_id);
         assert_eq!(restored.position, original.position);

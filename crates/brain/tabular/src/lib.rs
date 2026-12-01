@@ -358,6 +358,31 @@ impl brain_api::Brain for TabularBrain {
     }
 }
 
+/// Worst-case byte footprint of one individual's Q-table at `entries`
+/// capacity, on a `usize_bytes`-wide target (4 for the ESP32-S3's
+/// Xtensa target, 8 for a typical desktop/server host). Exposed so a
+/// deployment binary (see `region-node`) can print the real memory
+/// consequence of whatever `--max-q-table-entries`/`--founders-per-region`
+/// it was started with, not just so this crate's own tests can check
+/// it in isolation.
+///
+/// Three structures hold one entry each per (state, action) pair --
+/// `q_values`, `last_written_at`, and `write_order` (the
+/// `BTreeSet<(u64, QKey)>` added for O(log n) eviction; see
+/// `TabularBrain::record_write`'s doc comment) -- not two. This
+/// undercounts by ignoring `HashMap`/`BTreeSet`'s own per-slot/per-node
+/// bookkeeping (which only adds more margin, not less) and, when
+/// `usize_bytes` is 8, overcounts relative to the ESP32's real 4-byte
+/// `usize` -- the point is pinning a believable bound, not a
+/// byte-exact prediction.
+pub fn worst_case_q_table_bytes(entries: usize, usize_bytes: usize) -> usize {
+    let key_size = senses::TOTAL_LEN + usize_bytes;
+    let q_values_entry = key_size + std::mem::size_of::<f32>();
+    let last_written_entry = key_size + std::mem::size_of::<u64>();
+    let write_order_entry = std::mem::size_of::<u64>() + key_size;
+    entries * (q_values_entry + last_written_entry + write_order_entry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,28 +614,6 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(brain.decide(&same_obs_again).kind, preferred);
         }
-    }
-
-    /// Worst-case byte footprint of one individual's Q-table at
-    /// capacity, on a given `usize` width. Shared by the single-
-    /// individual and aggregate-population budget tests below so the
-    /// two can never silently drift onto different formulas.
-    ///
-    /// Three structures hold one entry each per (state, action) pair --
-    /// `q_values`, `last_written_at`, and `write_order` (the
-    /// `BTreeSet<(u64, QKey)>` added for O(log n) eviction; see
-    /// `record_write`'s doc comment) -- not two. This undercounts by
-    /// ignoring `HashMap`/`BTreeSet`'s own per-slot/per-node bookkeeping
-    /// (which only adds more margin, not less) and, when `usize_bytes`
-    /// is 8, overcounts relative to the ESP32's real 4-byte `usize` --
-    /// the point is pinning a believable bound, not a byte-exact
-    /// prediction.
-    fn worst_case_q_table_bytes(entries: usize, usize_bytes: usize) -> usize {
-        let key_size = senses::TOTAL_LEN + usize_bytes;
-        let q_values_entry = key_size + std::mem::size_of::<f32>();
-        let last_written_entry = key_size + std::mem::size_of::<u64>();
-        let write_order_entry = std::mem::size_of::<u64>() + key_size;
-        entries * (q_values_entry + last_written_entry + write_order_entry)
     }
 
     #[test]
