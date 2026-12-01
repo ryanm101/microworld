@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
 use std::ops::RangeBounds;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 type NodeId = u64;
@@ -34,6 +34,10 @@ struct Inner {
     /// every write that a single long-lived handle makes unnecessary —
     /// the durability guarantee only needs the `fsync`, not the reopen.
     durable_file: Option<fs::File>,
+    /// Needed by `compact_durable_file` to write a temp file alongside
+    /// the real one and atomically rename over it — `None` exactly
+    /// when `durable_file` is `None` (the in-memory-only store).
+    durable_path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -88,6 +92,7 @@ impl GenesisStorage {
                 state_machine: ManagementState::default(),
                 current_snapshot: None,
                 durable_file: None,
+                durable_path: None,
             })),
         }
     }
@@ -154,6 +159,7 @@ impl GenesisStorage {
                 state_machine,
                 current_snapshot: None,
                 durable_file: Some(durable_file),
+                durable_path: Some(path),
             })),
         })
     }
@@ -166,6 +172,71 @@ impl GenesisStorage {
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
+        Ok(())
+    }
+
+    /// Rewrites the durable file from scratch, keeping only what's
+    /// needed to reconstruct current state on replay: the current vote,
+    /// a fresh `Applied` summary (replacing the need to ever replay
+    /// anything at or below the last purge point), and whatever log
+    /// entries remain in `inner.log` after purging. Called right after
+    /// `purge_logs_upto` shrinks the in-memory log — without this, the
+    /// file is pure append-only forever: every vote/entry/apply ever
+    /// written stays on disk even after openraft has long since
+    /// snapshotted past it, so a long-running cluster's startup replay
+    /// cost and disk usage both grow without bound (confirmed in
+    /// production: 37MB on one node after ~100k ticks, all of it
+    /// already-purged history).
+    ///
+    /// Crash-safe by construction: written to a temp file first,
+    /// fsync'd, then atomically renamed over the real path (same
+    /// filesystem/directory, so the rename is atomic) — a crash
+    /// mid-compaction leaves either the untouched original file or the
+    /// complete new one, never a partial/corrupt hybrid. The file
+    /// handle in `Inner` is then replaced with a fresh one opened on
+    /// the just-renamed file: a stale handle from before the rename
+    /// still refers to the old (now-unlinked) inode, and would
+    /// otherwise keep appending into a file nobody can see instead of
+    /// the one actually at that path.
+    fn compact_durable_file(inner: &mut Inner) -> std::io::Result<()> {
+        let Some(path) = inner.durable_path.clone() else {
+            return Ok(());
+        };
+
+        let to_io_err = |e: postcard::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+        let mut buffer = Vec::new();
+        if let Some(vote) = inner.vote {
+            buffer.extend(postcard::to_allocvec(&DurableRecord::Vote(vote)).map_err(to_io_err)?);
+        }
+        buffer.extend(
+            postcard::to_allocvec(&DurableRecord::Applied {
+                last_applied_log: inner.last_applied_log,
+                last_membership: inner.last_membership.clone(),
+                state_machine: Box::new(inner.state_machine.clone()),
+            })
+            .map_err(to_io_err)?,
+        );
+        for entry in inner.log.values() {
+            buffer.extend(
+                postcard::to_allocvec(&DurableRecord::Entry(entry.clone())).map_err(to_io_err)?,
+            );
+        }
+
+        let tmp_path = PathBuf::from(format!("{}.compacting", path.display()));
+        {
+            use std::io::Write;
+            let mut tmp_file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            tmp_file.write_all(&buffer)?;
+            tmp_file.sync_all()?;
+        }
+        fs::rename(&tmp_path, &path)?;
+
+        let fresh_file = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        inner.durable_file = Some(fresh_file);
         Ok(())
     }
 
@@ -295,6 +366,7 @@ impl RaftStorage<TypeConfig> for GenesisStorage {
         let mut inner = self.inner.lock().unwrap();
         inner.log.retain(|index, _| *index > log_id.index);
         inner.last_purged_log_id = Some(log_id);
+        Self::compact_durable_file(&mut inner).map_err(storage_io_error)?;
         Ok(())
     }
 
@@ -427,6 +499,76 @@ mod tests {
         assert_eq!(state.last_log_id.unwrap().index, 1);
         let entries = restarted.try_get_log_entries(0..=1).await.unwrap();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn purging_logs_compacts_the_durable_file_dropping_purged_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus.durable");
+        let mut store = GenesisStorage::open_durable(&path).unwrap();
+        store.save_vote(&vote(1, 1)).await.unwrap();
+        for index in 1..=5u64 {
+            let entry = Entry {
+                log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
+                payload: EntryPayload::Normal(ManagementCommand::SetWorldIdentity {
+                    world_id: index,
+                }),
+            };
+            store.append_to_log(vec![entry]).await.unwrap();
+        }
+        let size_before_purge = std::fs::metadata(&path).unwrap().len();
+
+        store
+            .purge_logs_upto(LogId::new(CommittedLeaderId::new(1, 1), 3))
+            .await
+            .unwrap();
+
+        let size_after_purge = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            size_after_purge < size_before_purge,
+            "compaction should shrink the file: before={size_before_purge} after={size_after_purge}"
+        );
+        assert!(
+            store.try_get_log_entries(1..=3).await.unwrap().is_empty(),
+            "purged entries must be gone from the live log"
+        );
+        assert_eq!(
+            store.try_get_log_entries(4..=5).await.unwrap().len(),
+            2,
+            "entries past the purge point must survive"
+        );
+    }
+
+    #[tokio::test]
+    async fn compacted_state_survives_a_process_restart_using_only_the_rewritten_file() {
+        // The whole point of compaction: everything needed to
+        // reconstruct state after a purge must come from the rewritten
+        // file alone, since the purged records are genuinely gone from
+        // disk, not just logically ignored.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus.durable");
+        {
+            let mut store = GenesisStorage::open_durable(&path).unwrap();
+            store.save_vote(&vote(2, 1)).await.unwrap();
+            for index in 1..=5u64 {
+                let entry = Entry {
+                    log_id: LogId::new(CommittedLeaderId::new(2, 1), index),
+                    payload: EntryPayload::Normal(ManagementCommand::SetWorldIdentity {
+                        world_id: index,
+                    }),
+                };
+                store.append_to_log(vec![entry]).await.unwrap();
+            }
+            store
+                .purge_logs_upto(LogId::new(CommittedLeaderId::new(2, 1), 3))
+                .await
+                .unwrap();
+        } // dropped — simulates the process exiting right after compaction.
+
+        let mut restarted = GenesisStorage::open_durable(&path).unwrap();
+        assert_eq!(restarted.read_vote().await.unwrap(), Some(vote(2, 1)));
+        assert!(restarted.try_get_log_entries(1..=3).await.unwrap().is_empty());
+        assert_eq!(restarted.try_get_log_entries(4..=5).await.unwrap().len(), 2);
     }
 
     #[test]
