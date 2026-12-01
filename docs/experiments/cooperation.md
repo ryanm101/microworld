@@ -19,19 +19,19 @@ Comparison for the master acceptance criterion "Cooperation" (individuals discov
 
 | Seed | Condition | Survival | Grasp events | Transfer events | Transfer total |
 |---|---|---|---|---|---|
-| 200 | disabled | 1.000 | 10 | 0 | 0.00 |
-| 201 | disabled | 1.000 | 7 | 0 | 0.00 |
-| 202 | disabled | 1.000 | 7 | 0 | 0.00 |
-| 203 | disabled | 1.000 | 28 | 0 | 0.00 |
-| 204 | disabled | 1.000 | 99 | 0 | 0.00 |
-| 200 | enabled | 1.000 | 13 | 23 | 6.90 |
-| 201 | enabled | 1.000 | 10 | 11 | 3.30 |
-| 202 | enabled | 1.000 | 7 | 10 | 3.00 |
-| 203 | enabled | 1.000 | 27 | 10 | 3.00 |
-| 204 | enabled | 1.000 | 68 | 43 | 12.90 |
+| 200 | disabled | 1.000 | 86 | 0 | 0.00 |
+| 201 | disabled | 1.000 | 223 | 0 | 0.00 |
+| 202 | disabled | 1.000 | 203 | 0 | 0.00 |
+| 203 | disabled | 1.000 | 146 | 0 | 0.00 |
+| 204 | disabled | 1.000 | 214 | 0 | 0.00 |
+| 200 | enabled | 1.000 | 83 | 75 | 22.50 |
+| 201 | enabled | 1.000 | 241 | 20 | 6.00 |
+| 202 | enabled | 1.000 | 82 | 35 | 10.50 |
+| 203 | enabled | 1.000 | 147 | 37 | 11.10 |
+| 204 | enabled | 1.000 | 155 | 54 | 16.20 |
 
 ## Verdict
 
-Across 5 seeds, the `enabled` condition recorded 97 real resource transfer events out of 125 total `Grasp`-gathered food events — cooperation (sharing gathered food with an adjacent individual) is mechanically occurring, not merely theoretically possible.
+Across 5 seeds, the `enabled` condition recorded 221 real resource transfer events out of 708 total `Grasp`-gathered food events — cooperation (sharing gathered food with an adjacent individual) is mechanically occurring, not merely theoretically possible.
 
 **Honest reading: insufficient variance/samples to compute a Welch's t for this comparison.**

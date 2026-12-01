@@ -12,14 +12,14 @@ Master acceptance criterion "learned behaviour persists across generations." NOT
 
 | Seed | Founders died out at tick | Final prevalence | Post-founder-death prevalence |
 |---|---|---|---|
-| 100 | Some(349) | 0.0000 | 0.0021 |
+| 100 | Some(349) | 0.0263 | 0.0086 |
 | 101 | Some(349) | n/a | 0.0000 |
-| 102 | Some(349) | 0.0000 | 0.0000 |
-| 103 | Some(349) | 0.0000 | 0.0000 |
-| 104 | Some(349) | 0.0000 | 0.0000 |
+| 102 | Some(349) | 0.0000 | 0.0064 |
+| 103 | Some(349) | 0.0286 | 0.0064 |
+| 104 | Some(349) | 0.0189 | 0.0117 |
 
 ## Verdict
 
 Founders died out within the run window in 5/5 seeds.
 
-**Honest reading: the association does not persist.** Average post-founder-death prevalence across 5 measurable seed(s) is only 0.00 — the behavior effectively dies out with the founders who started with it. A genuine negative result for this master criterion under this run's parameters, reported as such rather than reframed positively.
+**Honest reading: the association does not persist.** Average post-founder-death prevalence across 5 measurable seed(s) is only 0.01 — the behavior effectively dies out with the founders who started with it. A genuine negative result for this master criterion under this run's parameters, reported as such rather than reframed positively.

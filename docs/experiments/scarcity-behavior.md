@@ -14,13 +14,13 @@ Master acceptance criterion: "resource depletion changes learned behaviour." Gen
 | Metric | Abundant | Scarce | Welch's t (scarce vs. abundant) |
 |---|---|---|---|
 | Survival rate | 1.0000 ± 0.0000 | 1.0000 ± 0.0000 | N/A (insufficient variance/samples) |
-| Mean tiles moved/tick (search effort) | 0.2027 ± 0.0799 | 0.3147 ± 0.0546 | -2.59 |
-| Mean ticks to first successful Ingest | 212.3 ± 124.6 | 346.5 ± 30.4 | -2.25 |
+| Mean tiles moved/tick (search effort) | 0.1871 ± 0.0746 | 0.3132 ± 0.0533 | -3.08 |
+| Mean ticks to first successful Ingest | 196.6 ± 95.5 | 346.5 ± 30.4 | -3.14 |
 
 ## Verdict
 
-**Search strategy (movement rate): differs** — Welch's t = -2.59. Tabular SARSA's wandering rate itself changes under scarcity — a real adaptive search-strategy effect.
+**Search strategy (movement rate): differs** — Welch's t = -3.08. Tabular SARSA's wandering rate itself changes under scarcity — a real adaptive search-strategy effect.
 
-**Outcomes (time-to-first-food, survival): differ sharply.** Time-to-first-food t = -2.25, survival t = N/A. **Honest reading: both behaviour and outcome differ under scarcity** — a stronger result than outcome alone, consistent with the master criterion as framed.
+**Outcomes (time-to-first-food, survival): differ sharply.** Time-to-first-food t = -3.14, survival t = N/A. **Honest reading: both behaviour and outcome differ under scarcity** — a stronger result than outcome alone, consistent with the master criterion as framed.
 
 Only 5 seeds back this; treat any of the above as a hypothesis worth confirming with more, not a settled result.

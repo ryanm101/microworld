@@ -14,7 +14,7 @@ Comparison for the master acceptance criterion "Technology" (previously unknown 
 | Brain | Early-window fraction | Late-window fraction | Welch's t (late vs. early) |
 |---|---|---|---|
 | Random (control) | 0.389 ± 0.287 (n=5) | 0.787 ± 0.284 (n=4) | 2.08 |
-| Tabular SARSA | N/A (zero measurable seeds) | 1.000 ± 0.000 (n=2) | N/A |
+| Tabular SARSA | 1.000 ± 0.000 (n=1) | 0.000 ± 0.000 (n=1) | N/A |
 
 ## Per-seed results
 
@@ -25,11 +25,11 @@ Comparison for the master acceptance criterion "Technology" (previously unknown 
 | 302 | random | 1.000 | 0.800 | 0.750 |
 | 303 | random | 1.000 | 0.455 | 1.000 |
 | 304 | random | 1.000 | 0.357 | N/A |
-| 300 | tabular-sarsa | 1.000 | N/A | 1.000 |
-| 301 | tabular-sarsa | 1.000 | N/A | N/A |
-| 302 | tabular-sarsa | 1.000 | N/A | 1.000 |
+| 300 | tabular-sarsa | 1.000 | N/A | N/A |
+| 301 | tabular-sarsa | 1.000 | N/A | 0.000 |
+| 302 | tabular-sarsa | 1.000 | N/A | N/A |
 | 303 | tabular-sarsa | 1.000 | N/A | N/A |
-| 304 | tabular-sarsa | 1.000 | N/A | N/A |
+| 304 | tabular-sarsa | 1.000 | 1.000 | N/A |
 
 ## Verdict
 

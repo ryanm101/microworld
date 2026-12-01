@@ -11,9 +11,9 @@ A narrower, stronger claim than `communication-falsifiability.md`'s C4 result. C
 
 | Condition | P(Ingest \| signal) | P(Ingest \| no signal) | Differential | n(signal) | n(no signal) |
 |---|---|---|---|---|---|
-| on | 0.0064 | 0.0216 | -0.0152 | 67155 | 64007 |
-| randomized | 0.0035 | 0.0420 | -0.0386 | 76935 | 58694 |
+| on | 0.2041 | 0.3952 | -0.1911 | 104017 | 77980 |
+| randomized | 0.0034 | 0.2885 | -0.2851 | 99981 | 74081 |
 
 ## Verdict
 
-**Honest reading: no clear separation.** On-condition differential (-0.0152) is not meaningfully larger than the randomized-noise differential (-0.0386). This run does not support the claim that structured signals measurably influence behavior beyond what any auditory input would — a genuine null result, reported as such.
+**Honest reading: no clear separation.** On-condition differential (-0.1911) is not meaningfully larger than the randomized-noise differential (-0.2851). This run does not support the claim that structured signals measurably influence behavior beyond what any auditory input would — a genuine null result, reported as such.
