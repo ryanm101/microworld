@@ -205,6 +205,16 @@ impl GenesisStorage {
     /// still refers to the old (now-unlinked) inode, and would
     /// otherwise keep appending into a file nobody can see instead of
     /// the one actually at that path.
+    ///
+    /// Runs synchronously under `Inner`'s mutex (called from
+    /// `purge_logs_upto`, which already holds the lock) — every other
+    /// storage method on this node blocks for the duration. Fine today:
+    /// purges are infrequent and `inner.log` at purge time only ever
+    /// holds the small number of not-yet-applied entries, so the
+    /// write+fsync+rename this does is small and fast. Would need
+    /// revisiting (e.g. building the buffer before taking the lock, or
+    /// a different snapshot/purge cadence) if either of those stops
+    /// being true.
     fn compact_durable_file(inner: &mut Inner) -> std::io::Result<()> {
         let Some(path) = inner.durable_path.clone() else {
             return Ok(());
@@ -236,7 +246,32 @@ impl GenesisStorage {
         }
         fs::rename(&tmp_path, &path)?;
 
-        let fresh_file = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        // Deliberately `.unwrap_or_else(panic!)`, not `?`: by this point
+        // the rename has already succeeded, so `inner.durable_file` still
+        // holds a handle to the just-renamed-away (now-unlinked) inode.
+        // If reopening the real path failed and this returned a
+        // recoverable error instead, every subsequent
+        // `append_durable_record` call would keep "succeeding" — write +
+        // fsync on an already-open fd never notices the path moved out
+        // from under it — while silently writing into a file nothing can
+        // ever read back. That's a worse outcome than crashing: the
+        // process needs a restart (which re-establishes the handle via
+        // `open_durable`) to recover either way, and this makes that
+        // happen immediately instead of after an unknown amount of
+        // silently-lost durability. Same fail-loudly philosophy as
+        // `verify_local_checkpoint_or_die` in region-node.
+        let fresh_file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "durable log compacted successfully but reopening {path:?} \
+                     afterwards failed ({e}) -- continuing would silently write \
+                     future records into an orphaned file; restarting the \
+                     process is the only safe recovery"
+                )
+            });
         inner.durable_file = Some(fresh_file);
         Ok(())
     }
