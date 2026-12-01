@@ -5,9 +5,7 @@
 //! `docs/mechanics/innate-wariness.md`, demonstrated against a real
 //! brain rather than asserted in isolation.
 
-use brain_api::{
-    action_index, apply_innate_wariness, Brain, Experience, InnateWarinessConfig, Xorshift64Rng,
-};
+use brain_api::{apply_innate_wariness, Brain, Experience, InnateWarinessConfig, Xorshift64Rng};
 use brain_tabular::{TabularBrain, TabularConfig};
 use motor::{ActionIntent, ActionKind, Direction};
 use senses::Observation;
@@ -95,5 +93,4 @@ fn a_brain_that_learns_approaching_pays_off_shows_rising_observed_approach_despi
         propose_east > 150,
         "expected the trained brain to propose Move(East) in the great majority of decide() calls, got {propose_east}/200"
     );
-    let _ = action_index(move_east.kind);
 }

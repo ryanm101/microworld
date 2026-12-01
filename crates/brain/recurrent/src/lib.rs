@@ -81,6 +81,23 @@ pub enum FromSnapshotError {
     WrongRowLength { found: usize, expected: usize },
 }
 
+/// Checked by [`RecurrentBrain::from_snapshot`]: every row of a 2-D
+/// weight matrix decoded from a snapshot must have exactly `expected`
+/// entries. Shared because `input_weights`, `recurrent_weights`, and
+/// `output_weights` all need this same per-row check against
+/// different expected widths.
+fn check_row_lengths(rows: &[Vec<f32>], expected: usize) -> Result<(), FromSnapshotError> {
+    for row in rows {
+        if row.len() != expected {
+            return Err(FromSnapshotError::WrongRowLength {
+                found: row.len(),
+                expected,
+            });
+        }
+    }
+    Ok(())
+}
+
 type SerializedPayload = (
     Vec<Vec<f32>>, // input_weights: [reservoir_size][TOTAL_LEN], frozen
     Vec<Vec<f32>>, // recurrent_weights: [reservoir_size][reservoir_size], frozen
@@ -184,36 +201,15 @@ impl RecurrentBrain {
                 expected: n,
             });
         }
-        for row in &input_weights {
-            if row.len() != TOTAL_LEN {
-                return Err(FromSnapshotError::WrongRowLength {
-                    found: row.len(),
-                    expected: TOTAL_LEN,
-                });
-            }
-        }
-        for row in &recurrent_weights {
-            if row.len() != n {
-                return Err(FromSnapshotError::WrongRowLength {
-                    found: row.len(),
-                    expected: n,
-                });
-            }
-        }
+        check_row_lengths(&input_weights, TOTAL_LEN)?;
+        check_row_lengths(&recurrent_weights, n)?;
         if output_weights.len() != ALL_ACTIONS.len() || output_bias.len() != ALL_ACTIONS.len() {
             return Err(FromSnapshotError::WrongRowLength {
                 found: output_weights.len().max(output_bias.len()),
                 expected: ALL_ACTIONS.len(),
             });
         }
-        for row in &output_weights {
-            if row.len() != n {
-                return Err(FromSnapshotError::WrongRowLength {
-                    found: row.len(),
-                    expected: n,
-                });
-            }
-        }
+        check_row_lengths(&output_weights, n)?;
         let mut output_bias_arr = [0.0; ALL_ACTIONS.len()];
         output_bias_arr.copy_from_slice(&output_bias);
 
