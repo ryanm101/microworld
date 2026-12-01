@@ -13,7 +13,7 @@
 //! instance) must construct and use `MqttSink` inside `spawn_blocking`,
 //! not call it directly.
 
-use crate::sink::{SinkConfig, TelemetryError, TelemetrySink};
+use crate::sink::{check_payload_size, SinkConfig, TelemetryError, TelemetrySink};
 use rumqttc::{Client, MqttOptions, QoS};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -114,12 +114,7 @@ impl MqttSink {
 
 impl TelemetrySink for MqttSink {
     fn publish(&mut self, topic: &str, payload: &[u8]) -> Result<(), TelemetryError> {
-        if payload.len() > self.config.sink.max_payload_bytes {
-            return Err(TelemetryError::PayloadTooLarge {
-                actual: payload.len(),
-                limit: self.config.sink.max_payload_bytes,
-            });
-        }
+        check_payload_size(payload, self.config.sink.max_payload_bytes)?;
         self.client
             .publish(topic, QoS::AtLeastOnce, false, payload)
             .map_err(|e| TelemetryError::PublishFailed {

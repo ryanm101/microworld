@@ -37,6 +37,23 @@ pub trait TelemetrySink {
     fn publish(&mut self, topic: &str, payload: &[u8]) -> Result<(), TelemetryError>;
 }
 
+/// Shared payload-size guard for every `TelemetrySink` implementation
+/// (currently `InMemorySink` and `mqtt_sink::MqttSink`), so the
+/// over-the-limit check and its `PayloadTooLarge` construction can't
+/// silently drift apart between sinks.
+pub(crate) fn check_payload_size(
+    payload: &[u8],
+    max_payload_bytes: usize,
+) -> Result<(), TelemetryError> {
+    if payload.len() > max_payload_bytes {
+        return Err(TelemetryError::PayloadTooLarge {
+            actual: payload.len(),
+            limit: max_payload_bytes,
+        });
+    }
+    Ok(())
+}
+
 /// Records every successfully published (topic, payload) pair, for use in
 /// tests and until a real broker-backed sink exists.
 #[derive(Debug, Default)]
@@ -56,12 +73,7 @@ impl InMemorySink {
 
 impl TelemetrySink for InMemorySink {
     fn publish(&mut self, topic: &str, payload: &[u8]) -> Result<(), TelemetryError> {
-        if payload.len() > self.config.max_payload_bytes {
-            return Err(TelemetryError::PayloadTooLarge {
-                actual: payload.len(),
-                limit: self.config.max_payload_bytes,
-            });
-        }
+        check_payload_size(payload, self.config.max_payload_bytes)?;
         self.published.push((topic.to_string(), payload.to_vec()));
         Ok(())
     }
