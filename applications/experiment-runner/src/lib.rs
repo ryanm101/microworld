@@ -93,13 +93,21 @@ const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
 pub(crate) const FOOD_SENSING_RANGE: u32 = 12;
 
 /// How much energy one unit of consumed food restores, in addition to
-/// the equivalent hunger reduction — the previously-missing
-/// energy-restoration mechanic (see
-/// `docs/experiments/learning-signal-diagnosis.md`).
-/// Defined once here and reused by every `*_experiment` module for the
-/// same reason as [`FOOD_SENSING_RANGE`]: a shared physical constant,
-/// not an independently-tuned one.
-pub(crate) const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
+/// the equivalent hunger reduction — split by
+/// [`ecology::ResourceKind::is_hunted`]: hunted kinds (animal biomass,
+/// fish) are scarcer on most terrain (see `ecology::foraging_kinds_for`'s
+/// weights) but pay off more per unit when found; gathered kinds
+/// (plants, water) are the reliable, lower-payoff baseline — mirrors
+/// `crates/simulation-core::energy_restored_per_unit_food`, duplicated
+/// rather than shared since this crate deliberately doesn't depend on
+/// simulation-core (see this file's module doc).
+pub(crate) fn energy_restored_per_unit_food(kind: ecology::ResourceKind) -> f32 {
+    if kind.is_hunted() {
+        0.12
+    } else {
+        0.05
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrainKind {
@@ -347,10 +355,11 @@ fn apply_tick_biology(
     let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
     let mut consumed = 0.0;
     if matches!(action.kind, ActionKind::Ingest) {
-        consumed = food.consume_at(position.x, position.y, 0.3);
-        if consumed > 0.0 {
+        let (amount, kind) = food.consume_at_with_kind(position.x, position.y, 0.3);
+        consumed = amount;
+        if let Some(kind) = kind.filter(|_| consumed > 0.0) {
             let _ = biology.adjust_hunger(-consumed);
-            let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+            let _ = biology.adjust_energy(consumed * energy_restored_per_unit_food(kind));
         }
     }
     apply_metabolic_consequences(biology, metabolic_config);
@@ -1142,10 +1151,10 @@ mod tests {
                         position = new_pos;
                     }
                 } else if matches!(action.kind, ActionKind::Ingest) {
-                    let consumed = food.consume_at(position.x, position.y, 0.3);
-                    if consumed > 0.0 {
+                    let (consumed, kind) = food.consume_at_with_kind(position.x, position.y, 0.3);
+                    if let Some(kind) = kind.filter(|_| consumed > 0.0) {
                         let _ = biology.adjust_hunger(-consumed);
-                        let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+                        let _ = biology.adjust_energy(consumed * energy_restored_per_unit_food(kind));
                         mem.remember(
                             (position.x as i32, position.y as i32),
                             consumed,
@@ -1313,11 +1322,12 @@ mod tests {
                                 position = new_pos;
                             }
                         } else if matches!(action.kind, ActionKind::Ingest) {
-                            let consumed = food.consume_at(position.x, position.y, 0.3);
-                            if consumed > 0.0 {
+                            let (consumed, kind) =
+                                food.consume_at_with_kind(position.x, position.y, 0.3);
+                            if let Some(kind) = kind.filter(|_| consumed > 0.0) {
                                 let _ = biology.adjust_hunger(-consumed);
-                                let _ =
-                                    biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+                                let _ = biology
+                                    .adjust_energy(consumed * energy_restored_per_unit_food(kind));
                                 mem.remember(
                                     (position.x as i32, position.y as i32),
                                     consumed,
@@ -1486,11 +1496,11 @@ mod tests {
                         }
                     } else if matches!(action.kind, ActionKind::Ingest) {
                         attempted_ingests += 1;
-                        let consumed = food.consume_at(position.x, position.y, 0.3);
-                        if consumed > 0.0 {
+                        let (consumed, kind) = food.consume_at_with_kind(position.x, position.y, 0.3);
+                        if let Some(kind) = kind.filter(|_| consumed > 0.0) {
                             successful_ingests += 1;
                             let _ = biology.adjust_hunger(-consumed);
-                            let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+                            let _ = biology.adjust_energy(consumed * energy_restored_per_unit_food(kind));
                             mem.remember(
                                 (position.x as i32, position.y as i32),
                                 consumed,

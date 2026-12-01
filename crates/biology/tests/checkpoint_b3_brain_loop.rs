@@ -16,7 +16,7 @@ use biology::{
     BiologicalState, MetabolicConfig, RewardWeights,
 };
 use brain_api::{Brain, Experience};
-use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
+use ecology::{ForageSignal, ForagingConfig, ForagingGrid, ResourceKind};
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use motor::{evaluate_action, ActionIntent, ActionKind, Direction, LocalPosition};
 use senses::Observation;
@@ -40,13 +40,21 @@ const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
 const FOOD_SENSING_RANGE: u32 = 12;
 
 /// How much energy one unit of consumed food restores, in addition to
-/// the equivalent hunger reduction. This is the previously-missing
-/// energy-restoration mechanic (see
-/// `docs/experiments/learning-signal-diagnosis.md`)
-/// — `Ingest` succeeding at a real food patch must restore energy, not
+/// the equivalent hunger reduction — split by
+/// `ResourceKind::is_hunted`, mirroring
+/// `crates/simulation-core::energy_restored_per_unit_food` (duplicated
+/// rather than shared — this test deliberately runs its own tick loop
+/// to prove the wiring independently, per this file's module doc).
+/// `Ingest` succeeding at a real food patch must restore energy, not
 /// just hunger, or finding food never actually helps an individual
 /// survive longer regardless of brain quality.
-const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
+fn energy_restored_per_unit_food(kind: ResourceKind) -> f32 {
+    if kind.is_hunted() {
+        0.12
+    } else {
+        0.05
+    }
+}
 
 /// Real hunter-gatherer foraging (`ecology::ForagingGrid`): `Ingest`
 /// only succeeds if the individual is standing on an actual food patch
@@ -68,10 +76,10 @@ fn apply_tick(
     let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
 
     if matches!(action.kind, ActionKind::Ingest) {
-        let consumed = food.consume_at(position.x, position.y, 0.3);
-        if consumed > 0.0 {
+        let (consumed, kind) = food.consume_at_with_kind(position.x, position.y, 0.3);
+        if let Some(kind) = kind.filter(|_| consumed > 0.0) {
             let _ = biology.adjust_hunger(-consumed);
-            let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+            let _ = biology.adjust_energy(consumed * energy_restored_per_unit_food(kind));
         }
     }
 

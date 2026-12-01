@@ -75,11 +75,42 @@ encoding can use to let a brain learn to forage at all. See
 this into observation and the real energy-restoration mechanic.
 
 **How to tweak this:** `ForagingConfig::placement_probability` (default
-0.08) controls patch density — raise it for abundant, easy-to-find food;
-lower it to make foraging a harder problem. `patch_capacity`/
-`patch_regeneration_rate` behave exactly like any other `ResourcePool`.
+**0.35**, not the original 0.08) controls patch density — raise it for
+abundant, easy-to-find food; lower it to make foraging a harder
+problem. `patch_capacity` behaves like any other `ResourcePool`'s
+capacity; regeneration rate is now split in two —
+`gathering_regeneration_rate` (plants, water) vs.
+`hunting_regeneration_rate` (animal biomass, fish, via
+`ResourceKind::is_hunted`) — rather than one flat rate for every kind.
 `foraging_kinds_for`'s match arms are the terrain→resource-kind mapping
 itself — edit directly to change which terrain yields what.
+
+**0.35 is a measured value, not a guess.** The original 0.08 was found
+to produce guaranteed total population extinction on the live deployed
+cluster — confirmed via a 10-seed, 2,500-tick sweep of a real
+20-founder population (`applications/region-node`'s
+`a_majority_of_founders_survive_past_the_tick_window_that_previously_killed_them_all`
+test exercises the 0.35 point specifically; the full comparative sweep
+is below for anyone retuning this):
+
+| `placement_probability` | Overall survival (ticks 1-2,500) |
+|---|---|
+| 0.08 (original default) | ~12% |
+| 0.25 | ~73% |
+| 0.30 | ~73% |
+| 0.35 (current default) | ~76% |
+| 0.40 | ~82% |
+| 0.50 | ~85% |
+
+Diminishing returns set in well before 0.50, so 0.35 was chosen to fix
+the actual sustainability problem while keeping real scarcity (not
+"food everywhere"). Reproduce this by constructing a `RegionPopulation`
+(or the lower-level `RegionRuntime`/`generate_population`/
+`advance_individual_one_tick` pieces directly) with a custom
+`ForagingConfig::placement_probability`, running ~2,500 ticks, and
+counting living individuals across several seeds — see
+`applications/region-node/src/main.rs`'s test module for the exact
+pattern.
 
 ## Interface-driven design: audited, no new trait introduced
 

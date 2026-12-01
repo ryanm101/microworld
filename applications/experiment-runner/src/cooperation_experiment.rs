@@ -31,7 +31,7 @@
 //! throughout.
 
 use crate::{
-    first_tile_passable_by_no_op_check, splitmix64, ENERGY_RESTORED_PER_UNIT_FOOD,
+    energy_restored_per_unit_food, first_tile_passable_by_no_op_check, splitmix64,
     FOOD_SENSING_RANGE,
 };
 use biology::{
@@ -39,7 +39,7 @@ use biology::{
     MetabolicConfig, RewardWeights,
 };
 use brain_api::{Brain, Experience};
-use ecology::{ForagingConfig, ForagingGrid};
+use ecology::{ForagingConfig, ForagingGrid, ResourceKind};
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use identifiers::RegionId;
 use motor::{evaluate_action, ActionError, ActionIntent, ActionKind, LocalPosition};
@@ -306,20 +306,27 @@ pub fn run_cooperation_experiment(
                             TRANSFER_AMOUNT.min(individuals[idx].biology.carried_resources());
                         let _ = individuals[idx].biology.adjust_carried_resources(-eaten);
                         let _ = individuals[idx].biology.adjust_hunger(-eaten);
+                        // `carried_resources` is a plain amount with no
+                        // kind tracking (a Grasp doesn't record what was
+                        // grasped) — this project's cooperation
+                        // mechanic is about *sharing*, not foraging
+                        // economics, so eating from inventory always
+                        // uses the gathering-tier baseline rather than
+                        // whatever kind was actually grasped.
                         let _ = individuals[idx]
                             .biology
-                            .adjust_energy(eaten * ENERGY_RESTORED_PER_UNIT_FOOD);
+                            .adjust_energy(eaten * energy_restored_per_unit_food(ResourceKind::Vegetation));
                     } else {
-                        let consumed = food.consume_at(
+                        let (consumed, kind) = food.consume_at_with_kind(
                             individuals[idx].position.x,
                             individuals[idx].position.y,
                             TRANSFER_AMOUNT,
                         );
-                        if consumed > 0.0 {
+                        if let Some(kind) = kind.filter(|_| consumed > 0.0) {
                             let _ = individuals[idx].biology.adjust_hunger(-consumed);
                             let _ = individuals[idx]
                                 .biology
-                                .adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+                                .adjust_energy(consumed * energy_restored_per_unit_food(kind));
                         }
                     }
                 }

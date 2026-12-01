@@ -26,7 +26,7 @@
 //! `docs/experiments/communication-falsifiability.md`.
 
 use crate::{
-    first_tile_passable_by_no_op_check, splitmix64, ENERGY_RESTORED_PER_UNIT_FOOD,
+    energy_restored_per_unit_food, first_tile_passable_by_no_op_check, splitmix64,
     FOOD_SENSING_RANGE,
 };
 use biology::{
@@ -352,16 +352,16 @@ pub fn run_communication_experiment(
                 // individual's *current* tile. Restores `energy` too,
                 // not just `hunger` — the previously-missing
                 // energy-restoration mechanic.
-                let consumed = food.consume_at(
+                let (consumed, kind) = food.consume_at_with_kind(
                     individuals[idx].position.x,
                     individuals[idx].position.y,
                     0.3,
                 );
-                if consumed > 0.0 {
+                if let Some(kind) = kind.filter(|_| consumed > 0.0) {
                     let _ = individuals[idx].biology.adjust_hunger(-consumed);
                     let _ = individuals[idx]
                         .biology
-                        .adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+                        .adjust_energy(consumed * energy_restored_per_unit_food(kind));
                 }
             }
             apply_metabolic_consequences(&mut individuals[idx].biology, &metabolic_config);

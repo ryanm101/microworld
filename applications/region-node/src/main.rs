@@ -421,7 +421,36 @@ impl Default for PopulationConfig {
     }
 }
 
+/// `next_newborn_id`'s base offset (`region*1_000_000 + 500_000`) —
+/// founders occupy `region*1_000_000 .. +founders_per_region`, so this
+/// is also the ceiling `founders_per_region` must stay under (see
+/// `PopulationConfig::validate`).
+const NEWBORN_ID_BASE_OFFSET: u32 = 500_000;
+
 impl PopulationConfig {
+    /// Checked at the one place `founders_per_region` actually gets
+    /// turned into population state (`RegionPopulation::bootstrap_with_config`/
+    /// `try_restore_from_bytes`), rather than trusting every caller
+    /// (CLI parsing, tests, ...) to validate it themselves. Guards two
+    /// real invariants an adversarial review found this config could
+    /// otherwise violate:
+    /// - A `founders_per_region` at or above `NEWBORN_ID_BASE_OFFSET`
+    ///   would let a founder's own ID collide with the newborn ID
+    ///   space.
+    /// - `carrying_capacity()`'s `founders_per_region * 2` could
+    ///   overflow `u32` for a large enough value — moot once the above
+    ///   is enforced, since `NEWBORN_ID_BASE_OFFSET * 2` is nowhere
+    ///   near `u32::MAX`.
+    fn validate(self) {
+        assert!(
+            self.founders_per_region < NEWBORN_ID_BASE_OFFSET,
+            "founders_per_region ({}) must stay below {NEWBORN_ID_BASE_OFFSET} — at or above \
+             it, a founder's ID would collide with the newborn ID space (region*1_000_000 + \
+             {NEWBORN_ID_BASE_OFFSET} onward)",
+            self.founders_per_region
+        );
+    }
+
     fn tabular_config(self) -> brain_tabular::TabularConfig {
         brain_tabular::TabularConfig {
             max_q_table_entries: self.max_q_table_entries,
@@ -588,6 +617,7 @@ impl RegionPopulation {
     /// [`PopulationConfig`] instead of the default
     /// founders-per-region/Q-table-capacity pair.
     fn bootstrap_with_config(world_seed: u64, node_id: u64, config: PopulationConfig) -> Self {
+        config.validate();
         let region_id = identifiers::RegionId::new(node_id);
         let runtime = simulation_core::RegionRuntime::generate(world_seed, region_id);
         let start = simulation_core::first_passable_tile(&runtime.map);
@@ -607,7 +637,7 @@ impl RegionPopulation {
             last_completed_tick: None,
             pregnancies: HashMap::new(),
             genealogies: HashMap::new(),
-            next_newborn_id: region_id.value() * 1_000_000 + 500_000,
+            next_newborn_id: region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64,
             carrying_capacity: config.carrying_capacity(),
             world_seed,
             death_ticks: HashMap::new(),
@@ -941,6 +971,7 @@ impl RegionPopulation {
         node_id: u64,
         config: PopulationConfig,
     ) -> Option<Self> {
+        config.validate();
         let checkpoint = persistence::Checkpoint::from_bytes(bytes).ok()?;
         let payload = checkpoint.decode_population().ok()?;
         let region_id = identifiers::RegionId::new(node_id);
@@ -973,7 +1004,7 @@ impl RegionPopulation {
         }
         let mut regions = HashMap::new();
         regions.insert(region_id, runtime);
-        let newborn_base = region_id.value() * 1_000_000 + 500_000;
+        let newborn_base = region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64;
         // A restored checkpoint may already contain newborns from
         // before the restart — start past whichever is higher so a
         // freshly-assigned ID can never collide with one already in use.
@@ -1675,6 +1706,7 @@ mod tests {
         record_to_individual, replay_snapshot_path, report_port, resolve_peer_addr,
         resolve_peer_addr_with_timeout, should_ack_region, write_replay_snapshot,
         PopulationConfig, RegionPopulation, RegionTickReport, FOUNDERS_PER_REGION,
+        NEWBORN_ID_BASE_OFFSET,
     };
     use platforms_linux::FilesystemStorage;
     use std::collections::HashMap;
@@ -1995,6 +2027,28 @@ mod tests {
                 config.carrying_capacity()
             );
         }
+    }
+
+    #[test]
+    fn bootstrap_with_config_rejects_a_founders_per_region_that_would_collide_with_newborn_ids() {
+        // Reproduces a real gap an adversarial review found: nothing
+        // validated `founders_per_region` against the newborn ID base
+        // offset (region*1_000_000 + 500_000) — a large enough value
+        // would let a founder's own ID collide with the newborn ID
+        // space, and separately could overflow `carrying_capacity`'s
+        // `founders_per_region * 2` for an absurd enough input.
+        let config = PopulationConfig {
+            founders_per_region: NEWBORN_ID_BASE_OFFSET,
+            ..PopulationConfig::default()
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            RegionPopulation::bootstrap_with_config(1, 1, config)
+        }));
+        assert!(
+            result.is_err(),
+            "a founders_per_region at the newborn ID base offset must be rejected, not silently \
+             accepted into an ID-colliding configuration"
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! tick (search effort/exploration) — if scarcity changes behaviour,
 //! these should differ even if overall survival doesn't.
 
-use crate::{first_passable_tile, ENERGY_RESTORED_PER_UNIT_FOOD, FOOD_SENSING_RANGE};
+use crate::{energy_restored_per_unit_food, first_passable_tile, FOOD_SENSING_RANGE};
 use biology::{
     apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,
     BiologicalState, MetabolicConfig, RewardWeights, Traits,
@@ -168,12 +168,12 @@ pub fn run_and_measure(
             let _ = ind.biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
             let _ = ind.biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
             if matches!(action.kind, ActionKind::Ingest) {
-                let consumed = food.consume_at(ind.position.x, ind.position.y, 0.3);
-                if consumed > 0.0 {
+                let (consumed, kind) = food.consume_at_with_kind(ind.position.x, ind.position.y, 0.3);
+                if let Some(kind) = kind.filter(|_| consumed > 0.0) {
                     let _ = ind.biology.adjust_hunger(-consumed);
                     let _ = ind
                         .biology
-                        .adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+                        .adjust_energy(consumed * energy_restored_per_unit_food(kind));
                     if ind.ticks_to_first_ingest.is_none() {
                         ind.ticks_to_first_ingest = Some(tick);
                     }

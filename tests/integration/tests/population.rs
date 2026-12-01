@@ -16,7 +16,7 @@ use biology::{
     BiologicalState, LifespanRange, MetabolicConfig, RewardWeights, Sex, Traits,
 };
 use brain_api::{Brain, BrainSnapshot, Experience};
-use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
+use ecology::{ForageSignal, ForagingConfig, ForagingGrid, ResourceKind};
 use genome::MutationConfig;
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use identifiers::{IndividualId, RegionId};
@@ -62,9 +62,17 @@ const FOOD_SENSING_RANGE: u32 = 12;
 /// Energy restored per unit of food actually consumed at a real patch —
 /// the restoration side of the energy budget (previously missing
 /// entirely here: energy only ever drained, Ingest only ever restored
-/// hunger). See `cognitive_evolution_experiment.rs`'s identically-named
-/// constant for the calibration rationale.
-const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
+/// hunger). Split by `ResourceKind::is_hunted`, mirroring
+/// `crates/simulation-core::energy_restored_per_unit_food` (duplicated
+/// rather than shared — this test deliberately runs its own tick loop,
+/// per this file's module doc).
+fn energy_restored_per_unit_food(kind: ResourceKind) -> f32 {
+    if kind.is_hunted() {
+        0.12
+    } else {
+        0.05
+    }
+}
 
 struct RegionRuntime {
     map: RegionMap,
@@ -154,10 +162,10 @@ fn apply_tick_biology(
     let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
     let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
     if matches!(action.kind, ActionKind::Ingest) {
-        let consumed = food.consume_at(position.x, position.y, 0.3);
-        if consumed > 0.0 {
+        let (consumed, kind) = food.consume_at_with_kind(position.x, position.y, 0.3);
+        if let Some(kind) = kind.filter(|_| consumed > 0.0) {
             let _ = biology.adjust_hunger(-consumed);
-            let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+            let _ = biology.adjust_energy(consumed * energy_restored_per_unit_food(kind));
         }
     }
     apply_metabolic_consequences(biology, &MetabolicConfig::default());

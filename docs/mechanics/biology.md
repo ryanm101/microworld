@@ -148,26 +148,38 @@ As of this fix, `energy` is no longer a drain-only field. This project's
 tick loops only ever subtracted from `energy` — nothing restored it, so
 every individual eventually died of exhaustion regardless of brain
 quality, independent of food. The real fix: successfully `Ingest`ing
-from an actual food patch (`ecology::ForagingGrid::consume_at`, see
-`docs/mechanics/ecology.md`'s "Terrain-aware foraging" section) now
-restores `energy` by `consumed * ENERGY_RESTORED_PER_UNIT_FOOD`
-(currently a per-experiment constant in
-`applications/experiment-runner/src/cognitive_evolution_experiment.rs`,
-not yet promoted to a shared `biology` config — a reasonable next step
-if/when other tick loops adopt real foraging too) in addition to the
-existing hunger reduction. `BiologicalState::adjust_energy`'s own
-`0.0..=1.0` clamp means over-restoring is harmless, so this constant
-only needs to be "generous enough that reaching food is clearly worth
-it," not precisely tuned.
+from an actual food patch (`ecology::ForagingGrid::consume_at_with_kind`,
+see `docs/mechanics/ecology.md`'s "Terrain-aware foraging" section) now
+restores `energy` by `consumed * energy_restored_per_unit_food(kind)`
+in addition to the existing hunger reduction.
 
-**Known, named gap:** `crates/biology/tests/checkpoint_b3_brain_loop.rs`
-and `tests/integration/tests/population.rs` (Phase B's original tick
-loops) still use the old single-shared-pool model and still never
-restore energy — only `applications/experiment-runner`'s cognitive-
-evolution experiment has been migrated to real per-tile foraging so
-far. Re-wiring the others is legitimate, separate follow-up work, not
-silently left broken (they still build and pass; their behavior is
-just not yet "real hunter-gatherer foraging").
+The restored amount is split by `ecology::ResourceKind::is_hunted`:
+hunted kinds (animal biomass, fish) restore more energy per unit than
+gathered kinds (plants, water) — a real tradeoff, not a strictly
+dominant option, since hunted kinds are already the lower-weight/rarer
+choice on most terrain (see `foraging_kinds_for`). This is every tick
+loop's *own* `energy_restored_per_unit_food` function (duplicated
+per-crate/per-binary rather than shared through one dependency — see
+`crates/simulation-core::energy_restored_per_unit_food`'s doc comment
+for why), so there is no single place to retune this value; each
+duplicate needs updating together if the split itself changes. As of
+this doc's last update, every real tick loop in the workspace
+(`crates/simulation-core` — i.e. `applications/region-node`'s live
+path — and every `applications/experiment-runner` experiment, plus the
+two capstone test files below) has been migrated onto
+`consume_at_with_kind` and this per-kind split; none still use a flat,
+kind-blind value. `BiologicalState::adjust_energy`'s own `0.0..=1.0`
+clamp means over-restoring is harmless, so neither value needs to be
+precisely tuned, just "generous enough that reaching food is clearly
+worth it."
+
+`crates/biology/tests/checkpoint_b3_brain_loop.rs` and
+`tests/integration/tests/population.rs` (Phase B's original capstone
+tick loops) each still run their own standalone implementation of this
+logic rather than sharing `simulation_core`'s or
+`experiment-runner`'s — that duplication itself is accepted, intentional
+(each proves the real wiring independently, per their own module docs),
+not a gap to close.
 
 ### `CognitiveEnergyCostConfig` — brain complexity's energy cost (added for SPEC-cognitive-evolution.md §24.8)
 

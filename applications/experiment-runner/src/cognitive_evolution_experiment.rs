@@ -28,7 +28,7 @@
 //! schema is a separate, identified follow-up.
 
 use crate::{
-    first_passable_tile, splitmix64, ENERGY_RESTORED_PER_UNIT_FOOD, FOOD_SENSING_RANGE,
+    energy_restored_per_unit_food, first_passable_tile, splitmix64, FOOD_SENSING_RANGE,
 };
 use biology::{
     apply_cognitive_energy_cost, apply_metabolic_consequences, calculate_reward, generate_founders,
@@ -510,15 +510,16 @@ pub fn run_and_measure(
                 // ambiently available. A tile with no patch returns 0.0
                 // (ForagingGrid::consume_at), so this is also the
                 // negative case: Ingest away from food is a no-op.
-                let consumed = region.food.consume_at(ind.position.x, ind.position.y, 0.3);
-                if consumed > 0.0 {
+                let (consumed, kind) =
+                    region.food.consume_at_with_kind(ind.position.x, ind.position.y, 0.3);
+                if let Some(kind) = kind.filter(|_| consumed > 0.0) {
                     let _ = ind.biology.adjust_hunger(-consumed);
                     // The energy-restoration mechanic that was missing
                     // entirely before this fix: successfully eating
                     // real food restores energy, not just hunger.
                     let _ = ind
                         .biology
-                        .adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+                        .adjust_energy(consumed * energy_restored_per_unit_food(kind));
                 }
             }
             if let Some(genome) = &ind.genome {
@@ -947,8 +948,11 @@ mod tests {
         // if something was actually consumed.
         if consumed > 0.0 {
             biology.adjust_hunger(-consumed).unwrap();
+            // Unreachable in this test (consumed is always 0.0 above) —
+            // the kind only matters when something was actually eaten,
+            // so any kind is fine here.
             biology
-                .adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD)
+                .adjust_energy(consumed * energy_restored_per_unit_food(ecology::ResourceKind::Vegetation))
                 .unwrap();
         }
         assert_eq!(
@@ -991,14 +995,14 @@ mod tests {
         biology.adjust_energy(-0.5).unwrap();
         let before = biology;
 
-        let consumed = food.consume_at(tx, ty, 0.3);
+        let (consumed, kind) = food.consume_at_with_kind(tx, ty, 0.3);
         assert!(
             consumed > 0.0,
             "expected to actually consume food at the located patch"
         );
         biology.adjust_hunger(-consumed).unwrap();
         biology
-            .adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD)
+            .adjust_energy(consumed * energy_restored_per_unit_food(kind.expect("consumed > 0.0 implies a kind was present")))
             .unwrap();
 
         assert!(
