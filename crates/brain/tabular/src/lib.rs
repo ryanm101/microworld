@@ -587,21 +587,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn default_max_q_table_entries_worst_case_fits_an_embedded_ram_budget() {
-        // Each (state, action) pair is stored in *two* maps (`q_values`
-        // and `last_written_at`), so worst-case bytes is double the raw
-        // key+value size per entry. This is a conservative overestimate
-        // (uses the host's 8-byte `usize`/`u64`, not the ESP32's 4-byte
-        // `usize`; ignores HashMap's own per-slot bookkeeping, which
-        // only adds more margin) — the point is pinning an upper bound,
-        // not a byte-exact prediction.
-        let key_size =
-            std::mem::size_of::<[i8; senses::TOTAL_LEN]>() + std::mem::size_of::<usize>();
+    /// Worst-case byte footprint of one individual's Q-table at
+    /// capacity, on a given `usize` width. Shared by the single-
+    /// individual and aggregate-population budget tests below so the
+    /// two can never silently drift onto different formulas.
+    ///
+    /// Three structures hold one entry each per (state, action) pair --
+    /// `q_values`, `last_written_at`, and `write_order` (the
+    /// `BTreeSet<(u64, QKey)>` added for O(log n) eviction; see
+    /// `record_write`'s doc comment) -- not two. This undercounts by
+    /// ignoring `HashMap`/`BTreeSet`'s own per-slot/per-node bookkeeping
+    /// (which only adds more margin, not less) and, when `usize_bytes`
+    /// is 8, overcounts relative to the ESP32's real 4-byte `usize` --
+    /// the point is pinning a believable bound, not a byte-exact
+    /// prediction.
+    fn worst_case_q_table_bytes(entries: usize, usize_bytes: usize) -> usize {
+        let key_size = senses::TOTAL_LEN + usize_bytes;
         let q_values_entry = key_size + std::mem::size_of::<f32>();
         let last_written_entry = key_size + std::mem::size_of::<u64>();
-        let worst_case_bytes =
-            TabularConfig::default().max_q_table_entries * (q_values_entry + last_written_entry);
+        let write_order_entry = std::mem::size_of::<u64>() + key_size;
+        entries * (q_values_entry + last_written_entry + write_order_entry)
+    }
+
+    #[test]
+    fn default_max_q_table_entries_worst_case_fits_an_embedded_ram_budget() {
+        let worst_case_bytes = worst_case_q_table_bytes(
+            TabularConfig::default().max_q_table_entries,
+            std::mem::size_of::<usize>(),
+        );
 
         // One individual's Q-table alone must stay well under 1 MiB, to
         // leave real headroom for everything else sharing the ESP32-S3's
@@ -613,6 +626,55 @@ mod tests {
              for a single individual's Q-table alone",
             TabularConfig::default().max_q_table_entries,
             worst_case_bytes
+        );
+    }
+
+    /// The test the single-individual budget above can't catch:
+    /// per-individual footprint times *population* against the real
+    /// ESP32-S3-N16R8's 8 MiB of PSRAM. A single individual fitting in
+    /// under 1 MiB says nothing about whether a whole region's founders
+    /// fit -- and at this crate's current defaults, on the real 32-bit
+    /// target, they do not: 20 founders (region-node's
+    /// `FOUNDERS_PER_REGION`) at 2,000 Q-table entries each come to
+    /// ~8.5 MiB for Q-tables alone, before geography, the consensus
+    /// log, network buffers, or any population growth from reproduction
+    /// (not yet wired into region-node's live loop, but planned).
+    ///
+    /// This intentionally fails today rather than silently passing --
+    /// the max_q_table_entries/FOUNDERS_PER_REGION combination needs an
+    /// explicit decision (lower the per-individual cap, cap population,
+    /// or both) before real ESP32 hardware is in the loop, not a
+    /// surprise out-of-memory crash on first boot. See
+    /// `docs/hardware/flash-and-memory-budget.md`.
+    #[test]
+    #[ignore = "intentionally red: documents a real, currently-unresolved \
+                capacity problem (population x Q-table cap exceeds the \
+                ESP32-S3's 8 MiB PSRAM) pending a product decision on \
+                max_q_table_entries vs. FOUNDERS_PER_REGION -- see \
+                docs/hardware/flash-and-memory-budget.md. Un-ignore once \
+                that decision lands and the numbers below are updated to \
+                match."]
+    fn founder_population_worst_case_fits_the_esp32_s3_psram_budget() {
+        const FOUNDERS_PER_REGION: usize = 20; // region-node's own constant; kept in sync manually, there's no shared crate to import it from here
+        const ESP32_S3_PSRAM_BYTES: usize = 8 * 1024 * 1024;
+        const USIZE_BYTES_ON_ESP32: usize = 4; // Xtensa is a 32-bit target
+
+        let per_individual = worst_case_q_table_bytes(
+            TabularConfig::default().max_q_table_entries,
+            USIZE_BYTES_ON_ESP32,
+        );
+        let population_total = per_individual * FOUNDERS_PER_REGION;
+
+        assert!(
+            population_total < ESP32_S3_PSRAM_BYTES,
+            "{FOUNDERS_PER_REGION} founders x {} Q-table entries each = {:.2} MiB of \
+             worst-case Q-table memory alone, which does not fit in the ESP32-S3's \
+             {} MiB of PSRAM (let alone leave room for geography/consensus \
+             log/network buffers or future population growth) -- lower \
+             max_q_table_entries, lower founder/population count, or both",
+            TabularConfig::default().max_q_table_entries,
+            population_total as f64 / (1024.0 * 1024.0),
+            ESP32_S3_PSRAM_BYTES / (1024 * 1024),
         );
     }
 
