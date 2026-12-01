@@ -54,12 +54,14 @@ reset:
 	podman-compose -f deployments/containers/compose.yaml up -d --build
 	# Best-effort: observatory-api's bind-mounted view of
 	# data/replay-snapshots can go stale across a reset that recreates
-	# the directory's contents out from under a long-running process —
-	# forcing a real stop+recreate (not just `restart`, which was
-	# observed to sometimes leave the stale view in place) refreshes it.
+	# the directory's contents out from under a long-running process.
+	# `podman-compose stop` + `up -d` was observed to sometimes still
+	# leave the stale container in place (podman-compose can skip
+	# recreation even when told to) — an actual `rm -f` of the container
+	# before `up -d` is what reliably forces a genuine fresh one.
 	# Harmless/no-op if the observability stack isn't up; it's optional
 	# and never required for the simulation itself to run.
-	-podman-compose -f deployments/observability/compose.yaml stop observatory-api
+	-podman rm -f observability_observatory-api_1
 	-podman-compose -f deployments/observability/compose.yaml up -d observatory-api
 
 demo:
