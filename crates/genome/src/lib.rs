@@ -15,6 +15,11 @@
 
 use biology::{LifespanRange, Traits};
 
+/// Number of heritable genes in a [`Genome`] — one per `Traits` field.
+/// Named so `genes()`/`from_genes()` and the recombination/mutation
+/// loops don't each repeat the same bare `11`.
+const GENE_COUNT: usize = 11;
+
 /// Raw heritable gene values — unclamped, unlike `Traits`. Recombination
 /// and mutation can overshoot `Traits`'s valid ranges before the final
 /// `to_traits()` conversion clamps them back, exactly like founder
@@ -75,7 +80,7 @@ impl Genome {
         )
     }
 
-    fn genes(&self) -> [f32; 11] {
+    fn genes(&self) -> [f32; GENE_COUNT] {
         [
             self.strength,
             self.endurance,
@@ -91,7 +96,7 @@ impl Genome {
         ]
     }
 
-    fn from_genes(genes: [f32; 11]) -> Self {
+    fn from_genes(genes: [f32; GENE_COUNT]) -> Self {
         Self {
             strength: genes[0],
             endurance: genes[1],
@@ -154,8 +159,8 @@ pub fn recombine(a: &Genome, b: &Genome, seed: u64) -> Genome {
     let mut state = seed;
     let a_genes = a.genes();
     let b_genes = b.genes();
-    let mut child = [0.0f32; 11];
-    for i in 0..11 {
+    let mut child = [0.0f32; GENE_COUNT];
+    for i in 0..GENE_COUNT {
         let draw = splitmix64(&mut state);
         child[i] = if unit_f32(draw) < 0.5 {
             a_genes[i]
@@ -173,8 +178,8 @@ pub fn recombine(a: &Genome, b: &Genome, seed: u64) -> Genome {
 pub fn mutate(genome: &Genome, config: &MutationConfig, seed: u64) -> Genome {
     let mut state = seed;
     let genes = genome.genes();
-    let mut mutated = [0.0f32; 11];
-    for i in 0..11 {
+    let mut mutated = [0.0f32; GENE_COUNT];
+    for i in 0..GENE_COUNT {
         let decision_draw = splitmix64(&mut state);
         let perturbation_draw = splitmix64(&mut state);
         mutated[i] = if unit_f32(decision_draw) < config.mutation_rate {
