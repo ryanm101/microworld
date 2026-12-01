@@ -164,10 +164,17 @@ impl GenesisStorage {
         })
     }
 
+    /// Serializes a `DurableRecord`, mapping the (extremely unlikely)
+    /// encoding failure to an `io::Error` so callers can use `?`
+    /// uniformly alongside real I/O errors.
+    fn encode_durable_record(record: &DurableRecord) -> std::io::Result<Vec<u8>> {
+        postcard::to_allocvec(record)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
     fn append_durable_record(inner: &mut Inner, record: &DurableRecord) -> std::io::Result<()> {
         if let Some(file) = &mut inner.durable_file {
-            let bytes = postcard::to_allocvec(record)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let bytes = Self::encode_durable_record(record)?;
             use std::io::Write;
             file.write_all(&bytes)?;
             file.sync_all()?;
@@ -203,23 +210,17 @@ impl GenesisStorage {
             return Ok(());
         };
 
-        let to_io_err = |e: postcard::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
         let mut buffer = Vec::new();
         if let Some(vote) = inner.vote {
-            buffer.extend(postcard::to_allocvec(&DurableRecord::Vote(vote)).map_err(to_io_err)?);
+            buffer.extend(Self::encode_durable_record(&DurableRecord::Vote(vote))?);
         }
-        buffer.extend(
-            postcard::to_allocvec(&DurableRecord::Applied {
-                last_applied_log: inner.last_applied_log,
-                last_membership: inner.last_membership.clone(),
-                state_machine: Box::new(inner.state_machine.clone()),
-            })
-            .map_err(to_io_err)?,
-        );
+        buffer.extend(Self::encode_durable_record(&DurableRecord::Applied {
+            last_applied_log: inner.last_applied_log,
+            last_membership: inner.last_membership.clone(),
+            state_machine: Box::new(inner.state_machine.clone()),
+        })?);
         for entry in inner.log.values() {
-            buffer.extend(
-                postcard::to_allocvec(&DurableRecord::Entry(entry.clone())).map_err(to_io_err)?,
-            );
+            buffer.extend(Self::encode_durable_record(&DurableRecord::Entry(entry.clone()))?);
         }
 
         let tmp_path = PathBuf::from(format!("{}.compacting", path.display()));

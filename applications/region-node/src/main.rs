@@ -705,6 +705,33 @@ fn write_replay_snapshot_bytes(
     prune_old_snapshots(parent, keep)
 }
 
+/// Runs the disk-write half on the blocking pool and reports the
+/// outcome — pulled out of the main loop so that loop body reads as one
+/// call instead of an inline spawn+match. `bytes` is taken by value
+/// since the blocking closure must be `'static`.
+async fn write_replay_snapshot_in_background(
+    dir: String,
+    world_id: u64,
+    node_id: u64,
+    tick: u64,
+    bytes: Vec<u8>,
+    keep: usize,
+) {
+    let write_result = tokio::task::spawn_blocking(move || {
+        write_replay_snapshot_bytes(&dir, world_id, node_id, tick, &bytes, keep)
+    })
+    .await;
+    match write_result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!(
+            "region-node {node_id}: failed to write replay snapshot at tick {tick}: {e}"
+        ),
+        Err(e) => {
+            eprintln!("region-node {node_id}: replay snapshot write task panicked: {e}")
+        }
+    }
+}
+
 /// Convenience wrapper combining both halves synchronously — test-only;
 /// the real async main loop calls the two halves separately instead (see
 /// above), so this has no non-test caller.
@@ -1014,24 +1041,15 @@ async fn main() {
                             state.authorized_tick,
                             &population.individuals,
                         );
-                        let dir = dir.clone();
-                        let world_id = args.world_id;
-                        let node_id = args.node_id;
-                        let tick = state.authorized_tick;
-                        let keep = args.replay_snapshot_keep;
-                        let write_result = tokio::task::spawn_blocking(move || {
-                            write_replay_snapshot_bytes(&dir, world_id, node_id, tick, &bytes, keep)
-                        })
+                        write_replay_snapshot_in_background(
+                            dir.clone(),
+                            args.world_id,
+                            args.node_id,
+                            state.authorized_tick,
+                            bytes,
+                            args.replay_snapshot_keep,
+                        )
                         .await;
-                        match write_result {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => eprintln!(
-                                "region-node {node_id}: failed to write replay snapshot at tick {tick}: {e}"
-                            ),
-                            Err(e) => eprintln!(
-                                "region-node {node_id}: replay snapshot write task panicked: {e}"
-                            ),
-                        }
                     }
                 }
             }
