@@ -56,6 +56,16 @@ pub enum FromSnapshotError {
     },
 }
 
+/// Checks `found` against the one architecture tag this crate restores
+/// (`Linear`), shared by `from_snapshot` and `summarize` — both need
+/// the identical check before touching the payload bytes.
+fn check_architecture(found: brain_api::BrainArchitecture) -> Result<(), FromSnapshotError> {
+    if found != brain_api::BrainArchitecture::Linear {
+        return Err(FromSnapshotError::WrongArchitecture { found });
+    }
+    Ok(())
+}
+
 type Weights = [[f32; TOTAL_LEN]; ALL_ACTIONS.len()];
 type Biases = [f32; ALL_ACTIONS.len()];
 
@@ -100,11 +110,7 @@ impl LinearBrain {
         seed: u64,
         config: LinearConfig,
     ) -> Result<Self, FromSnapshotError> {
-        if snapshot.architecture != brain_api::BrainArchitecture::Linear {
-            return Err(FromSnapshotError::WrongArchitecture {
-                found: snapshot.architecture,
-            });
-        }
+        check_architecture(snapshot.architecture)?;
         let (weight_rows, biases): (Vec<Vec<f32>>, Vec<f32>) =
             postcard::from_bytes(&snapshot.payload).map_err(|err| FromSnapshotError::Decode {
                 message: err.to_string(),
@@ -152,11 +158,7 @@ impl LinearBrain {
     pub fn summarize(
         snapshot: &brain_api::BrainSnapshot,
     ) -> Result<brain_api::CognitiveSummary, FromSnapshotError> {
-        if snapshot.architecture != brain_api::BrainArchitecture::Linear {
-            return Err(FromSnapshotError::WrongArchitecture {
-                found: snapshot.architecture,
-            });
-        }
+        check_architecture(snapshot.architecture)?;
         let (weight_rows, _biases): (Vec<Vec<f32>>, Vec<f32>) =
             postcard::from_bytes(&snapshot.payload).map_err(|err| FromSnapshotError::Decode {
                 message: err.to_string(),

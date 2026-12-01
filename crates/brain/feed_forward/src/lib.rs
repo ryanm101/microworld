@@ -62,6 +62,32 @@ pub enum FromSnapshotError {
     WrongRowLength { found: usize, expected: usize },
 }
 
+/// Checks every row in `rows` has exactly `expected` entries, used by
+/// `from_snapshot` for both `w1` (against `TOTAL_LEN`) and `w2`
+/// (against `config.hidden_size`) — the same shape check, just against
+/// two different expected widths.
+fn validate_row_lengths(rows: &[Vec<f32>], expected: usize) -> Result<(), FromSnapshotError> {
+    for row in rows {
+        if row.len() != expected {
+            return Err(FromSnapshotError::WrongRowLength {
+                found: row.len(),
+                expected,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks `found` against the one architecture tag this crate restores
+/// (`FeedForward`), shared by `from_snapshot` and `summarize` — both
+/// need the identical check before touching the payload bytes.
+fn check_architecture(found: brain_api::BrainArchitecture) -> Result<(), FromSnapshotError> {
+    if found != brain_api::BrainArchitecture::FeedForward {
+        return Err(FromSnapshotError::WrongArchitecture { found });
+    }
+    Ok(())
+}
+
 type SerializedPayload = (
     Vec<Vec<f32>>, // w1: [hidden_size][TOTAL_LEN]
     Vec<f32>,      // b1: [hidden_size]
@@ -126,11 +152,7 @@ impl FeedForwardBrain {
         seed: u64,
         config: FeedForwardConfig,
     ) -> Result<Self, FromSnapshotError> {
-        if snapshot.architecture != brain_api::BrainArchitecture::FeedForward {
-            return Err(FromSnapshotError::WrongArchitecture {
-                found: snapshot.architecture,
-            });
-        }
+        check_architecture(snapshot.architecture)?;
         let (w1, b1, w2, b2): SerializedPayload =
             postcard::from_bytes(&snapshot.payload).map_err(|err| FromSnapshotError::Decode {
                 message: err.to_string(),
@@ -142,28 +164,14 @@ impl FeedForwardBrain {
                 expected: config.hidden_size,
             });
         }
-        for row in &w1 {
-            if row.len() != TOTAL_LEN {
-                return Err(FromSnapshotError::WrongRowLength {
-                    found: row.len(),
-                    expected: TOTAL_LEN,
-                });
-            }
-        }
+        validate_row_lengths(&w1, TOTAL_LEN)?;
         if w2.len() != ALL_ACTIONS.len() || b2.len() != ALL_ACTIONS.len() {
             return Err(FromSnapshotError::WrongActionCount {
                 found: w2.len().max(b2.len()),
                 expected: ALL_ACTIONS.len(),
             });
         }
-        for row in &w2 {
-            if row.len() != config.hidden_size {
-                return Err(FromSnapshotError::WrongRowLength {
-                    found: row.len(),
-                    expected: config.hidden_size,
-                });
-            }
-        }
+        validate_row_lengths(&w2, config.hidden_size)?;
         let mut b2_arr = [0.0; ALL_ACTIONS.len()];
         b2_arr.copy_from_slice(&b2);
 
@@ -191,11 +199,7 @@ impl FeedForwardBrain {
     pub fn summarize(
         snapshot: &brain_api::BrainSnapshot,
     ) -> Result<brain_api::CognitiveSummary, FromSnapshotError> {
-        if snapshot.architecture != brain_api::BrainArchitecture::FeedForward {
-            return Err(FromSnapshotError::WrongArchitecture {
-                found: snapshot.architecture,
-            });
-        }
+        check_architecture(snapshot.architecture)?;
         let (_w1, _b1, w2, _b2): SerializedPayload = postcard::from_bytes(&snapshot.payload)
             .map_err(|err| FromSnapshotError::Decode {
                 message: err.to_string(),
