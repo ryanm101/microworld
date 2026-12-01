@@ -429,6 +429,22 @@ impl PopulationConfig {
         }
     }
 
+    /// Maximum living population reproduction is allowed to grow this
+    /// region to. Deliberately *above* `founders_per_region`, not equal
+    /// to it: a cap exactly at the founder count means the population
+    /// starts "at capacity" and conception can never be attempted until
+    /// the first death opens a slot — directly fighting the ~2,000-tick
+    /// gestation clock (`reproduction::FertilityConfig::default()`)
+    /// instead of giving it a head start. 2x uses exactly the headroom
+    /// `docs/hardware/flash-and-memory-budget.md` already reasoned
+    /// about and left unused (500-entry Q-tables at 20 founders sits at
+    /// ~2.1 MiB, under half of the ESP32-S3's 8 MiB PSRAM budget "so
+    /// there's real headroom left ... for population growth" — this is
+    /// that growth actually happening, not a new, unbudgeted risk).
+    fn carrying_capacity(self) -> u32 {
+        self.founders_per_region * 2
+    }
+
     /// Prints the real worst-case memory consequence of this config —
     /// informational, not a hard gate (a Linux dev host's RAM budget is
     /// nothing like the ESP32-S3's 8 MiB of PSRAM, so there's no single
@@ -509,6 +525,39 @@ struct RegionPopulation {
     /// The highest authorized tick this node has actually finished
     /// advancing its own population through.
     last_completed_tick: Option<u64>,
+    /// In-progress pregnancies, keyed by mother. Not part of
+    /// `simulation_core::SimIndividual` (shared with other binaries/
+    /// tests that have no reason to carry reproduction state) — tracked
+    /// here instead, alongside this struct's other population-level
+    /// bookkeeping. Not persisted across a restart: an in-flight
+    /// pregnancy lost on restart is an accepted, narrow limitation, the
+    /// same way `last_completed_tick` already resets.
+    pregnancies: HashMap<identifiers::IndividualId, reproduction::Pregnancy>,
+    /// Parentage/generation for every individual this node has created
+    /// via birth. Founders have no entry here — generation 0, no
+    /// recorded parents, matching `individual_to_record`'s existing
+    /// `genealogy: None` for them.
+    genealogies: HashMap<identifiers::IndividualId, reproduction::Genealogy>,
+    /// Next ID to assign to a newborn in this region. Starts at
+    /// `region*1_000_000 + 500_000` — founders occupy
+    /// `region*1_000_000 .. +founders_per_region` (see
+    /// `biology::founders::generate_founders_with`'s doc comment), so
+    /// this reserves the upper half of the region's 1-million-ID block
+    /// for births, comfortably more than `carrying_capacity` will ever
+    /// need.
+    next_newborn_id: u64,
+    /// Maximum living population this region allows via reproduction.
+    /// Unbounded reproduction is a real resource-exhaustion bug, not a
+    /// biologically meaningful outcome — this node runs forever, unlike
+    /// a bounded-tick experiment, so it needs its own cap even though
+    /// `applications/experiment-runner`'s baseline (B5.3) wiring
+    /// doesn't have one.
+    carrying_capacity: u32,
+    /// The world seed this population was generated from — kept around
+    /// so a newborn's RNG derivation stays seed-deterministic (same
+    /// seed, same run of births) rather than depending only on the
+    /// child's ID.
+    world_seed: u64,
 }
 
 impl RegionPopulation {
@@ -548,6 +597,11 @@ impl RegionPopulation {
             regions,
             individuals,
             last_completed_tick: None,
+            pregnancies: HashMap::new(),
+            genealogies: HashMap::new(),
+            next_newborn_id: region_id.value() * 1_000_000 + 500_000,
+            carrying_capacity: config.carrying_capacity(),
+            world_seed,
         }
     }
 
@@ -580,7 +634,162 @@ impl RegionPopulation {
                 tick,
             );
         }
+        // Without this, every founder is a fixed, non-renewable
+        // resource: this node has no other source of individuals, so a
+        // population with zero reproduction is guaranteed to reach zero
+        // eventually no matter how good foraging behavior is — deaths
+        // only ever subtract, nothing ever adds.
+        self.handle_conception(tick);
+        self.handle_births(tick);
         self.last_completed_tick = Some(tick);
+    }
+
+    /// Pairs an eligible female with an eligible male in this region and
+    /// starts a pregnancy — same shape as `applications/experiment-runner`'s
+    /// B5.3 reproduction wiring, single-region (this node only ever has
+    /// its own region's individuals on hand). Capped at
+    /// `carrying_capacity`: unbounded reproduction is a real memory-
+    /// exhaustion bug on a node that runs forever, not a biologically
+    /// meaningful outcome (see `culture_experiment.rs`'s own comment on
+    /// the ~9GB RSS incident this exact pattern caused there).
+    fn handle_conception(&mut self, tick: u64) {
+        if self.living_count() >= self.carrying_capacity as usize {
+            return;
+        }
+        let fertility_config = reproduction::FertilityConfig::default();
+        let eligible_females: Vec<usize> = self
+            .individuals
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| {
+                i.biology.sex() == biology::Sex::Female
+                    && i.biology.is_alive()
+                    && !i.biology.is_pregnant()
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        for female_idx in eligible_females {
+            let father_idx = self.individuals.iter().enumerate().position(|(idx, i)| {
+                idx != female_idx
+                    && i.biology.sex() == biology::Sex::Male
+                    && i.biology.is_alive()
+                    && reproduction::can_conceive(
+                        self.individuals[female_idx].biology.is_alive(),
+                        self.individuals[female_idx].biology.is_pregnant(),
+                        self.individuals[female_idx].traits.fertility,
+                        i.biology.is_alive(),
+                        i.traits.fertility,
+                        &fertility_config,
+                    )
+                    .is_ok()
+            });
+            let Some(father_idx) = father_idx else {
+                continue;
+            };
+            let mother_id = self.individuals[female_idx].id;
+            let father_id = self.individuals[father_idx].id;
+            let _ = self.individuals[female_idx].biology.set_pregnant(true);
+            self.pregnancies.insert(
+                mother_id,
+                reproduction::Pregnancy {
+                    mother: mother_id,
+                    father: father_id,
+                    conceived_tick: tick,
+                },
+            );
+        }
+    }
+
+    /// Delivers every pregnancy whose gestation has completed. A
+    /// newborn is a brand-new individual with inherited (recombined,
+    /// mutated) traits and recorded genealogy, but a fresh brain and
+    /// fresh spatial memory — never inherited, see `reproduction`'s own
+    /// module doc for why.
+    fn handle_births(&mut self, tick: u64) {
+        let fertility_config = reproduction::FertilityConfig::default();
+        let mutation_config = genome::MutationConfig::default();
+        let lifespan_range = biology::LifespanRange::default();
+        let region_id = *self
+            .regions
+            .keys()
+            .next()
+            .expect("a region-node always has exactly its own region");
+
+        let ready_mothers: Vec<identifiers::IndividualId> = self
+            .pregnancies
+            .iter()
+            .filter(|(mother_id, pregnancy)| {
+                let Some(mother) = self.individuals.iter().find(|i| i.id == **mother_id) else {
+                    return false;
+                };
+                // A mother who died mid-gestation does not give birth —
+                // nothing else clears her pregnancy, so without this
+                // check a dead mother would still appear to give birth.
+                mother.biology.is_alive() && pregnancy.is_ready_to_give_birth(tick, &fertility_config)
+            })
+            .map(|(mother_id, _)| *mother_id)
+            .collect();
+
+        for mother_id in ready_mothers {
+            let pregnancy = self
+                .pregnancies
+                .remove(&mother_id)
+                .expect("mother_id came from iterating self.pregnancies above");
+            let Some(mother_idx) = self.individuals.iter().position(|i| i.id == mother_id) else {
+                continue;
+            };
+            let Some(father) = self.individuals.iter().find(|i| i.id == pregnancy.father) else {
+                continue;
+            };
+            let mother_generation = self.genealogies.get(&mother_id).map_or(0, |g| g.generation);
+            let father_generation = self
+                .genealogies
+                .get(&pregnancy.father)
+                .map_or(0, |g| g.generation);
+
+            let child_id = identifiers::IndividualId::new(self.next_newborn_id);
+            self.next_newborn_id += 1;
+            let mut birth_seed_state = self.world_seed ^ child_id.value();
+            let birth_seed = splitmix64(&mut birth_seed_state);
+
+            let newborn = reproduction::give_birth(
+                &pregnancy,
+                tick,
+                &self.individuals[mother_idx].traits,
+                &father.traits,
+                child_id,
+                region_id,
+                mother_generation.max(father_generation) + 1,
+                &mutation_config,
+                &lifespan_range,
+                birth_seed,
+                &fertility_config,
+            )
+            .expect("gestation readiness was just checked by the ready_mothers filter above");
+
+            let _ = self.individuals[mother_idx].biology.set_pregnant(false);
+            self.genealogies.insert(child_id, newborn.genealogy);
+
+            let start = simulation_core::first_passable_tile(
+                &self
+                    .regions
+                    .get(&region_id)
+                    .expect("this node's own region always exists")
+                    .map,
+            );
+            self.individuals.push(simulation_core::SimIndividual {
+                id: child_id,
+                region: region_id,
+                position: start,
+                traits: newborn.traits,
+                biology: newborn.biology,
+                brain: Box::new(brain_tabular::TabularBrain::with_defaults(
+                    self.world_seed ^ child_id.value().wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                )),
+                pending: None,
+                spatial_memory: memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            });
+        }
     }
 
     fn living_count(&self) -> usize {
@@ -663,18 +872,49 @@ impl RegionPopulation {
         }
         let mut regions = HashMap::new();
         regions.insert(region_id, runtime);
+        let newborn_base = region_id.value() * 1_000_000 + 500_000;
+        // A restored checkpoint may already contain newborns from
+        // before the restart — start past whichever is higher so a
+        // freshly-assigned ID can never collide with one already in use.
+        let next_newborn_id = individuals
+            .iter()
+            .map(|i| i.id.value())
+            .max()
+            .map_or(newborn_base, |highest| highest.max(newborn_base) + 1);
         Some(Self {
             regions,
             individuals,
             last_completed_tick: Some(checkpoint.captured_tick),
+            pregnancies: HashMap::new(),
+            genealogies: HashMap::new(),
+            next_newborn_id,
+            carrying_capacity: config.carrying_capacity(),
+            world_seed,
         })
     }
 }
 
+/// Same splitmix64 mixing function `applications/experiment-runner` and
+/// `crates/ecology` each already define privately — deterministic RNG
+/// from a single `u64` state, not shared as a public crate since every
+/// user so far has needed only this.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Converts one in-process individual into its durable checkpoint
-/// shape. `genealogy` is always `None` here since this pass doesn't
-/// wire reproduction — every individual region-node creates is a
-/// founder.
+/// shape. `genealogy` is always `None` here even for a born (not
+/// founder) individual — `RegionPopulation`'s own `genealogies` map
+/// (in-memory only, not plumbed through this free function) is the
+/// real record used for computing a newborn's own children's
+/// generation; this is only a known, accepted display-accuracy gap
+/// (a restored-from-checkpoint descendant shows as generation 0 in the
+/// replay UI after a restart, not its true depth), not a correctness
+/// gap in reproduction itself.
 fn individual_to_record(
     region: identifiers::RegionId,
     ind: &simulation_core::SimIndividual,
@@ -1181,7 +1421,10 @@ async fn main() {
                     population.living_count()
                 );
                 if let Some(dir) = &args.replay_snapshot_dir {
-                    if state.authorized_tick % args.replay_snapshot_interval == 0 {
+                    if state
+                        .authorized_tick
+                        .is_multiple_of(args.replay_snapshot_interval)
+                    {
                         // Serializing is pure/in-memory and cheap to do
                         // inline; only the actual disk write goes to the
                         // blocking pool (see replay_snapshot_bytes's doc
@@ -1493,6 +1736,34 @@ mod tests {
     }
 
     #[test]
+    fn a_real_population_eventually_produces_a_birth_with_default_fertility_config() {
+        // Reproduces a real bug: this binary never called into
+        // `reproduction` at all, so a founder population was a fixed,
+        // non-renewable resource — guaranteed to reach zero eventually
+        // no matter how good foraging behavior was, since nothing ever
+        // added to it. `FertilityConfig::default()`'s 2,000-tick
+        // gestation means a birth can't appear before tick 2,000 even
+        // in the best case (instant conception at tick 0), so this runs
+        // comfortably past that.
+        let mut population = RegionPopulation::bootstrap(7, 1);
+        let initial_count = population.individuals.len();
+        for tick in 1..=2_500 {
+            population.advance_one_tick(tick);
+        }
+        assert!(
+            population.individuals.len() > initial_count,
+            "expected at least one birth within 2,500 ticks (founders: {initial_count}, \
+             final: {}); either every eligible pair died before gestation completed, or \
+             reproduction isn't actually running",
+            population.individuals.len()
+        );
+        assert!(
+            !population.genealogies.is_empty(),
+            "a birth must record genealogy for its newborn"
+        );
+    }
+
+    #[test]
     fn region_tick_report_round_trips_through_postcard() {
         let report = RegionTickReport {
             region_id: 4,
@@ -1529,6 +1800,28 @@ mod tests {
             max_q_table_entries: 7,
         };
         assert_eq!(config.tabular_config().max_q_table_entries, 7);
+    }
+
+    #[test]
+    fn carrying_capacity_is_strictly_above_founders_per_region() {
+        // Reproduces a real bug: a cap exactly equal to the founder
+        // count means the population starts "at capacity" on day one,
+        // so `handle_conception` refuses to even attempt conception
+        // until the first death opens a slot — needlessly racing the
+        // ~2,000-tick gestation clock instead of giving it a head
+        // start. Must stay strictly greater for any founders_per_region
+        // value, not just the default.
+        for founders_per_region in [1, 5, 20, 100] {
+            let config = PopulationConfig {
+                founders_per_region,
+                ..PopulationConfig::default()
+            };
+            assert!(
+                config.carrying_capacity() > founders_per_region,
+                "carrying_capacity ({}) must exceed founders_per_region ({founders_per_region})",
+                config.carrying_capacity()
+            );
+        }
     }
 
     #[test]

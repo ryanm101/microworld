@@ -19,6 +19,8 @@ migration = { path = "../../crates/migration" }
 geography = { path = "../../crates/geography" }
 motor = { path = "../../crates/motor" }
 memory = { path = "../../crates/memory" }
+reproduction = { path = "../../crates/reproduction" }
+genome = { path = "../../crates/genome" }
 openraft = { version = "0.9", features = ["serde"] }
 postcard.workspace = true
 serde.workspace = true
