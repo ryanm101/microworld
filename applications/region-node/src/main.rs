@@ -558,6 +558,14 @@ struct RegionPopulation {
     /// seed, same run of births) rather than depending only on the
     /// child's ID.
     world_seed: u64,
+    /// Tick each dead individual was first noticed dead — bounds how
+    /// long a corpse is kept in memory (see `prune_dead_individuals`).
+    /// Not persisted across a restart (same accepted-limitation
+    /// category as `pregnancies`): a corpse restored from a checkpoint
+    /// gets its retention window restarted from the restart tick rather
+    /// than continuing where it left off, so it may linger somewhat
+    /// longer than intended, never shorter.
+    death_ticks: HashMap<identifiers::IndividualId, u64>,
 }
 
 impl RegionPopulation {
@@ -602,6 +610,7 @@ impl RegionPopulation {
             next_newborn_id: region_id.value() * 1_000_000 + 500_000,
             carrying_capacity: config.carrying_capacity(),
             world_seed,
+            death_ticks: HashMap::new(),
         }
     }
 
@@ -641,7 +650,63 @@ impl RegionPopulation {
         // only ever subtract, nothing ever adds.
         self.handle_conception(tick);
         self.handle_births(tick);
+        // Every birth appends a new individual; without this, nothing
+        // ever removes a corresponding death, and keeping a dead
+        // individual's full state (brain, spatial memory) forever is
+        // unbounded memory growth on a node that runs forever.
+        // `carrying_capacity` only bounds the *living* count — it does
+        // nothing about individuals who have already died.
+        self.prune_dead_individuals(tick);
         self.last_completed_tick = Some(tick);
+    }
+
+    /// How long a dead individual's full state is kept in memory after
+    /// death, in ticks — 3 days at this project's "1 tick ≈ 10 minutes"
+    /// reference (`crates/biology/src/metabolism.rs`'s doc comment).
+    /// A deliberately simple placeholder: the eventual design is a
+    /// corpse other individuals can perceive and learn from (fear from
+    /// a predator kill, no effect from old age/general starvation, a
+    /// learning signal from starvation specifically caused by no nearby
+    /// food) — none of that exists yet (there's no predator mechanic,
+    /// no cause-of-death tracking, no corpse-sensing channel), so this
+    /// is scoped to only bounding memory for now, not implementing that
+    /// differentiation.
+    const CORPSE_RETENTION_TICKS: u64 = 432;
+
+    /// Removes dead individuals once both: (a) no in-flight pregnancy
+    /// still needs their traits as a father (`give_birth` reads the
+    /// father's traits regardless of whether he's still alive — that's
+    /// intentional, see `handle_births`), and (b)
+    /// `CORPSE_RETENTION_TICKS` have passed since they died.
+    fn prune_dead_individuals(&mut self, tick: u64) {
+        let referenced_fathers: std::collections::HashSet<_> =
+            self.pregnancies.values().map(|p| p.father).collect();
+
+        // Record the tick a newly-dead individual was first noticed
+        // dead — `or_insert` so an already-recorded death doesn't get
+        // its countdown restarted every subsequent tick.
+        for individual in &self.individuals {
+            if !individual.biology.is_alive() {
+                self.death_ticks.entry(individual.id).or_insert(tick);
+            }
+        }
+
+        let death_ticks = &self.death_ticks;
+        let keep_ids: std::collections::HashSet<_> = self
+            .individuals
+            .iter()
+            .filter(|i| {
+                i.biology.is_alive()
+                    || referenced_fathers.contains(&i.id)
+                    || death_ticks
+                        .get(&i.id)
+                        .is_some_and(|died_at| tick.saturating_sub(*died_at) < Self::CORPSE_RETENTION_TICKS)
+            })
+            .map(|i| i.id)
+            .collect();
+
+        self.individuals.retain(|i| keep_ids.contains(&i.id));
+        self.death_ticks.retain(|id, _| keep_ids.contains(id));
     }
 
     /// Pairs an eligible female with an eligible male in this region and
@@ -715,22 +780,44 @@ impl RegionPopulation {
             .next()
             .expect("a region-node always has exactly its own region");
 
+        // A mother who died mid-gestation does not give birth, and her
+        // pregnancy can never complete — remove it here rather than
+        // leaving it in `self.pregnancies` forever (an unbounded leak
+        // on a node that runs forever, since nothing else ever clears
+        // a dead mother's pregnancy).
+        let dead_mothers: Vec<identifiers::IndividualId> = self
+            .pregnancies
+            .keys()
+            .filter(|mother_id| {
+                !self
+                    .individuals
+                    .iter()
+                    .any(|i| i.id == **mother_id && i.biology.is_alive())
+            })
+            .copied()
+            .collect();
+        for mother_id in dead_mothers {
+            self.pregnancies.remove(&mother_id);
+        }
+
         let ready_mothers: Vec<identifiers::IndividualId> = self
             .pregnancies
             .iter()
-            .filter(|(mother_id, pregnancy)| {
-                let Some(mother) = self.individuals.iter().find(|i| i.id == **mother_id) else {
-                    return false;
-                };
-                // A mother who died mid-gestation does not give birth —
-                // nothing else clears her pregnancy, so without this
-                // check a dead mother would still appear to give birth.
-                mother.biology.is_alive() && pregnancy.is_ready_to_give_birth(tick, &fertility_config)
-            })
+            .filter(|(_, pregnancy)| pregnancy.is_ready_to_give_birth(tick, &fertility_config))
             .map(|(mother_id, _)| *mother_id)
             .collect();
 
         for mother_id in ready_mothers {
+            // The cap is also checked at conception time, but several
+            // pregnancies can mature in the same tick while the living
+            // count didn't move in between (pregnancy isn't population
+            // growth) — without re-checking here, all of them would be
+            // born unconditionally, overshooting carrying_capacity in
+            // one shot. A mother whose birth is deferred this way
+            // simply tries again next tick; her pregnancy isn't lost.
+            if self.living_count() >= self.carrying_capacity as usize {
+                continue;
+            }
             let pregnancy = self
                 .pregnancies
                 .remove(&mother_id)
@@ -859,11 +946,25 @@ impl RegionPopulation {
         let region_id = identifiers::RegionId::new(node_id);
         let runtime = simulation_core::RegionRuntime::generate(world_seed, region_id);
         let tabular_config = config.tabular_config();
-        let individuals: Vec<_> = payload
+        let mut individuals: Vec<_> = payload
             .population
             .iter()
             .filter_map(|record| record_to_individual(record, tabular_config.clone()))
             .collect();
+        // `self.pregnancies` always starts empty on restore (in-flight
+        // pregnancy details aren't persisted — a known, accepted
+        // limitation), but `biology.pregnant` is a persisted bool that
+        // survives the checkpoint round-trip untouched. Without this,
+        // a mother who was pregnant at checkpoint time comes back
+        // permanently marked pregnant with no corresponding entry in
+        // `pregnancies` to ever complete or clear it — she'd be
+        // silently excluded from `handle_conception`'s eligibility
+        // filter for the rest of her simulated life. Resetting the
+        // flag here keeps her reproductively available; she just has
+        // to conceive again.
+        for individual in &mut individuals {
+            let _ = individual.biology.set_pregnant(false);
+        }
         if individuals.is_empty() && !payload.population.is_empty() {
             // Every record failed to decode (e.g. an unsupported brain
             // architecture) — treat this as a decode failure rather
@@ -890,6 +991,7 @@ impl RegionPopulation {
             next_newborn_id,
             carrying_capacity: config.carrying_capacity(),
             world_seed,
+            death_ticks: HashMap::new(),
         })
     }
 }
@@ -911,10 +1013,14 @@ fn splitmix64(state: &mut u64) -> u64 {
 /// founder) individual — `RegionPopulation`'s own `genealogies` map
 /// (in-memory only, not plumbed through this free function) is the
 /// real record used for computing a newborn's own children's
-/// generation; this is only a known, accepted display-accuracy gap
-/// (a restored-from-checkpoint descendant shows as generation 0 in the
-/// replay UI after a restart, not its true depth), not a correctness
-/// gap in reproduction itself.
+/// generation. This is a genuine, known data-quality gap, not merely
+/// cosmetic: since `genealogies` resets to empty on every restart, a
+/// restored descendant's true generation is lost, and
+/// `handle_births` then computes every *subsequent* child's
+/// `generation` from a wrong (too-low) parent generation going
+/// forward — it corrupts real stored data for the rest of that
+/// lineage's post-restart life, not just how one individual displays
+/// once in the replay UI.
 fn individual_to_record(
     region: identifiers::RegionId,
     ind: &simulation_core::SimIndividual,
@@ -1778,17 +1884,15 @@ mod tests {
         // in the best case (instant conception at tick 0), so this runs
         // comfortably past that.
         let mut population = RegionPopulation::bootstrap(7, 1);
-        let initial_count = population.individuals.len();
         for tick in 1..=2_500 {
             population.advance_one_tick(tick);
         }
-        assert!(
-            population.individuals.len() > initial_count,
-            "expected at least one birth within 2,500 ticks (founders: {initial_count}, \
-             final: {}); either every eligible pair died before gestation completed, or \
-             reproduction isn't actually running",
-            population.individuals.len()
-        );
+        // Not asserting `individuals.len() > initial_count`: dead
+        // individuals are pruned from memory after
+        // `CORPSE_RETENTION_TICKS`, so the Vec's length no longer
+        // monotonically tracks "any birth ever happened." `genealogies`
+        // only ever gains an entry inside `handle_births`, so it's the
+        // real, unambiguous signal.
         assert!(
             !population.genealogies.is_empty(),
             "a birth must record genealogy for its newborn"
@@ -2017,6 +2121,139 @@ mod tests {
         assert_eq!(restored.last_completed_tick, Some(2));
         let restored_ids: Vec<_> = restored.individuals.iter().map(|i| i.id).collect();
         assert_eq!(restored_ids, original_ids);
+    }
+
+    #[test]
+    fn a_dead_individual_is_pruned_once_the_retention_window_elapses() {
+        // Reproduces a real bug: births append to `individuals` but
+        // nothing ever removed a death — on a node that runs forever,
+        // that's unbounded memory growth, exactly the kind of
+        // regression the commit adding reproduction warned about
+        // (culture_experiment.rs's ~9GB RSS incident) but introduced
+        // itself by capping only the *living* count.
+        let mut population = RegionPopulation::bootstrap(1, 1);
+        let dead_id = population.individuals[0].id;
+        let _ = population.individuals[0].biology.adjust_health(-1.0);
+        assert!(!population.individuals[0].biology.is_alive());
+
+        population.advance_one_tick(1);
+        assert!(
+            population.individuals.iter().any(|i| i.id == dead_id),
+            "a corpse must still be present immediately after death"
+        );
+
+        for tick in 2..=(RegionPopulation::CORPSE_RETENTION_TICKS + 1) {
+            population.advance_one_tick(tick);
+        }
+        assert!(
+            !population.individuals.iter().any(|i| i.id == dead_id),
+            "a corpse must be pruned once CORPSE_RETENTION_TICKS have passed since death"
+        );
+    }
+
+    #[test]
+    fn a_dead_mothers_pregnancy_is_removed_rather_than_leaking_forever() {
+        // Reproduces a real bug: a mother who dies mid-gestation never
+        // gives birth (correct), but nothing used to remove her
+        // now-permanently-stuck `Pregnancy` from `self.pregnancies`
+        // either — an unbounded leak on a node that runs forever.
+        let mut population = RegionPopulation::bootstrap(1, 1);
+        let mother_id = population.individuals.iter().find(|i| i.biology.sex() == biology::Sex::Female).unwrap().id;
+        let father_id = population.individuals.iter().find(|i| i.biology.sex() == biology::Sex::Male).unwrap().id;
+        population.pregnancies.insert(
+            mother_id,
+            reproduction::Pregnancy {
+                mother: mother_id,
+                father: father_id,
+                conceived_tick: 0,
+            },
+        );
+        let mother = population.individuals.iter_mut().find(|i| i.id == mother_id).unwrap();
+        let _ = mother.biology.adjust_health(-1.0);
+        assert!(!mother.biology.is_alive());
+
+        population.advance_one_tick(1);
+
+        assert!(
+            !population.pregnancies.contains_key(&mother_id),
+            "a dead mother's pregnancy must be removed, not left to leak forever"
+        );
+    }
+
+    #[test]
+    fn restoring_a_checkpoint_clears_a_stuck_pregnant_flag() {
+        // Reproduces a real bug: `pregnancies` always resets to empty on
+        // restore (in-flight pregnancy details aren't persisted), but
+        // `biology.pregnant` is a persisted bool that survived the
+        // round-trip untouched — a mother pregnant at checkpoint time
+        // came back permanently marked pregnant with no way to ever
+        // clear it, silently excluding her from conception forever.
+        let region_id = identifiers::RegionId::new(1);
+        let mut population = RegionPopulation::bootstrap(1, 1);
+        let mother = population
+            .individuals
+            .iter_mut()
+            .find(|i| i.biology.sex() == biology::Sex::Female)
+            .unwrap();
+        mother.biology.set_pregnant(true).unwrap();
+        let mother_id = mother.id;
+
+        let bytes = population_checkpoint_bytes(1, region_id, 0, &population.individuals);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("population.checkpoint");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let restored = RegionPopulation::restore_or_bootstrap(1, 1, Some(path.to_str().unwrap()));
+        let restored_mother = restored.individuals.iter().find(|i| i.id == mother_id).unwrap();
+        assert!(
+            !restored_mother.biology.is_pregnant(),
+            "a restored individual must not come back permanently stuck pregnant"
+        );
+    }
+
+    #[test]
+    fn births_never_push_living_population_past_carrying_capacity_even_when_many_mature_at_once() {
+        // Reproduces a real bug: the cap was only checked at conception
+        // time. Gestation takes 2,000 ticks and doesn't move the living
+        // count, so many pregnancies can mature in the very same tick —
+        // without a second check at birth time, all of them would be
+        // born unconditionally, overshooting carrying_capacity in one
+        // shot.
+        let mut population = RegionPopulation::bootstrap(1, 1);
+        let father_id = population.individuals[0].id;
+        // Lower the cap to just above the current living count — plenty
+        // of headroom-respecting room for a *few* births, but this
+        // test gives it many more ready pregnancies than that (reusing
+        // all 20 existing founders as "mother" keys; `handle_births`
+        // doesn't check sex, only that the id exists, is alive, and
+        // gestation is complete, so this bypasses `can_conceive`
+        // deliberately to construct the "many mature at once" scenario
+        // without needing more individuals than already exist).
+        let capacity = population.living_count() + 3;
+        population.carrying_capacity = capacity as u32;
+        for individual in &population.individuals {
+            population.pregnancies.insert(
+                individual.id,
+                reproduction::Pregnancy {
+                    mother: individual.id,
+                    father: father_id,
+                    conceived_tick: 0,
+                },
+            );
+        }
+
+        population.advance_one_tick(3_000); // well past any default gestation
+
+        assert!(
+            population.living_count() <= capacity,
+            "living population ({}) must never exceed carrying_capacity ({})",
+            population.living_count(),
+            capacity
+        );
+        assert!(
+            !population.pregnancies.is_empty(),
+            "pregnancies that couldn't fit under the cap must be deferred, not dropped or born anyway"
+        );
     }
 
     #[test]
