@@ -55,10 +55,12 @@ reset:
 	# Best-effort: observatory-api's bind-mounted view of
 	# data/replay-snapshots can go stale across a reset that recreates
 	# the directory's contents out from under a long-running process —
-	# restarting it forces a fresh view. Harmless/no-op if the
-	# observability stack isn't up; it's optional and never required
-	# for the simulation itself to run.
-	-podman-compose -f deployments/observability/compose.yaml restart observatory-api
+	# forcing a real stop+recreate (not just `restart`, which was
+	# observed to sometimes leave the stale view in place) refreshes it.
+	# Harmless/no-op if the observability stack isn't up; it's optional
+	# and never required for the simulation itself to run.
+	-podman-compose -f deployments/observability/compose.yaml stop observatory-api
+	-podman-compose -f deployments/observability/compose.yaml up -d observatory-api
 
 demo:
 	cargo test -p world-clock --test full_demo -- --nocapture
