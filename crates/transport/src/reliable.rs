@@ -112,10 +112,17 @@ impl<T: Transport> ReliableChannel<T> {
         }
     }
 
-    /// Fragments and sends `payload` to `destination` under `message_id`,
-    /// retrying automatically (via `advance`) until acked.
-    pub fn send(&mut self, destination: NodeId, message_id: u64, payload: &[u8]) {
-        let fragments = fragment_message(
+    /// Builds the envelope fragments for `payload` addressed to
+    /// `destination` under `message_id`, using this channel's identity,
+    /// world, and fragment-size settings. Shared by `send` and the
+    /// test-only `force_retransmit` so both build fragments identically.
+    fn build_fragments(
+        &self,
+        destination: NodeId,
+        message_id: u64,
+        payload: &[u8],
+    ) -> Vec<Envelope> {
+        fragment_message(
             self.world_id,
             self.local_node_id,
             destination,
@@ -126,7 +133,13 @@ impl<T: Transport> ReliableChannel<T> {
             self.current_tick,
             payload,
             self.config.max_fragment_size,
-        );
+        )
+    }
+
+    /// Fragments and sends `payload` to `destination` under `message_id`,
+    /// retrying automatically (via `advance`) until acked.
+    pub fn send(&mut self, destination: NodeId, message_id: u64, payload: &[u8]) {
+        let fragments = self.build_fragments(destination, message_id, payload);
         self.transmit(destination, &fragments);
         self.pending_outbound.insert(
             (destination, message_id),
@@ -306,18 +319,7 @@ impl<T: Transport> ReliableChannel<T> {
     /// sends).
     #[cfg(test)]
     pub fn force_retransmit(&mut self, destination: NodeId, message_id: u64, payload: &[u8]) {
-        let fragments = fragment_message(
-            self.world_id,
-            self.local_node_id,
-            destination,
-            self.incarnation,
-            message_id,
-            MessageType::Application,
-            0,
-            self.current_tick,
-            payload,
-            self.config.max_fragment_size,
-        );
+        let fragments = self.build_fragments(destination, message_id, payload);
         self.transmit(destination, &fragments);
     }
 }
