@@ -21,7 +21,7 @@ use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use identifiers::{IndividualId, RegionId};
 use migration::{attempt_boundary_crossing, BoundaryConfig, RegionGridLayout};
-use motor::{evaluate_action, ActionError, ActionIntent, ActionKind, LocalPosition};
+use motor::{evaluate_action, ActionError, ActionIntent, ActionKind, Direction, LocalPosition};
 use senses::Observation;
 use std::collections::HashMap;
 
@@ -188,6 +188,84 @@ pub struct TickOutcome {
     pub migrated: bool,
 }
 
+/// Looks up a region's runtime state. Every caller of this function
+/// is operating on `individual.region` (or a region already known to
+/// equal it), which by this crate's documented invariant must always
+/// have an entry in `regions` — so a missing entry here means the
+/// caller broke that invariant, not a case this crate should recover
+/// from silently.
+fn region_runtime(regions: &HashMap<RegionId, RegionRuntime>, region_id: RegionId) -> &RegionRuntime {
+    regions
+        .get(&region_id)
+        .expect("individual.region must have an entry in regions")
+}
+
+/// Mutable counterpart of [`region_runtime`], for the one step (biological
+/// consequences) that needs to consume food from the region's grid.
+fn region_runtime_mut(
+    regions: &mut HashMap<RegionId, RegionRuntime>,
+    region_id: RegionId,
+) -> &mut RegionRuntime {
+    regions
+        .get_mut(&region_id)
+        .expect("individual.region must have an entry in regions")
+}
+
+/// Resolves a `Move` action against the individual's current region:
+/// moves within the region if legal there, or — if blocked only by
+/// the region's edge — attempts a boundary crossing into the
+/// neighbouring region in `direction`. Any other reason the in-region
+/// move is illegal (not just "out of bounds"), a missing neighbour in
+/// `layout`, a neighbour the caller doesn't hold an entry for, or a
+/// boundary crossing that fails its own legality check all simply
+/// leave the individual where it was — this mirrors the no-op
+/// fallback the inlined version had before extraction. Returns
+/// whether a cross-region migration happened.
+fn resolve_movement(
+    individual: &mut SimIndividual,
+    direction: Direction,
+    action: ActionIntent,
+    regions: &HashMap<RegionId, RegionRuntime>,
+    layout: &RegionGridLayout,
+    boundary_config: &BoundaryConfig,
+) -> bool {
+    let source_region = individual.region;
+    let eval = {
+        let region = region_runtime(regions, source_region);
+        evaluate_action(action, true, individual.position, &region.map)
+    };
+    match eval {
+        Ok(new_position) => {
+            individual.position = new_position;
+            false
+        }
+        Err(ActionError::OutOfBounds) => {
+            let Some(destination_region) = layout.neighbor(source_region, direction) else {
+                return false;
+            };
+            let Some(destination) = regions.get(&destination_region) else {
+                return false;
+            };
+            match attempt_boundary_crossing(
+                layout,
+                boundary_config,
+                source_region,
+                individual.position,
+                direction,
+                &destination.map,
+            ) {
+                Ok((new_region, new_position)) => {
+                    individual.region = new_region;
+                    individual.position = new_position;
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
 /// Advances one individual through exactly one tick: sense, decide
 /// (and complete the previous tick's on-policy learning step now that
 /// this tick's observation/action are known), act (move/migrate or any
@@ -218,9 +296,7 @@ pub fn advance_individual_one_tick(
     }
 
     let observation = {
-        let region = regions
-            .get(&individual.region)
-            .expect("individual.region must have an entry in regions");
+        let region = region_runtime(regions, individual.region);
         let forage_signal = region.food.nearest_within(
             individual.position.x,
             individual.position.y,
@@ -242,42 +318,22 @@ pub fn advance_individual_one_tick(
         });
     }
 
-    let mut migrated = false;
-    if let ActionKind::Move(direction) = action.kind {
-        let source_region = individual.region;
-        let eval = {
-            let region = regions
-                .get(&source_region)
-                .expect("individual.region must have an entry in regions");
-            evaluate_action(action, true, individual.position, &region.map)
-        };
-        if let Err(ActionError::OutOfBounds) = eval {
-            if let Some(destination_region) = layout.neighbor(source_region, direction) {
-                if let Some(destination) = regions.get(&destination_region) {
-                    if let Ok((new_region, new_position)) = attempt_boundary_crossing(
-                        layout,
-                        boundary_config,
-                        source_region,
-                        individual.position,
-                        direction,
-                        &destination.map,
-                    ) {
-                        individual.region = new_region;
-                        individual.position = new_position;
-                        migrated = true;
-                    }
-                }
-            }
-        } else if let Ok(new_position) = eval {
-            individual.position = new_position;
-        }
-    }
+    let migrated = if let ActionKind::Move(direction) = action.kind {
+        resolve_movement(
+            individual,
+            direction,
+            action,
+            regions,
+            layout,
+            boundary_config,
+        )
+    } else {
+        false
+    };
 
     let before = individual.biology;
     let consumed = {
-        let region = regions
-            .get_mut(&individual.region)
-            .expect("individual.region must have an entry in regions");
+        let region = region_runtime_mut(regions, individual.region);
         apply_tick_biology(
             &mut individual.biology,
             individual.traits.lifespan_ticks,
