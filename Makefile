@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution experiment-scarcity experiment-culture experiment-cooperation experiment-technology observability-up observability-down observability-integration-test
+.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down reset demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution experiment-scarcity experiment-culture experiment-cooperation experiment-technology observability-up observability-down observability-integration-test
 
 build: build-linux build-esp32
 
@@ -41,6 +41,17 @@ cluster-up:
 
 cluster-down:
 	podman-compose -f deployments/containers/compose.yaml down
+
+# Full reset of the six-region simulation cluster: tears down containers
+# AND their per-node data volumes (Raft log, population checkpoint), then
+# rebuilds and brings the cluster back up fresh (new bootstrap, new
+# founder population). Use when the population has died out with no
+# recovery mechanism, or consensus state needs a clean slate. Does NOT
+# touch the observability stack or ../../data/replay-snapshots — the old
+# population's replay history survives for the Historic view.
+reset:
+	podman-compose -f deployments/containers/compose.yaml down -v
+	podman-compose -f deployments/containers/compose.yaml up -d --build
 
 demo:
 	cargo test -p world-clock --test full_demo -- --nocapture

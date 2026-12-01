@@ -219,10 +219,21 @@ fn checkpoint_path(
         .join(format!("tick-{tick}.bin"))
 }
 
-/// Highest `tick-<N>.bin` present for a region, or `None` if the
-/// region's snapshot directory doesn't exist yet or has nothing in it —
-/// callers treat that as 404, not an error, since "simulation hasn't
-/// written a snapshot yet" is an expected, routine state.
+/// Tick number of the most-recently-written `tick-<N>.bin` for a
+/// region, or `None` if the region's snapshot directory doesn't exist
+/// yet or has nothing in it — callers treat that as 404, not an error,
+/// since "simulation hasn't written a snapshot yet" is an expected,
+/// routine state.
+///
+/// Recency is judged by file modification time, not by the tick number
+/// in the filename. A simulation reset restarts region-node's tick
+/// counter at 0 while deliberately preserving this directory (so the
+/// Historic view keeps the previous run's data) — so a lower tick
+/// number does not mean an older file. Picking the highest tick number
+/// instead would keep resolving "latest" to a stale pre-reset snapshot
+/// until the new run's tick count numerically exceeds it, which can
+/// take a long time, even though real "latest" data has been sitting
+/// right there the whole time.
 fn latest_snapshot_tick(
     checkpoint_dir: &std::path::Path,
     world_id: u64,
@@ -235,14 +246,18 @@ fn latest_snapshot_tick(
         .ok()?
         .filter_map(|e| e.ok())
         .filter_map(|e| {
-            e.file_name()
+            let tick: u64 = e
+                .file_name()
                 .to_str()?
                 .strip_prefix("tick-")?
                 .strip_suffix(".bin")?
-                .parse::<u64>()
-                .ok()
+                .parse()
+                .ok()?;
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((modified, tick))
         })
-        .max()
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, tick)| tick)
 }
 
 #[derive(Debug, Serialize)]
@@ -617,14 +632,37 @@ mod tests {
     }
 
     #[test]
-    fn latest_snapshot_tick_returns_the_highest_tick_present() {
+    fn latest_snapshot_tick_returns_the_most_recently_written_tick() {
         let dir = tempfile::tempdir().unwrap();
         let region_dir = dir.path().join("world-1").join("region-2");
         std::fs::create_dir_all(&region_dir).unwrap();
         for tick in [10, 30, 20] {
             std::fs::write(region_dir.join(format!("tick-{tick}.bin")), b"x").unwrap();
+            // Forces a distinguishable mtime per write — this
+            // filesystem's mtime resolution is coarser than a tight
+            // write loop, so without this, writes can land in the same
+            // tick and the "most recent" choice becomes arbitrary.
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(latest_snapshot_tick(dir.path(), 1, 2), Some(30));
+        // tick-20 is written last, after tick-30, so it's the real
+        // "latest" even though 30 is the larger number.
+        assert_eq!(latest_snapshot_tick(dir.path(), 1, 2), Some(20));
+    }
+
+    #[test]
+    fn latest_snapshot_tick_prefers_a_fresh_low_tick_over_a_stale_high_tick_from_a_previous_run() {
+        // Reproduces a real bug: this directory is deliberately preserved
+        // across a simulation reset (so the Historic view keeps the
+        // previous run's data), but the new run's tick counter restarts
+        // at 0. Picking the highest tick NUMBER used to keep resolving
+        // "latest" to the old run's much higher tick number forever.
+        let dir = tempfile::tempdir().unwrap();
+        let region_dir = dir.path().join("world-1").join("region-2");
+        std::fs::create_dir_all(&region_dir).unwrap();
+        std::fs::write(region_dir.join("tick-999999.bin"), b"stale run").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(region_dir.join("tick-0.bin"), b"fresh run").unwrap();
+        assert_eq!(latest_snapshot_tick(dir.path(), 1, 2), Some(0));
     }
 
     #[test]

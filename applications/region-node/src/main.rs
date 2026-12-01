@@ -871,27 +871,41 @@ fn write_replay_snapshot(
     write_replay_snapshot_bytes(dir, world_id, region_id, tick, &bytes, keep)
 }
 
-/// Deletes all but the `keep` highest-tick `tick-*.bin` files in `dir` —
-/// an unbounded per-tick archive on a long-running cluster would
+/// Deletes all but the `keep` most-recently-written `tick-*.bin` files in
+/// `dir` — an unbounded per-tick archive on a long-running cluster would
 /// otherwise grow disk usage without bound. Any entry that isn't a
 /// well-formed `tick-<u64>.bin` name is ignored rather than erroring —
 /// a stray file in this directory must never crash the simulation loop.
+///
+/// Recency is judged by file modification time, not by the tick number
+/// in the filename. The tick counter restarts at 0 on every fresh
+/// bootstrap (e.g. after `make reset`), while this directory is
+/// deliberately preserved across resets so the Historic view keeps the
+/// previous run's data — so a lower tick number does not mean an older
+/// file. Sorting by parsed tick number instead would make every write
+/// from a freshly-reset cluster get pruned immediately as "oldest",
+/// since its tick numbers start back at 0 while a previous run's much
+/// higher tick numbers are still sitting in the same directory.
 fn prune_old_snapshots(dir: &std::path::Path, keep: usize) -> std::io::Result<()> {
-    let mut ticks: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(dir)?
+    let mut snapshots: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            let tick: u64 = name
-                .strip_prefix("tick-")?
+            // Validates the well-formed-tick-filename shape (and rejects
+            // malformed ones, same as before) without using the parsed
+            // value itself — see the doc comment above for why tick
+            // number is the wrong recency signal.
+            name.strip_prefix("tick-")?
                 .strip_suffix(".bin")?
-                .parse()
+                .parse::<u64>()
                 .ok()?;
-            Some((tick, e.path()))
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((modified, e.path()))
         })
         .collect();
-    ticks.sort_by_key(|(tick, _)| *tick);
-    if ticks.len() > keep {
-        for (_, path) in &ticks[..ticks.len() - keep] {
+    snapshots.sort_by_key(|(modified, _)| *modified);
+    if snapshots.len() > keep {
+        for (_, path) in &snapshots[..snapshots.len() - keep] {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -1442,6 +1456,32 @@ mod tests {
         assert!(!dir.path().join("tick-1.bin").exists());
         assert!(dir.path().join("not-a-snapshot.txt").exists());
         assert!(dir.path().join("tick-abc.bin").exists());
+    }
+
+    #[test]
+    fn a_freshly_reset_run_s_low_tick_numbers_are_not_pruned_as_older_than_a_stale_high_tick_file(
+    ) {
+        // Reproduces a real bug: `data/replay-snapshots` is deliberately
+        // preserved across `make reset` (so the Historic view keeps the
+        // previous run's data), but the new run's tick counter restarts
+        // at 0. A leftover file from a previous run with a much higher
+        // tick number is NOT more recently written just because its tick
+        // number is numerically larger — pruning by parsed tick number
+        // used to delete every write from the new run as "oldest" until
+        // its tick count numerically caught up to the stale file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tick-999999.bin"), b"stale run").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(dir.path().join("tick-0.bin"), b"fresh run").unwrap();
+        prune_old_snapshots(dir.path(), 1).unwrap();
+        assert!(
+            dir.path().join("tick-0.bin").exists(),
+            "the just-written fresh-run snapshot must survive pruning"
+        );
+        assert!(
+            !dir.path().join("tick-999999.bin").exists(),
+            "the genuinely older stale-run snapshot should be the one pruned"
+        );
     }
 
     #[test]
