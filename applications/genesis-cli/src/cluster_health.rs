@@ -72,7 +72,11 @@ pub fn cluster_health(metrics: &Metrics, replication_lag_threshold: u64) -> Clus
     // leader and is trying to replace it -- treat that as the
     // authoritative "no working leader" signal, overriding whatever
     // stale `current_leader` still says.
-    if metrics.state == ServerState::Candidate {
+    // A node stuck in `Candidate` state has no usable leader regardless of
+    // what `current_leader` still says (see doc comment above), so both
+    // "no leader at all" and "actively campaigning" collapse to the same
+    // `Lost` report.
+    if metrics.state == ServerState::Candidate || metrics.current_leader.is_none() {
         return ClusterHealthReport {
             this_node_id: metrics.id,
             this_node_role: metrics.state,
@@ -84,17 +88,9 @@ pub fn cluster_health(metrics: &Metrics, replication_lag_threshold: u64) -> Clus
         };
     }
 
-    let Some(leader) = metrics.current_leader else {
-        return ClusterHealthReport {
-            this_node_id: metrics.id,
-            this_node_role: metrics.state,
-            current_leader: None,
-            voters,
-            learners,
-            unresponsive_voters: None,
-            quorum: QuorumStatus::Lost,
-        };
-    };
+    let leader = metrics
+        .current_leader
+        .expect("checked above: state is not Candidate and current_leader is Some");
 
     let unresponsive_voters = metrics.replication.as_ref().map(|replication| {
         let last_log_index = metrics.last_log_index.unwrap_or(0);

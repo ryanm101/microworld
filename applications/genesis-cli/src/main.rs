@@ -73,24 +73,18 @@ async fn main() {
         }
         "pause" => {
             let state = storage.management_state();
-            match genesis_cli::pause_command(&raft, &state).await {
-                Ok(()) => println!("pause: ok"),
-                Err(e) => println!("pause: rejected: {e}"),
-            }
+            report_result("pause", genesis_cli::pause_command(&raft, &state).await);
         }
         "resume" => {
             let state = storage.management_state();
-            match genesis_cli::resume_command(&raft, &state).await {
-                Ok(()) => println!("resume: ok"),
-                Err(e) => println!("resume: rejected: {e}"),
-            }
+            report_result("resume", genesis_cli::resume_command(&raft, &state).await);
         }
         "checkpoint" => {
             let state = storage.management_state();
-            match genesis_cli::checkpoint_command(&raft, &state).await {
-                Ok(()) => println!("checkpoint: ok"),
-                Err(e) => println!("checkpoint: rejected: {e}"),
-            }
+            report_result(
+                "checkpoint",
+                genesis_cli::checkpoint_command(&raft, &state).await,
+            );
         }
         "step" => match genesis_cli::step_command() {
             Ok(()) => println!("step: ok"),
@@ -103,4 +97,14 @@ async fn main() {
     }
 
     let _ = shutdown_tx.send(());
+}
+
+/// Prints the shared `"{label}: ok"` / `"{label}: rejected: {e}"` pair that
+/// `pause`/`resume`/`checkpoint` all report identically (they differ only
+/// in which command produced the `Result`).
+fn report_result(label: &str, result: Result<(), genesis_cli::CommandError>) {
+    match result {
+        Ok(()) => println!("{label}: ok"),
+        Err(e) => println!("{label}: rejected: {e}"),
+    }
 }
