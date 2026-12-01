@@ -201,21 +201,19 @@ mod tests {
     fn same_seed_produces_identical_placement() {
         let region = test_region();
         let config = ForagingConfig::default();
-        let a = ForagingGrid::generate(&region, &config, 123);
-        let b = ForagingGrid::generate(&region, &config, 123);
+        let mut a = ForagingGrid::generate(&region, &config, 123);
+        let mut b = ForagingGrid::generate(&region, &config, 123);
         assert_eq!(a.patch_count(), b.patch_count());
+        // Same seed must agree on whether a patch exists at every tile
+        // and, if so, its quantity — checked indirectly via a
+        // non-mutating probe (consume 0.0, which reports but doesn't
+        // change anything), so `a` and `b` can be reused across the
+        // whole scan rather than regenerated per tile.
         for y in 0..REGION_SIZE {
             for x in 0..REGION_SIZE {
-                // Same seed must agree on whether a patch exists here
-                // and, if so, its quantity — checked indirectly via a
-                // non-mutating probe (consume 0.0, which reports but
-                // doesn't change anything).
-                let mut a2 = ForagingGrid::generate(&region, &config, 123);
-                let mut b2 = ForagingGrid::generate(&region, &config, 123);
-                assert_eq!(a2.consume_at(x, y, 0.0), b2.consume_at(x, y, 0.0));
+                assert_eq!(a.consume_at(x, y, 0.0), b.consume_at(x, y, 0.0));
             }
         }
-        let _ = (a, b);
     }
 
     #[test]
@@ -327,23 +325,11 @@ mod tests {
             ..ForagingConfig::default()
         };
         let mut grid = ForagingGrid::generate(&region, &config, 3);
-        // Find any placed patch's coordinates by scanning.
-        let mut target = None;
-        for y in 0..REGION_SIZE {
-            for x in 0..REGION_SIZE {
-                if grid.consume_at(x, y, 0.0) == 0.0 {
-                    continue;
-                }
-            }
-        }
         // consume_at with 0.0 never tells us "patch exists with zero
         // quantity" vs "no patch" directly, so locate via nearest_within
         // from a corner instead.
-        if let Some(_sig) = grid.nearest_within(0, 0, REGION_SIZE) {
-            target = Some(());
-        }
         assert!(
-            target.is_some(),
+            grid.nearest_within(0, 0, REGION_SIZE).is_some(),
             "dense placement should place at least one patch"
         );
         for _ in 0..50 {
