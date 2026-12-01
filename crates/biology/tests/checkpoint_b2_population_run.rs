@@ -5,25 +5,17 @@
 //! senses + motor), not any single task's unit tests.
 
 use biology::{generate_founders, BiologicalState};
-use geography::{generate_region, RegionMap, REGION_SIZE};
+use geography::{generate_region, REGION_SIZE};
 use identifiers::RegionId;
 use motor::{evaluate_action, ActionIntent, ActionKind, Direction, LocalPosition};
 use senses::Observation;
 
+mod common;
+use common::first_passable_tile;
+
 const REGION_COUNT: u64 = 6;
 const FOUNDERS_PER_REGION: u32 = 20;
 const TICKS: u32 = 5_000;
-
-fn first_passable_tile(region: &RegionMap) -> LocalPosition {
-    for y in 0..REGION_SIZE {
-        for x in 0..REGION_SIZE {
-            if region.tile_at(x, y).terrain.is_passable() {
-                return LocalPosition { x, y };
-            }
-        }
-    }
-    panic!("a generated region must contain at least one passable tile");
-}
 
 /// A trivial, brain-free action choice: cycle through a fixed sequence
 /// so every action kind this crate defines gets exercised at least

@@ -21,6 +21,9 @@ use geography::{generate_region, RegionMap, REGION_SIZE};
 use motor::{evaluate_action, ActionIntent, ActionKind, Direction, LocalPosition};
 use senses::Observation;
 
+mod common;
+use common::first_passable_tile;
+
 /// Per-tick passive biological drift, applied regardless of action.
 /// Small enough that a founder with a multi-thousand-tick lifespan
 /// doesn't starve purely from existing; large enough that *not* eating
@@ -131,17 +134,6 @@ struct Individual {
     position: LocalPosition,
     brain: Box<dyn Brain>,
     pending: Option<Pending>,
-}
-
-fn first_passable_tile(region: &RegionMap) -> LocalPosition {
-    for y in 0..REGION_SIZE {
-        for x in 0..REGION_SIZE {
-            if region.tile_at(x, y).terrain.is_passable() {
-                return LocalPosition { x, y };
-            }
-        }
-    }
-    panic!("a generated region must contain at least one passable tile");
 }
 
 /// Runs `founders_per_region` individuals, each with a fresh brain from
@@ -289,6 +281,20 @@ fn grid_with_a_guaranteed_patch(region: &RegionMap, seed: u64) -> (ForagingGrid,
     panic!("no seed/region combination placed any patch — ForagingConfig::default() changed?");
 }
 
+/// Generate a `ForagingGrid` that deliberately places no food anywhere
+/// in `region` — stands in for "no patch here at all" in tests that
+/// need to contrast eating with not eating.
+fn grid_with_no_food(region: &RegionMap, seed: u64) -> ForagingGrid {
+    ForagingGrid::generate(
+        region,
+        &ForagingConfig {
+            placement_probability: 0.0,
+            ..ForagingConfig::default()
+        },
+        seed,
+    )
+}
+
 #[test]
 fn eating_when_hungry_produces_a_measurably_higher_reward_than_not_eating() {
     // Direct, non-stochastic proof that reward tracks a real biological
@@ -320,14 +326,7 @@ fn eating_when_hungry_produces_a_measurably_higher_reward_than_not_eating() {
     let before_rested = hungry_rested;
     // An empty-looking grid (same region, but a config placing nothing)
     // stands in for "no food here" — a position with no patch at all.
-    let mut no_food = ForagingGrid::generate(
-        &region_map,
-        &ForagingConfig {
-            placement_probability: 0.0,
-            ..ForagingConfig::default()
-        },
-        50,
-    );
+    let mut no_food = grid_with_no_food(&region_map, 50);
     apply_tick(
         &mut hungry_rested,
         100_000.0,
@@ -353,14 +352,7 @@ fn eating_when_hungry_produces_a_measurably_higher_reward_than_not_eating() {
 fn ingest_with_no_food_patch_at_the_current_tile_restores_neither_hunger_nor_energy() {
     let region_id = identifiers::RegionId::new(0);
     let region_map = generate_region(50, region_id);
-    let mut empty = ForagingGrid::generate(
-        &region_map,
-        &ForagingConfig {
-            placement_probability: 0.0,
-            ..ForagingConfig::default()
-        },
-        50,
-    );
+    let mut empty = grid_with_no_food(&region_map, 50);
 
     let mut biology = BiologicalState::founder(biology::Sex::Female);
     biology.adjust_hunger(0.5).unwrap();
