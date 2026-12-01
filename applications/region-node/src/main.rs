@@ -559,6 +559,14 @@ impl RegionPopulation {
     /// rather than requiring the distributed migration transaction path
     /// this pass deliberately doesn't wire up.
     fn advance_one_tick(&mut self, tick: u64) {
+        // Every experiment harness in `applications/experiment-runner`
+        // regenerates each region's food once per tick before
+        // individuals act; this binary was missing that call entirely,
+        // so food patches only ever depleted and never recovered —
+        // guaranteed eventual total starvation with no way back.
+        for region in self.regions.values_mut() {
+            region.food.regenerate_all();
+        }
         let layout = migration::RegionGridLayout::default();
         let boundary_config = migration::BoundaryConfig::default();
         let metabolic_config = biology::MetabolicConfig::default();
@@ -1550,6 +1558,58 @@ mod tests {
         let mut population = RegionPopulation::bootstrap(1, 1);
         population.advance_one_tick(5);
         assert_eq!(population.last_completed_tick, Some(5));
+    }
+
+    #[test]
+    fn advance_one_tick_regenerates_partially_depleted_food() {
+        // Reproduces a real bug: this binary's tick loop never called
+        // `ForagingGrid::regenerate_all`, unlike every experiment
+        // harness, so partially-foraged patches never recovered any of
+        // their consumed quantity — a one-way ratchet toward total
+        // regional starvation. (A patch driven all the way to literal
+        // zero is a separate, intentional case — logistic regrowth
+        // cannot restart from nothing, see
+        // `crates/ecology`'s own `ResourcePool::regenerate` and
+        // `repeated_consumption_without_regeneration_drives_a_patch_to_zero`
+        // — so this test only covers the realistic "foraged some, not
+        // all" case the live cluster actually hits continuously.)
+        let region_id = identifiers::RegionId::new(1);
+        let mut population = RegionPopulation::bootstrap(1, 1);
+        let region = population.regions.get_mut(&region_id).unwrap();
+        // `nearest_within(x, y, 0)` centered exactly on a patch's own
+        // coordinates is the non-mutating way to read it (distance 0 is
+        // always `<= max_range`); `consume_at(.., 0.0)` would NOT work
+        // here since `ResourcePool::consume` returns `amount.min(quantity)`
+        // — requesting 0 always returns 0, regardless of what's there.
+        let (px, py) = (0..geography::REGION_SIZE)
+            .flat_map(|y| (0..geography::REGION_SIZE).map(move |x| (x, y)))
+            .find(|&(x, y)| region.food.nearest_within(x, y, 0).is_some())
+            .expect("dense default placement must have at least one patch");
+
+        // Partially deplete it — not to literal zero, since logistic
+        // regrowth cannot restart from nothing (see
+        // `ResourcePool::regenerate`'s doc comment); this is the
+        // realistic case the live cluster hits continuously.
+        region.food.consume_at(px, py, 1.0);
+        let depleted = region
+            .food
+            .nearest_within(px, py, 0)
+            .expect("patch still exists after a partial consume")
+            .abundance_fraction;
+
+        population.advance_one_tick(1);
+
+        let region = population.regions.get(&region_id).unwrap();
+        let after = region
+            .food
+            .nearest_within(px, py, 0)
+            .expect("patch still exists after regeneration")
+            .abundance_fraction;
+        assert!(
+            after > depleted,
+            "a single tick must regenerate some of what was consumed (depleted={depleted}, \
+             after={after}) — without the fix, consumed quantity never comes back"
+        );
     }
 
     #[test]
