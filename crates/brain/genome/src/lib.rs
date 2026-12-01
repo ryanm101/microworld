@@ -105,30 +105,30 @@ impl BrainGenome {
     /// positional argument list — callers build the struct with normal
     /// field syntax, then validate it here.
     pub fn new(candidate: Self, bounds: &BrainGenomeBounds) -> Result<Self, BrainGenomeError> {
-        check_range(
-            "learning_rate",
-            candidate.learning_rate,
-            bounds.learning_rate.0,
-            bounds.learning_rate.1,
-        )?;
-        check_range(
-            "discount_factor",
-            candidate.discount_factor,
-            bounds.discount_factor.0,
-            bounds.discount_factor.1,
-        )?;
-        check_range(
-            "exploration_rate",
-            candidate.exploration_rate,
-            bounds.exploration_rate.0,
-            bounds.exploration_rate.1,
-        )?;
-        check_range(
-            "plasticity",
-            candidate.plasticity,
-            bounds.plasticity.0,
-            bounds.plasticity.1,
-        )?;
+        // Same shape of check, four times (field name, candidate value,
+        // (min, max) from bounds) — looped rather than repeated inline so
+        // adding a future scalar gene is a one-line addition here instead
+        // of another copy-pasted `check_range` call.
+        for (field, value, (min, max)) in [
+            (
+                "learning_rate",
+                candidate.learning_rate,
+                bounds.learning_rate,
+            ),
+            (
+                "discount_factor",
+                candidate.discount_factor,
+                bounds.discount_factor,
+            ),
+            (
+                "exploration_rate",
+                candidate.exploration_rate,
+                bounds.exploration_rate,
+            ),
+            ("plasticity", candidate.plasticity, bounds.plasticity),
+        ] {
+            check_range(field, value, min, max)?;
+        }
         if candidate.memory_capacity < bounds.min_memory_capacity
             || candidate.memory_capacity > bounds.max_memory_capacity
         {
