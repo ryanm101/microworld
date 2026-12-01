@@ -17,7 +17,7 @@ use biology::{
     MetabolicConfig, RewardWeights,
 };
 use brain_api::{Brain, Experience};
-use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
+use ecology::{ForageSignal, ForagingConfig, ForagingGrid, ResourceKind};
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use identifiers::{IndividualId, RegionId};
 use migration::{attempt_boundary_crossing, BoundaryConfig, RegionGridLayout};
@@ -33,8 +33,23 @@ pub const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
 pub const FOOD_SENSING_RANGE: u32 = 12;
 
 /// How much energy one unit of consumed food restores, in addition to
-/// the equivalent hunger reduction.
-pub const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
+/// the equivalent hunger reduction — split by [`ResourceKind::is_hunted`]:
+/// hunted kinds (animal biomass, fish) are scarcer on most terrain (see
+/// `ecology::foraging_kinds_for`'s weights) but pay off more per unit
+/// when found; gathered kinds (plants, water) are the reliable, lower-
+/// payoff baseline. Pairs with `ecology::ForagingConfig`'s matching
+/// regeneration-rate split.
+pub fn energy_restored_per_unit_food(kind: ResourceKind) -> f32 {
+    // Gathering stays at the original flat-config level — some terrain
+    // (Desert) only ever offers gathering, never hunting, so gathering
+    // must not get worse than before just because hunting now exists
+    // as a bonus on top.
+    if kind.is_hunted() {
+        0.12
+    } else {
+        0.05
+    }
+}
 
 /// Only a forage/spatial signal within this fraction of the sensing
 /// range is close enough to also register in the smell channel.
@@ -165,10 +180,11 @@ pub fn apply_tick_biology(
     let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
     let mut consumed = 0.0;
     if matches!(action.kind, ActionKind::Ingest) {
-        consumed = food.consume_at(position.x, position.y, 0.3);
-        if consumed > 0.0 {
+        let (amount, kind) = food.consume_at_with_kind(position.x, position.y, 0.3);
+        consumed = amount;
+        if let Some(kind) = kind.filter(|_| consumed > 0.0) {
             let _ = biology.adjust_hunger(-consumed);
-            let _ = biology.adjust_energy(consumed * ENERGY_RESTORED_PER_UNIT_FOOD);
+            let _ = biology.adjust_energy(consumed * energy_restored_per_unit_food(kind));
         }
     }
     apply_metabolic_consequences(biology, metabolic_config);
@@ -424,6 +440,18 @@ mod tests {
             }
         }
         panic!("no seed/region combination placed any patch — ForagingConfig::default() changed?");
+    }
+
+    #[test]
+    fn hunted_kinds_restore_more_energy_per_unit_than_gathered_kinds() {
+        assert!(
+            energy_restored_per_unit_food(ResourceKind::Fish)
+                > energy_restored_per_unit_food(ResourceKind::Vegetation)
+        );
+        assert!(
+            energy_restored_per_unit_food(ResourceKind::AnimalBiomass)
+                > energy_restored_per_unit_food(ResourceKind::Fruit)
+        );
     }
 
     #[test]

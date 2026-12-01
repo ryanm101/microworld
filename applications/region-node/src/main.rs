@@ -1736,6 +1736,38 @@ mod tests {
     }
 
     #[test]
+    fn a_majority_of_founders_survive_past_the_tick_window_that_previously_killed_them_all() {
+        // Reproduces a real bug, measured on the live cluster, not
+        // guessed: at the old `ForagingConfig::default()` (placement
+        // probability 0.08), 20-founder regions reliably went fully
+        // extinct by tick ~1,900-2,300 regardless of brain quality —
+        // confirmed against docs/experiments/survival-learning-
+        // comparison.md showing random and tabular brains have the
+        // *same* ~1,327-tick average lifespan at death, so better
+        // foraging behavior alone couldn't have fixed this; the food
+        // supply itself was the bottleneck. A 10-seed, 2,500-tick sweep
+        // found 0.08 produced ~12% overall survival and 0.35 ~76% —
+        // this pins a majority-survive outcome on several real seeds,
+        // not just the one the bug was first noticed on.
+        let mut majority_survived = 0;
+        for seed in [1u64, 3, 7, 123, 1000] {
+            let mut population = RegionPopulation::bootstrap(seed, 1);
+            let founders = population.individuals.len();
+            for tick in 1..=2_500 {
+                population.advance_one_tick(tick);
+            }
+            if population.living_count() * 2 >= founders {
+                majority_survived += 1;
+            }
+        }
+        assert!(
+            majority_survived >= 3,
+            "expected a majority of founders to survive to tick 2,500 on at least 3 of 5 \
+             seeds; got {majority_survived}/5 — the food supply may be under-provisioned again"
+        );
+    }
+
+    #[test]
     fn a_real_population_eventually_produces_a_birth_with_default_fertility_config() {
         // Reproduces a real bug: this binary never called into
         // `reproduction` at all, so a founder population was a fixed,

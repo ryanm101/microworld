@@ -404,7 +404,8 @@ pub fn run_and_measure(
     let start = first_passable_tile(&map);
     let foraging_config = ForagingConfig {
         patch_capacity: FOOD_CAPACITY,
-        patch_regeneration_rate: FOOD_REGEN_RATE,
+        gathering_regeneration_rate: FOOD_REGEN_RATE,
+        hunting_regeneration_rate: FOOD_REGEN_RATE,
         ..ForagingConfig::default()
     };
     let food = ForagingGrid::generate(&map, &foraging_config, seed);

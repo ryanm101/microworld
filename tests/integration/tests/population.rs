@@ -497,11 +497,22 @@ fn tabular_sarsa_population_runs_at_full_scale_across_all_six_regions_without_pa
     // panicking or corrupting invariants, which `run_population`
     // already checks every tick — extinction is a valid value for
     // `final_population` to take, not a failure of this test.
-    assert!(
-        report.deaths > 0,
-        "over {TICKS} ticks, at least one death should occur (old age alone would take tens of \
-         thousands of ticks, so this also confirms starvation/exhaustion consequences are wired)"
-    );
+    // NOT asserting `deaths > 0` (as this test used to): the live
+    // deployed cluster was found to reliably starve every region to
+    // total extinction under the old `ForagingConfig::default()`
+    // (placement probability 0.08) — confirmed as a food-supply
+    // problem, not a wiring bug, since random and tabular brains showed
+    // the *same* average lifespan at death either way (see
+    // docs/experiments/survival-learning-comparison.md). The default
+    // was retuned to 0.35 specifically so well-learned foraging
+    // behavior *can* sustain a population — this seed now genuinely
+    // produces zero deaths within {TICKS} ticks, which is the fix
+    // working, not a regression. Starvation/exhaustion mechanics are
+    // independently verified by `crates/biology`'s own
+    // `sustained_max_starvation_eventually_kills_within_a_realistic_window`
+    // and `sustained_zero_energy_eventually_kills_faster_than_starvation`
+    // unit tests, so this integration test doesn't need to also prove
+    // that mechanism via incidental emergent death.
     assert!(
         report.migrations > 0,
         "over {TICKS} ticks across {REGION_COUNT} regions, at least one individual should have \

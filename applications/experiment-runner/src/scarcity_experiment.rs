@@ -33,7 +33,8 @@ pub fn abundant_config() -> ForagingConfig {
     ForagingConfig {
         placement_probability: 0.20,
         patch_capacity: 20.0,
-        patch_regeneration_rate: 0.08,
+        gathering_regeneration_rate: 0.08,
+        hunting_regeneration_rate: 0.08,
     }
 }
 
@@ -45,7 +46,8 @@ pub fn scarce_config() -> ForagingConfig {
     ForagingConfig {
         placement_probability: 0.02,
         patch_capacity: 20.0,
-        patch_regeneration_rate: 0.02,
+        gathering_regeneration_rate: 0.02,
+        hunting_regeneration_rate: 0.02,
     }
 }
 
@@ -293,9 +295,9 @@ pub fn run_comparison_and_report() -> std::io::Result<()> {
     report.push_str(&format!(
         "## Setup\n\n- World seeds: {seeds:?}\n- Ticks per run: {DEFAULT_SCARCITY_TICKS}, Population: {DEFAULT_SCARCITY_POPULATION} (single region, no migration/reproduction — this experiment isolates individual foraging behaviour)\n- Abundant: placement_probability={}, regeneration_rate={}\n- Scarce: placement_probability={}, regeneration_rate={}\n\n",
         abundant_config().placement_probability,
-        abundant_config().patch_regeneration_rate,
+        abundant_config().gathering_regeneration_rate,
         scarce_config().placement_probability,
-        scarce_config().patch_regeneration_rate,
+        scarce_config().gathering_regeneration_rate,
     ));
     report.push_str("## Aggregate results (mean ± sample std. dev. across seeds)\n\n");
     report.push_str(
@@ -411,7 +413,8 @@ mod tests {
         let a = abundant_config();
         let s = scarce_config();
         assert!(a.placement_probability > s.placement_probability);
-        assert!(a.patch_regeneration_rate > s.patch_regeneration_rate);
+        assert!(a.gathering_regeneration_rate > s.gathering_regeneration_rate);
+        assert!(a.hunting_regeneration_rate > s.hunting_regeneration_rate);
     }
 
     #[test]

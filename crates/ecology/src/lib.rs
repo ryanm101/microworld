@@ -33,6 +33,16 @@ impl ResourceKind {
     pub fn is_renewable(self) -> bool {
         !matches!(self, ResourceKind::Stone | ResourceKind::Flint)
     }
+
+    /// Whether foraging this kind is active hunting (animal-based —
+    /// scarcer on most terrain per `foraging_kinds_for`'s lower weights,
+    /// but a bigger and faster-recovering energy payoff once found)
+    /// rather than passive gathering (plant/water-based — more common,
+    /// but a smaller, slower-recovering payoff). See `ForagingConfig`'s
+    /// doc comment for how this pairs with per-kind energy value.
+    pub fn is_hunted(self) -> bool {
+        matches!(self, ResourceKind::AnimalBiomass | ResourceKind::Fish)
+    }
 }
 
 /// A single resource stock at some location, bounded by `capacity`.
