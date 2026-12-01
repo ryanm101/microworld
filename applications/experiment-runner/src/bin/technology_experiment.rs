@@ -13,39 +13,12 @@ use experiment_runner::technology_experiment::{
     run_technology_experiment, TechnologyBrainKind, TechnologyRunMetrics, DEFAULT_POPULATION,
     DEFAULT_TICKS,
 };
+use experiment_runner::{mean, sample_std_dev, welch_t_statistic};
 use std::fmt::Write as _;
 use std::fs;
 
 const DEFAULT_SEED_COUNT: u64 = 5;
 const DEFAULT_SEED_BASE: u64 = 300;
-
-fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
-}
-
-fn sample_std_dev(values: &[f64]) -> f64 {
-    if values.len() < 2 {
-        return 0.0;
-    }
-    let m = mean(values);
-    let variance = values.iter().map(|v| (v - m).powi(2)).sum::<f64>() / (values.len() - 1) as f64;
-    variance.sqrt()
-}
-
-fn welch_t_statistic(sample_a: &[f64], sample_b: &[f64]) -> Option<f64> {
-    if sample_a.len() < 2 || sample_b.len() < 2 {
-        return None;
-    }
-    let mean_a = mean(sample_a);
-    let mean_b = mean(sample_b);
-    let var_a = sample_std_dev(sample_a).powi(2);
-    let var_b = sample_std_dev(sample_b).powi(2);
-    let se = (var_a / sample_a.len() as f64 + var_b / sample_b.len() as f64).sqrt();
-    if se == 0.0 {
-        return None;
-    }
-    Some((mean_b - mean_a) / se)
-}
 
 fn print_metrics(label: &str, seed: u64, m: &TechnologyRunMetrics) {
     println!(
@@ -101,8 +74,15 @@ fn write_report(
     let tabular_early = defined_fractions(tabular, false);
     let tabular_late = defined_fractions(tabular, true);
 
-    let random_shift_t = welch_t_statistic(&random_early, &random_late);
-    let tabular_shift_t = welch_t_statistic(&tabular_early, &tabular_late);
+    // `experiment_runner::welch_t_statistic(a, b)` is `(mean(a) - mean(b)) / se`
+    // — the opposite sign convention from this file's old local
+    // reimplementation, which computed `mean(b) - mean(a)`. Passing
+    // `(late, early)` here (rather than the more natural-looking
+    // `(early, late)`) reproduces the exact same "late vs. early"
+    // signed value — and therefore the exact same report text — this
+    // file always printed, not a changed one.
+    let random_shift_t = welch_t_statistic(&random_late, &random_early);
+    let tabular_shift_t = welch_t_statistic(&tabular_late, &tabular_early);
 
     let mut out = String::new();
     writeln!(

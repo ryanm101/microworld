@@ -13,39 +13,12 @@ use experiment_runner::cooperation_experiment::{
     run_cooperation_experiment, CooperationCondition, CooperationRunMetrics, DEFAULT_POPULATION,
     DEFAULT_TICKS,
 };
+use experiment_runner::{mean, sample_std_dev, welch_t_statistic};
 use std::fmt::Write as _;
 use std::fs;
 
 const DEFAULT_SEED_COUNT: u64 = 5;
 const DEFAULT_SEED_BASE: u64 = 200;
-
-fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
-}
-
-fn sample_std_dev(values: &[f64]) -> f64 {
-    if values.len() < 2 {
-        return 0.0;
-    }
-    let m = mean(values);
-    let variance = values.iter().map(|v| (v - m).powi(2)).sum::<f64>() / (values.len() - 1) as f64;
-    variance.sqrt()
-}
-
-fn welch_t_statistic(sample_a: &[f64], sample_b: &[f64]) -> Option<f64> {
-    if sample_a.len() < 2 || sample_b.len() < 2 {
-        return None;
-    }
-    let mean_a = mean(sample_a);
-    let mean_b = mean(sample_b);
-    let var_a = sample_std_dev(sample_a).powi(2);
-    let var_b = sample_std_dev(sample_b).powi(2);
-    let se = (var_a / sample_a.len() as f64 + var_b / sample_b.len() as f64).sqrt();
-    if se == 0.0 {
-        return None;
-    }
-    Some((mean_b - mean_a) / se)
-}
 
 fn print_metrics(label: &str, seed: u64, m: &CooperationRunMetrics) {
     println!(
@@ -78,7 +51,14 @@ fn write_report(
 ) -> std::io::Result<()> {
     let enabled_survival: Vec<f64> = enabled.iter().map(|m| m.survival_rate()).collect();
     let disabled_survival: Vec<f64> = disabled.iter().map(|m| m.survival_rate()).collect();
-    let t = welch_t_statistic(&disabled_survival, &enabled_survival);
+    // `experiment_runner::welch_t_statistic(a, b)` is `(mean(a) - mean(b)) / se`
+    // — the opposite sign convention from this file's old local
+    // reimplementation, which computed `mean(b) - mean(a)`. Passing
+    // `(enabled, disabled)` here (rather than the more natural-looking
+    // `(disabled, enabled)`) reproduces the exact same signed value —
+    // and therefore the exact same report text — this file always
+    // printed, not a changed one.
+    let t = welch_t_statistic(&enabled_survival, &disabled_survival);
 
     let total_transfers: u64 = enabled.iter().map(|m| m.transfer_events).sum();
     let total_grasps: u64 = enabled.iter().map(|m| m.grasp_events).sum();

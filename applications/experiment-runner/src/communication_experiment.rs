@@ -25,7 +25,10 @@
 //! limit, not a silently dropped requirement — see
 //! `docs/experiments/communication-falsifiability.md`.
 
-use crate::splitmix64;
+use crate::{
+    first_tile_passable_by_no_op_check, splitmix64, ENERGY_RESTORED_PER_UNIT_FOOD,
+    FOOD_SENSING_RANGE,
+};
 use biology::{
     apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,
     MetabolicConfig, RewardWeights,
@@ -36,7 +39,7 @@ use communication::{
     SignalRepertoire, VocalSignal, SIGNATURE_DIM,
 };
 use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
-use geography::{generate_region, RegionMap, REGION_SIZE};
+use geography::generate_region;
 use identifiers::RegionId;
 use memory::{AssociativeMemory, AssociativeMemoryConfig};
 use motor::{evaluate_action, ActionError, ActionIntent, ActionKind, LocalPosition};
@@ -74,15 +77,6 @@ pub const DEFAULT_TICKS: u32 = 2_000;
 const POSITIVE_PREDICTION_THRESHOLD: f32 = 0.05;
 const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
-/// How many tiles away a forager can sense a food patch — real
-/// hunter-gatherer foraging (`ecology::ForagingGrid`), same sensing
-/// range `cognitive_evolution_experiment.rs`/`population.rs` use.
-const FOOD_SENSING_RANGE: u32 = 12;
-/// Energy restored per unit of food actually consumed at a real patch —
-/// the restoration side of the energy budget, previously missing
-/// entirely here (energy only ever drained; `Ingest` only ever restored
-/// hunger). Same constant/rationale as the other two tick loops.
-const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
 /// Which canonical signal founders are biased toward vocalising near
 /// food — not forced, just given a higher random-exploration weight by
 /// starting their Q-table with a mild prior via repeated early
@@ -144,27 +138,6 @@ struct Pending {
 struct BufferedSignal {
     signal: VocalSignal,
     producer_index: usize,
-}
-
-fn first_passable_tile(region: &RegionMap) -> LocalPosition {
-    for y in 0..REGION_SIZE {
-        for x in 0..REGION_SIZE {
-            let pos = LocalPosition { x, y };
-            if evaluate_action(
-                ActionIntent {
-                    kind: ActionKind::NoOp,
-                },
-                true,
-                pos,
-                region,
-            )
-            .is_ok()
-            {
-                return pos;
-            }
-        }
-    }
-    LocalPosition { x: 0, y: 0 }
 }
 
 fn random_signature(rng_state: &mut u64) -> [f32; SIGNATURE_DIM] {
@@ -239,7 +212,7 @@ pub fn run_communication_experiment(
 ) -> CommunicationRunMetrics {
     let region_id = RegionId::new(0);
     let map = generate_region(seed, region_id);
-    let start = first_passable_tile(&map);
+    let start = first_tile_passable_by_no_op_check(&map);
     let mut food = ForagingGrid::generate(&map, &ForagingConfig::default(), seed);
     let metabolic_config = MetabolicConfig::default();
     let propagation_config = PropagationConfig::default();

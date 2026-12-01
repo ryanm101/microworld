@@ -210,7 +210,18 @@ struct Individual {
 /// well under this for any realistic region/founder count).
 const FIRST_NEWBORN_ID: u64 = 10_000_000;
 
-fn first_passable_tile(region: &RegionMap) -> LocalPosition {
+/// The first tile (in row-major scan order) whose terrain is passable
+/// — used to place every founder/newborn at a shared, deterministic
+/// starting position. Panics if a region has none, which would mean
+/// region generation itself is broken (a guarantee `geography` is
+/// expected to uphold, not something any caller here can recover
+/// from). Defined once and reused by every `*_experiment` module in
+/// this crate whose tick loop doesn't need `motor::evaluate_action`'s
+/// extra legality checks (compare `technology_experiment.rs` and its
+/// siblings, which use a different, boundary-check-based variant with
+/// a non-panicking fallback — a genuine, intentional behavioral
+/// difference, not consolidated here).
+pub(crate) fn first_passable_tile(region: &RegionMap) -> LocalPosition {
     for y in 0..REGION_SIZE {
         for x in 0..REGION_SIZE {
             if region.tile_at(x, y).terrain.is_passable() {
@@ -219,6 +230,39 @@ fn first_passable_tile(region: &RegionMap) -> LocalPosition {
         }
     }
     panic!("a generated region must contain at least one passable tile");
+}
+
+/// The first tile (in row-major scan order) a `NoOp` action actually
+/// evaluates as legal to stand on — a stricter, `motor::evaluate_action`-
+/// backed check than [`first_passable_tile`]'s plain terrain lookup,
+/// used by every `*_experiment` module scoped to a single region with
+/// no migration (where a boundary-crossing-style legality check is the
+/// more natural fit than reaching for the full founder-placement path).
+/// Falls back to `(0, 0)` rather than panicking if no tile passes —
+/// unlike [`first_passable_tile`], this variant's callers treat "no
+/// legal tile found" as a condition to proceed from anyway rather than
+/// a sign generation itself is broken. Defined once and reused rather
+/// than redefined per module: this exact implementation (body and
+/// fallback) was duplicated identically five times before.
+pub(crate) fn first_tile_passable_by_no_op_check(region: &RegionMap) -> LocalPosition {
+    for y in 0..REGION_SIZE {
+        for x in 0..REGION_SIZE {
+            let pos = LocalPosition { x, y };
+            if evaluate_action(
+                motor::ActionIntent {
+                    kind: ActionKind::NoOp,
+                },
+                true,
+                pos,
+                region,
+            )
+            .is_ok()
+            {
+                return pos;
+            }
+        }
+    }
+    LocalPosition { x: 0, y: 0 }
 }
 
 /// Smell is shorter-range than sight: only a signal within this

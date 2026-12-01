@@ -30,7 +30,10 @@
 //! `ecology`/`biology`/`senses`/`motor`/`brain-tabular`/`social`
 //! throughout.
 
-use crate::splitmix64;
+use crate::{
+    first_tile_passable_by_no_op_check, splitmix64, ENERGY_RESTORED_PER_UNIT_FOOD,
+    FOOD_SENSING_RANGE,
+};
 use biology::{
     apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,
     MetabolicConfig, RewardWeights,
@@ -64,8 +67,6 @@ impl CooperationCondition {
 
 pub const DEFAULT_POPULATION: u32 = 16;
 pub const DEFAULT_TICKS: u32 = 1_000;
-const FOOD_SENSING_RANGE: u32 = 12;
-const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
 const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
 /// How much food one `Grasp` gathers into `carried_resources`, drawn
@@ -107,34 +108,14 @@ struct Pending {
     reward: f32,
 }
 
-fn first_passable_tile(region: &RegionMap) -> LocalPosition {
-    for y in 0..REGION_SIZE {
-        for x in 0..REGION_SIZE {
-            let pos = LocalPosition { x, y };
-            if evaluate_action(
-                ActionIntent {
-                    kind: ActionKind::NoOp,
-                },
-                true,
-                pos,
-                region,
-            )
-            .is_ok()
-            {
-                return pos;
-            }
-        }
-    }
-    LocalPosition { x: 0, y: 0 }
-}
-
 fn chebyshev_distance(a: LocalPosition, b: LocalPosition) -> u32 {
     a.x.abs_diff(b.x).max(a.y.abs_diff(b.y))
 }
 
 /// Each individual starts at an independently-scattered passable tile
-/// rather than all stacked on the single corner `first_passable_tile`
-/// returns. Stacking everyone on one fixed tile made this experiment's
+/// rather than all stacked on the single corner
+/// `first_tile_passable_by_no_op_check` returns. Stacking everyone on
+/// one fixed tile made this experiment's
 /// outcome depend entirely on whether that one corner happened to be
 /// near a food patch for a given seed (confirmed empirically: most
 /// seeds produced zero `Grasp` events at all under the single-start
@@ -159,7 +140,7 @@ fn scattered_start_position(map: &RegionMap, seed: u64, index: u32) -> LocalPosi
             return candidate;
         }
     }
-    first_passable_tile(map)
+    first_tile_passable_by_no_op_check(map)
 }
 
 fn build_observation(

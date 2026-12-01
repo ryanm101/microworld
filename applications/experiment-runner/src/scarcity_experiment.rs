@@ -13,19 +13,18 @@
 //! tick (search effort/exploration) — if scarcity changes behaviour,
 //! these should differ even if overall survival doesn't.
 
+use crate::{first_passable_tile, ENERGY_RESTORED_PER_UNIT_FOOD, FOOD_SENSING_RANGE};
 use biology::{
     apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,
     BiologicalState, MetabolicConfig, RewardWeights, Traits,
 };
 use brain_api::{Brain, Experience};
 use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
-use geography::{generate_region, RegionMap, REGION_SIZE};
+use geography::generate_region;
 use identifiers::RegionId;
 use motor::{evaluate_action, ActionIntent, ActionKind, LocalPosition};
 use senses::Observation;
 
-const FOOD_SENSING_RANGE: u32 = 12;
-const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
 const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
 
@@ -94,17 +93,6 @@ fn sense(biology: &BiologicalState, forage_signal: Option<ForageSignal>) -> Obse
         [0.0; senses::TACTILE_LEN],
         [0.0; senses::SMELL_LEN],
     )
-}
-
-fn first_passable_tile(region: &RegionMap) -> LocalPosition {
-    for y in 0..REGION_SIZE {
-        for x in 0..REGION_SIZE {
-            if region.tile_at(x, y).terrain.is_passable() {
-                return LocalPosition { x, y };
-            }
-        }
-    }
-    panic!("a generated region must contain at least one passable tile");
 }
 
 /// Runs one (seed, foraging condition) population and measures

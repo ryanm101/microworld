@@ -33,7 +33,10 @@
 //! `senses`/`motor`/`materials` throughout; brain architecture (random
 //! vs. tabular) is the compared variable here, not the condition.
 
-use crate::splitmix64;
+use crate::{
+    first_tile_passable_by_no_op_check, splitmix64, ENERGY_RESTORED_PER_UNIT_FOOD,
+    FOOD_SENSING_RANGE,
+};
 use biology::{
     apply_metabolic_consequences, apply_processing_cost, calculate_reward, generate_founders,
     BiologicalDelta, MetabolicConfig, RewardWeights,
@@ -63,9 +66,7 @@ impl TechnologyBrainKind {
 
 pub const DEFAULT_POPULATION: u32 = 16;
 pub const DEFAULT_TICKS: u32 = 1_000;
-const FOOD_SENSING_RANGE: u32 = 12;
 const TOOL_SENSING_RANGE: u32 = 12;
-const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
 const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
 /// Base energy cost `Ingest` pays before any tool discount — the thing
@@ -186,30 +187,10 @@ struct Pending {
     reward: f32,
 }
 
-fn first_passable_tile(region: &RegionMap) -> LocalPosition {
-    for y in 0..REGION_SIZE {
-        for x in 0..REGION_SIZE {
-            let pos = LocalPosition { x, y };
-            if evaluate_action(
-                ActionIntent {
-                    kind: ActionKind::NoOp,
-                },
-                true,
-                pos,
-                region,
-            )
-            .is_ok()
-            {
-                return pos;
-            }
-        }
-    }
-    LocalPosition { x: 0, y: 0 }
-}
-
 /// Each individual starts at an independently-scattered passable tile
-/// rather than all stacked on the single corner `first_passable_tile`
-/// returns. Stacking everyone on one fixed tile made this experiment's
+/// rather than all stacked on the single corner
+/// `first_tile_passable_by_no_op_check` returns. Stacking everyone on
+/// one fixed tile made this experiment's
 /// outcome depend entirely on whether that one corner happened to be
 /// near a food/tool patch for a given seed (confirmed empirically: most
 /// seeds produced zero manipulate/ingest events at all under the
@@ -235,7 +216,7 @@ fn scattered_start_position(map: &RegionMap, seed: u64, index: u32) -> LocalPosi
             return candidate;
         }
     }
-    first_passable_tile(map)
+    first_tile_passable_by_no_op_check(map)
 }
 
 fn build_observation(
@@ -510,13 +491,14 @@ mod tests {
 
     #[test]
     fn manipulating_off_a_patch_tile_has_no_effect_negative_case() {
-        // Negative test: the very first tick's position (first_passable_tile)
-        // is extremely unlikely to coincide with a generated tool patch —
-        // confirm patch_at returns None there, i.e. Manipulate off-patch is
-        // a genuine no-op, not silently always-sharp.
+        // Negative test: the very first tick's position
+        // (first_tile_passable_by_no_op_check) is extremely unlikely to
+        // coincide with a generated tool patch — confirm patch_at
+        // returns None there, i.e. Manipulate off-patch is a genuine
+        // no-op, not silently always-sharp.
         let region_id = RegionId::new(0);
         let map = generate_region(999, region_id);
-        let start = first_passable_tile(&map);
+        let start = first_tile_passable_by_no_op_check(&map);
         let patches = generate_tool_patches(999);
         assert!(patch_at(&patches, start.x, start.y).is_none());
     }

@@ -19,7 +19,10 @@
 //! "randomized". A null result (no gap in either condition, or an
 //! equal gap in both) is a valid, honestly-reportable outcome.
 
-use crate::splitmix64;
+use crate::{
+    first_tile_passable_by_no_op_check, splitmix64, ENERGY_RESTORED_PER_UNIT_FOOD,
+    FOOD_SENSING_RANGE,
+};
 use biology::{
     apply_metabolic_consequences, calculate_reward, generate_founders, BiologicalDelta,
     MetabolicConfig, RewardWeights,
@@ -30,7 +33,7 @@ use communication::{
     SignalRepertoire, VocalSignal, SIGNATURE_DIM,
 };
 use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
-use geography::{generate_region, RegionMap, REGION_SIZE};
+use geography::generate_region;
 use identifiers::RegionId;
 use memory::{AssociativeMemory, AssociativeMemoryConfig};
 use motor::{evaluate_action, ActionError, ActionIntent, ActionKind, LocalPosition};
@@ -55,8 +58,6 @@ pub const DEFAULT_POPULATION: u32 = 20;
 pub const DEFAULT_TICKS: u32 = 2_000;
 const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
-const FOOD_SENSING_RANGE: u32 = 12;
-const ENERGY_RESTORED_PER_UNIT_FOOD: f32 = 0.05;
 const FOOD_SIGNAL: SignalId = SignalId(3);
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -121,27 +122,6 @@ struct BufferedSignal {
     producer_index: usize,
 }
 
-fn first_passable_tile(region: &RegionMap) -> LocalPosition {
-    for y in 0..REGION_SIZE {
-        for x in 0..REGION_SIZE {
-            let pos = LocalPosition { x, y };
-            if evaluate_action(
-                ActionIntent {
-                    kind: ActionKind::NoOp,
-                },
-                true,
-                pos,
-                region,
-            )
-            .is_ok()
-            {
-                return pos;
-            }
-        }
-    }
-    LocalPosition { x: 0, y: 0 }
-}
-
 fn random_signature(rng_state: &mut u64) -> [f32; SIGNATURE_DIM] {
     let mut out = [0.0_f32; SIGNATURE_DIM];
     for slot in &mut out {
@@ -191,7 +171,7 @@ pub fn run_influence_experiment(
 ) -> InfluenceMetrics {
     let region_id = RegionId::new(0);
     let map = generate_region(seed, region_id);
-    let start = first_passable_tile(&map);
+    let start = first_tile_passable_by_no_op_check(&map);
     let mut food = ForagingGrid::generate(&map, &ForagingConfig::default(), seed);
     let metabolic_config = MetabolicConfig::default();
     let propagation_config = PropagationConfig::default();

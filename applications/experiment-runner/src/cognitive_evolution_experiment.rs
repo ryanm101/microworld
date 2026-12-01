@@ -27,7 +27,9 @@
 //! scoped to the scientific comparison (C8.1); fixing the checkpoint
 //! schema is a separate, identified follow-up.
 
-use crate::{splitmix64, ENERGY_RESTORED_PER_UNIT_FOOD, FOOD_SENSING_RANGE};
+use crate::{
+    first_passable_tile, splitmix64, ENERGY_RESTORED_PER_UNIT_FOOD, FOOD_SENSING_RANGE,
+};
 use biology::{
     apply_cognitive_energy_cost, apply_metabolic_consequences, calculate_reward, generate_founders,
     BiologicalDelta, BiologicalState, CognitiveEnergyCostConfig, MetabolicConfig, RewardWeights,
@@ -41,7 +43,7 @@ use evolution::structural_mutation::{
     MutationConfig as BrainMutationConfig,
 };
 use genome::MutationConfig as TraitMutationConfig;
-use geography::{generate_region, RegionMap, REGION_SIZE};
+use geography::{generate_region, RegionMap};
 use identifiers::{IndividualId, RegionId};
 use motor::{evaluate_action, ActionIntent, ActionKind, LocalPosition};
 use reproduction::{can_conceive, give_birth, FertilityConfig, Pregnancy};
@@ -775,6 +777,7 @@ pub fn run_and_measure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use geography::REGION_SIZE;
 
     #[test]
     fn same_seed_and_condition_produce_identical_architecture_assignment() {
