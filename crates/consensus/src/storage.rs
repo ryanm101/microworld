@@ -571,6 +571,56 @@ mod tests {
         assert_eq!(restarted.try_get_log_entries(4..=5).await.unwrap().len(), 2);
     }
 
+    /// Regression guard for the actual production bug (37MB on one node
+    /// after ~100k ticks): the durable file's size must track the
+    /// *current* un-purged log, not the *cumulative* number of
+    /// append/purge cycles a long-running process has ever done. A
+    /// future change that silently drops the `compact_durable_file`
+    /// call from `purge_logs_upto` (or otherwise breaks compaction)
+    /// would make this test fail, not just the correctness tests above
+    /// — those would still pass even with pure unbounded appending,
+    /// since they only check content, not size.
+    #[tokio::test]
+    async fn repeated_purge_cycles_keep_the_file_bounded_not_growing_with_total_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus.durable");
+        let mut store = GenesisStorage::open_durable(&path).unwrap();
+        store.save_vote(&vote(1, 1)).await.unwrap();
+
+        let mut next_index = 1u64;
+        for _cycle in 0..50 {
+            let mut entries = Vec::new();
+            for _ in 0..10 {
+                entries.push(Entry {
+                    log_id: LogId::new(CommittedLeaderId::new(1, 1), next_index),
+                    payload: EntryPayload::Normal(ManagementCommand::SetWorldIdentity {
+                        world_id: next_index,
+                    }),
+                });
+                next_index += 1;
+            }
+            store.append_to_log(entries).await.unwrap();
+            // Keep only the last 2 entries live, same as a real snapshot
+            // policy purging everything the snapshot already covers.
+            store
+                .purge_logs_upto(LogId::new(CommittedLeaderId::new(1, 1), next_index - 3))
+                .await
+                .unwrap();
+        }
+
+        // 50 cycles * 10 entries/cycle = 500 entries ever written in
+        // this process's lifetime, but only 2 are ever live at once.
+        // Pure unbounded appending would make this file grow with the
+        // full 500; compaction keeps it proportional to the ~2 live.
+        let final_size = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            final_size < 2_000,
+            "durable file grew to {final_size} bytes after 50 purge cycles — \
+             compaction is not keeping it bounded (expected well under 2000 \
+             bytes for ~2 live entries + vote + summary)"
+        );
+    }
+
     #[test]
     fn a_fresh_store_has_no_existing_state() {
         let dir = tempfile::tempdir().unwrap();
