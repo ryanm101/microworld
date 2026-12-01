@@ -4,6 +4,64 @@
 //! `RegionId` can never be accidentally passed where a `NodeId` is
 //! expected — the compiler rejects it, not a runtime check.
 
+macro_rules! define_identifier {
+    ($name:ident) => {
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            Hash,
+            PartialOrd,
+            Ord,
+            serde::Serialize,
+            serde::Deserialize,
+        )]
+        pub struct $name(u64);
+
+        impl $name {
+            pub const fn new(value: u64) -> Self {
+                Self(value)
+            }
+
+            pub const fn value(self) -> u64 {
+                self.0
+            }
+        }
+    };
+}
+
+define_identifier!(WorldId);
+define_identifier!(RegionId);
+define_identifier!(NodeId);
+define_identifier!(HardwareId);
+define_identifier!(CheckpointId);
+define_identifier!(TransactionId);
+define_identifier!(IndividualId);
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct IncarnationId(u64);
+
+impl IncarnationId {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+
+    /// Monotonically advances to the next incarnation. Used when a piece
+    /// of hardware is replaced: the new incarnation must compare greater
+    /// than every previous one so stale incarnations can be fenced out.
+    pub const fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,63 +123,5 @@ mod tests {
         let first = IncarnationId::new(1);
         let next = first.next();
         assert!(next.value() > first.value());
-    }
-}
-
-macro_rules! define_identifier {
-    ($name:ident) => {
-        #[derive(
-            Debug,
-            Clone,
-            Copy,
-            PartialEq,
-            Eq,
-            Hash,
-            PartialOrd,
-            Ord,
-            serde::Serialize,
-            serde::Deserialize,
-        )]
-        pub struct $name(u64);
-
-        impl $name {
-            pub const fn new(value: u64) -> Self {
-                Self(value)
-            }
-
-            pub const fn value(self) -> u64 {
-                self.0
-            }
-        }
-    };
-}
-
-define_identifier!(WorldId);
-define_identifier!(RegionId);
-define_identifier!(NodeId);
-define_identifier!(HardwareId);
-define_identifier!(CheckpointId);
-define_identifier!(TransactionId);
-define_identifier!(IndividualId);
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub struct IncarnationId(u64);
-
-impl IncarnationId {
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    pub const fn value(self) -> u64 {
-        self.0
-    }
-
-    /// Monotonically advances to the next incarnation. Used when a piece
-    /// of hardware is replaced: the new incarnation must compare greater
-    /// than every previous one so stale incarnations can be fenced out.
-    pub const fn next(self) -> Self {
-        Self(self.0 + 1)
     }
 }
