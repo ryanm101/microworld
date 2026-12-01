@@ -136,7 +136,6 @@ pub fn verify_region_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::RegionCheckpointRef;
     use identifiers::{CheckpointId, WorldId};
 
     fn checkpoint_for(region_id: u64, tick: u64) -> Checkpoint {
