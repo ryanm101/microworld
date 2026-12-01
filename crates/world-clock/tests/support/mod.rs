@@ -232,6 +232,25 @@ pub async fn wait_for_leader(nodes: &[TestNode], timeout: Duration) -> Option<No
     wait_for_leader_excluding(nodes, &[], timeout).await
 }
 
+/// Polls `condition` every 5ms until it's true or `timeout` elapses.
+/// Shared by `wait_for_tick`/`wait_for_lifecycle`/
+/// `wait_for_pending_ack_count` below, which only differ in which part
+/// of `ManagementState` they're waiting to converge — see
+/// `wait_for_tick`'s doc comment for why polling (rather than reading
+/// once) is required at all.
+async fn poll_until(timeout: Duration, condition: impl Fn() -> bool) -> bool {
+    tokio::time::timeout(timeout, async {
+        loop {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 /// Polls `node`'s locally-applied state until `authorized_tick` reaches
 /// `tick` or `timeout` elapses. A leader's `client_write` returning
 /// success only means *the leader* has committed the entry — followers
@@ -240,16 +259,7 @@ pub async fn wait_for_leader(nodes: &[TestNode], timeout: Duration) -> Option<No
 /// leader-side write can observe stale data. This is normal eventual
 /// consistency, not a bug; tests must wait for it explicitly.
 pub async fn wait_for_tick(node: &TestNode, tick: u64, timeout: Duration) -> bool {
-    tokio::time::timeout(timeout, async {
-        loop {
-            if node.management_state().authorized_tick == tick {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .is_ok()
+    poll_until(timeout, || node.management_state().authorized_tick == tick).await
 }
 
 pub async fn wait_for_lifecycle(
@@ -257,32 +267,17 @@ pub async fn wait_for_lifecycle(
     lifecycle: consensus::LifecycleState,
     timeout: Duration,
 ) -> bool {
-    tokio::time::timeout(timeout, async {
-        loop {
-            if node.management_state().lifecycle == lifecycle {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .is_ok()
+    poll_until(timeout, || node.management_state().lifecycle == lifecycle).await
 }
 
 /// Polls `node` until its `pending_tick_acks` reaches exactly `count`
 /// entries or `timeout` elapses (same replication-lag rationale as
 /// `wait_for_tick`).
 pub async fn wait_for_pending_ack_count(node: &TestNode, count: usize, timeout: Duration) -> bool {
-    tokio::time::timeout(timeout, async {
-        loop {
-            if node.management_state().pending_tick_acks.len() == count {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    poll_until(timeout, || {
+        node.management_state().pending_tick_acks.len() == count
     })
     .await
-    .is_ok()
 }
 
 /// Issues `command` against whichever node is currently leader. Follower
