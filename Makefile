@@ -52,6 +52,13 @@ cluster-down:
 reset:
 	podman-compose -f deployments/containers/compose.yaml down -v
 	podman-compose -f deployments/containers/compose.yaml up -d --build
+	# Best-effort: observatory-api's bind-mounted view of
+	# data/replay-snapshots can go stale across a reset that recreates
+	# the directory's contents out from under a long-running process —
+	# restarting it forces a fresh view. Harmless/no-op if the
+	# observability stack isn't up; it's optional and never required
+	# for the simulation itself to run.
+	-podman-compose -f deployments/observability/compose.yaml restart observatory-api
 
 demo:
 	cargo test -p world-clock --test full_demo -- --nocapture
