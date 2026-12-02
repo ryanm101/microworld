@@ -82,6 +82,20 @@ impl Checkpoint {
     /// state bytes and the population, stamped
     /// [`POPULATION_SCHEMA_VERSION`] so a reader knows how to interpret
     /// `payload` without guessing.
+    ///
+    /// Carries an honest, empty [`RegionChronicleSnapshot`] (derived
+    /// from `population`'s first individual's region, or
+    /// [`RegionId::new(0)`] for an empty population) — callers that
+    /// have a real chronicle snapshot to attach should use
+    /// [`Checkpoint::new_with_population_and_chronicle`] instead. Kept
+    /// as a separate, unchanged-signature constructor specifically so
+    /// every pre-existing call site across this workspace (tests,
+    /// `observatory-api`'s seed fixtures, etc.) keeps compiling and
+    /// decoding exactly as before — see
+    /// `SPEC-discovery-and-chronicle.md`'s gap-closing checkpoint task,
+    /// which deliberately scoped only `region-node`'s *real* checkpoint-
+    /// writing call sites to the new chronicle-carrying path, not every
+    /// test fixture in the workspace.
     pub fn new_with_population(
         checkpoint_id: CheckpointId,
         world_id: WorldId,
@@ -89,9 +103,38 @@ impl Checkpoint {
         management_state: Vec<u8>,
         population: Vec<IndividualRecord>,
     ) -> Self {
+        let region = population
+            .first()
+            .map(|record| record.region)
+            .unwrap_or(RegionId::new(0));
+        Self::new_with_population_and_chronicle(
+            checkpoint_id,
+            world_id,
+            captured_tick,
+            management_state,
+            population,
+            RegionChronicleSnapshot::empty(region),
+        )
+    }
+
+    /// Like [`Checkpoint::new_with_population`], but with an explicit
+    /// [`RegionChronicleSnapshot`] — the real derived era/social-
+    /// dynamics/population-label/event-log a caller computed at
+    /// checkpoint-write time (see that struct's doc comment). This is
+    /// the constructor `region-node`'s real checkpoint-writing call
+    /// sites use.
+    pub fn new_with_population_and_chronicle(
+        checkpoint_id: CheckpointId,
+        world_id: WorldId,
+        captured_tick: u64,
+        management_state: Vec<u8>,
+        population: Vec<IndividualRecord>,
+        chronicle: RegionChronicleSnapshot,
+    ) -> Self {
         let regional_payload = RegionalPayload {
             management_state,
             population,
+            chronicle,
         };
         let payload =
             postcard::to_allocvec(&regional_payload).expect("RegionalPayload always serializes");
@@ -110,15 +153,41 @@ impl Checkpoint {
     /// [`CheckpointError::NotAPopulationCheckpoint`] rather than
     /// attempting to sniff `payload`'s bytes (unsafe: postcard isn't
     /// self-describing).
+    ///
+    /// Tries the current [`RegionalPayload`] shape first (management
+    /// state + population + chronicle snapshot — the
+    /// SPEC-discovery-and-chronicle.md gap-closing addition), then
+    /// falls back to [`RegionalPayloadV2`] (the shape before that
+    /// addition: management state + population, no chronicle field),
+    /// then to [`RegionalPayloadV1`] (the pre-Task-D1.2 shape, before
+    /// `IndividualRecord::held_object` existed) if both fail — see
+    /// `RegionalPayloadV1`'s doc comment for why a bare
+    /// `#[serde(default)]` on a new trailing field alone does **not**
+    /// achieve backward compatibility on its own with postcard's wire
+    /// format, unlike a self-describing format such as JSON. Each
+    /// fallback is safe to attempt here specifically *because*
+    /// `Checkpoint::from_bytes` already verified this payload's bytes
+    /// against the embedded CRC-32 before this method is ever reached —
+    /// a first-shape decode failure on checksum-verified bytes means
+    /// "this is genuinely an older shape," not "these bytes are
+    /// corrupt."
     pub fn decode_population(&self) -> Result<RegionalPayload, CheckpointError> {
         if self.schema_version != POPULATION_SCHEMA_VERSION {
             return Err(CheckpointError::NotAPopulationCheckpoint {
                 found: self.schema_version,
             });
         }
-        postcard::from_bytes(&self.payload).map_err(|err| CheckpointError::Decode {
-            message: err.to_string(),
-        })
+        if let Ok(payload) = postcard::from_bytes::<RegionalPayload>(&self.payload) {
+            return Ok(payload);
+        }
+        if let Ok(payload) = postcard::from_bytes::<RegionalPayloadV2>(&self.payload) {
+            return Ok(payload.into());
+        }
+        postcard::from_bytes::<RegionalPayloadV1>(&self.payload)
+            .map(|v1| RegionalPayload::from(RegionalPayloadV2::from(v1)))
+            .map_err(|err| CheckpointError::Decode {
+                message: err.to_string(),
+            })
     }
 
     /// Serializes to `postcard` bytes with a trailing little-endian
@@ -224,20 +293,214 @@ pub struct IndividualRecord {
     pub brain: brain_api::BrainSnapshot,
     pub associative_memory: memory::AssociativeMemory,
     pub spatial_memory: memory::SpatialMemory,
+    /// What this individual was holding at checkpoint time, if
+    /// anything (`simulation_core::SimIndividual::held_object` —
+    /// SPEC-discovery-and-chronicle.md Task D1.2). Real
+    /// `materials::MaterialProperties`, never a `ToolKind` enum.
+    ///
+    /// Added additively to this struct under the *same*
+    /// `POPULATION_SCHEMA_VERSION` (`2`) — no schema-version bump.
+    /// Unlike a self-describing format, postcard does **not** make a
+    /// bare `#[serde(default)]` on a new trailing field sufficient on
+    /// its own for backward compatibility: decoding an old (pre-this-
+    /// field) checkpoint directly into this struct still fails with a
+    /// generic "ran out of buffer" error rather than defaulting,
+    /// because postcard's struct decoding has no self-describing
+    /// "field absent" signal to trigger `#[serde(default)]`'s fallback
+    /// (verified directly — see this file's
+    /// `a_pre_held_object_population_checkpoint_still_decodes_with_a_none_held_object`
+    /// test, which failed exactly that way before
+    /// [`RegionalPayloadV1`]'s fallback decode path was added).
+    /// `Checkpoint::decode_population` is what actually restores
+    /// backward compatibility, by falling back to
+    /// [`RegionalPayloadV1`] when the current shape fails to decode.
+    pub held_object: Option<materials::MaterialProperties>,
 }
 
 /// What a [`POPULATION_SCHEMA_VERSION`] checkpoint's `payload` actually
 /// contains: the same management-state bytes an infra-only checkpoint
-/// would have carried, plus the population. `population` is simply
-/// empty for a world that has no individuals yet (e.g. right after
-/// Phase B's crates land but before any are spawned) — an empty
-/// population is still meaningfully different from an infra-only
-/// checkpoint, because `schema_version` already told the reader to
-/// expect this shape.
+/// would have carried, plus the population, plus (as of
+/// SPEC-discovery-and-chronicle.md's gap-closing checkpoint task) a
+/// derived [`RegionChronicleSnapshot`]. `population` is simply empty
+/// for a world that has no individuals yet (e.g. right after Phase B's
+/// crates land but before any are spawned) — an empty population is
+/// still meaningfully different from an infra-only checkpoint, because
+/// `schema_version` already told the reader to expect this shape.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RegionalPayload {
     pub management_state: Vec<u8>,
     pub population: Vec<IndividualRecord>,
+    /// Derived chronicle state at checkpoint time — deliberately the
+    /// *current computed values* only (era, social dynamics, population
+    /// label, the real bounded event log), never the raw rolling-window
+    /// accumulators (`chronicle::ResourceUsageWindow`/
+    /// `chronicle::SelfNamingWindow`) that produced them: persisting
+    /// those would mean persisting unbounded history, which this task
+    /// explicitly scoped out. See [`RegionChronicleSnapshot`]'s own doc
+    /// comment for exactly what's carried and why.
+    pub chronicle: RegionChronicleSnapshot,
+}
+
+/// The derived chronicle snapshot one region's checkpoint carries —
+/// SPEC-discovery-and-chronicle.md's gap-closing checkpoint task.
+/// `crates/chronicle` only ever reads simulation state (see its own
+/// "Architectural invariant" doc comment); this struct is the opposite
+/// direction entirely — it's what `region-node` (the caller that owns
+/// chronicle's live accumulator state) computes *from* chronicle's
+/// read-only types and hands to `persistence` to serialize, not
+/// something chronicle itself writes. `chronicle` itself never
+/// depends on `persistence` (see its `Cargo.toml`'s architectural
+/// test) — this dependency only runs the other way.
+///
+/// Every field here is a real, already-computed value, never a raw
+/// accumulator:
+/// - `current_era`/`population_label` are the current classification of
+///   a live `chronicle::ResourceUsageWindow`/`chronicle::SelfNamingWindow`
+///   at checkpoint time (`.classify()`/`chronicle::population_label`),
+///   not the window's own history.
+/// - `current_dynamics` is `chronicle::measure_social_dynamics`'s
+///   output against whatever real data the caller has — see
+///   `region-node`'s `RegionPopulation::chronicle_snapshot` for the
+///   honest limitation this currently has (no live
+///   `social::InteractionHistory` call site yet, so the interaction-
+///   count half is a real zero-interaction default; only
+///   `resource_inequality` is backed by real per-individual
+///   `BiologicalState::carried_resources()` data).
+/// - `event_log` is the real, already-bounded `chronicle::EventLog`
+///   itself (small and serializable by construction — see its own doc
+///   comment), not a derived summary of it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RegionChronicleSnapshot {
+    pub current_era: chronicle::Era,
+    pub current_dynamics: chronicle::SocialDynamics,
+    pub population_label: chronicle::PopulationLabel,
+    pub event_log: chronicle::EventLog,
+}
+
+impl RegionChronicleSnapshot {
+    /// An honest, zero-evidence snapshot for `region` — used both as
+    /// the default a fresh checkpoint-less population would have, and
+    /// as [`Checkpoint::decode_population`]'s backward-compatibility
+    /// fallback for a checkpoint written before this field existed (see
+    /// [`RegionalPayloadV2`]'s doc comment). Not a fabricated value:
+    /// "no evidence observed yet" is the honest reading of "nothing was
+    /// ever recorded," the same convention
+    /// `chronicle::ResourceUsageWindow`/`chronicle::SelfNamingWindow`
+    /// already use for an empty window.
+    pub fn empty(region: RegionId) -> Self {
+        Self {
+            current_era: chronicle::Era::NoToolUse,
+            current_dynamics: chronicle::SocialDynamics {
+                cooperation_rate: 0.0,
+                aggression_rate: 0.0,
+                resource_inequality: 0.0,
+                total_interactions: 0,
+            },
+            population_label: chronicle::PopulationLabel::Default(region),
+            event_log: chronicle::EventLog::new(chronicle::EventLogConfig::default()),
+        }
+    }
+}
+
+/// The exact shape [`IndividualRecord`] had before Task D1.2 added
+/// `held_object` — same fields, same order, nothing else changed.
+/// Exists purely as [`Checkpoint::decode_population`]'s fallback
+/// decode target for a genuinely pre-D1.2 `POPULATION_SCHEMA_VERSION`
+/// checkpoint, since postcard's wire format can't make
+/// `#[serde(default)]` alone handle a missing trailing field the way
+/// a self-describing format could (see [`IndividualRecord::held_object`]'s
+/// doc comment). Never constructed directly by anything that writes a
+/// *new* checkpoint — only `Deserialize`d, as a decode-time fallback.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct IndividualRecordV1 {
+    id: IndividualId,
+    region: RegionId,
+    position: geography::GlobalPosition,
+    traits: biology::Traits,
+    biology: biology::BiologicalState,
+    genealogy: Option<reproduction::Genealogy>,
+    brain: brain_api::BrainSnapshot,
+    associative_memory: memory::AssociativeMemory,
+    spatial_memory: memory::SpatialMemory,
+}
+
+impl From<IndividualRecordV1> for IndividualRecord {
+    fn from(old: IndividualRecordV1) -> Self {
+        IndividualRecord {
+            id: old.id,
+            region: old.region,
+            position: old.position,
+            traits: old.traits,
+            biology: old.biology,
+            genealogy: old.genealogy,
+            brain: old.brain,
+            associative_memory: old.associative_memory,
+            spatial_memory: old.spatial_memory,
+            held_object: None,
+        }
+    }
+}
+
+/// The pre-D1.2 shape of [`RegionalPayload`] — see
+/// [`IndividualRecordV1`]'s doc comment for why this exists. Decodes
+/// into [`RegionalPayloadV2`] (the next shape forward, not directly
+/// into today's [`RegionalPayload`]) — see that type's doc comment for
+/// why the conversion chain is staged this way.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RegionalPayloadV1 {
+    management_state: Vec<u8>,
+    population: Vec<IndividualRecordV1>,
+}
+
+impl From<RegionalPayloadV1> for RegionalPayloadV2 {
+    fn from(old: RegionalPayloadV1) -> Self {
+        RegionalPayloadV2 {
+            management_state: old.management_state,
+            population: old.population.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// The shape [`RegionalPayload`] had before this task added the
+/// `chronicle` field — same fields, same order, nothing else changed.
+/// Exists purely as [`Checkpoint::decode_population`]'s intermediate
+/// fallback decode target for a genuinely pre-chronicle
+/// `POPULATION_SCHEMA_VERSION` checkpoint, for the identical reason
+/// [`RegionalPayloadV1`] exists for the field before it
+/// (`IndividualRecord::held_object`): postcard's wire format can't make
+/// `#[serde(default)]` alone handle a missing trailing field the way a
+/// self-describing format could (see [`RegionChronicleSnapshot`]'s doc
+/// comment and [`IndividualRecord::held_object`]'s). Never constructed
+/// directly by anything that writes a *new* checkpoint — only
+/// `Deserialize`d, as a decode-time fallback; a genuinely pre-D1.2
+/// checkpoint still reaches this shape, just via
+/// [`RegionalPayloadV1`]'s own conversion into this type first.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RegionalPayloadV2 {
+    management_state: Vec<u8>,
+    population: Vec<IndividualRecord>,
+}
+
+impl From<RegionalPayloadV2> for RegionalPayload {
+    fn from(old: RegionalPayloadV2) -> Self {
+        // The chronicle snapshot's `PopulationLabel::Default` fallback
+        // needs *some* `RegionId` — a pre-chronicle checkpoint's own
+        // population already carries the real one on every individual
+        // record (they're all the same region for this binary), so
+        // reuse that rather than guessing; `RegionId::new(0)` only for
+        // the degenerate empty-population case, where there is no real
+        // region to recover.
+        let region = old
+            .population
+            .first()
+            .map(|record| record.region)
+            .unwrap_or(RegionId::new(0));
+        RegionalPayload {
+            management_state: old.management_state,
+            population: old.population,
+            chronicle: RegionChronicleSnapshot::empty(region),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -343,6 +606,7 @@ mod tests {
                 memory::AssociativeMemoryConfig::default(),
             ),
             spatial_memory: memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            held_object: None,
         }
     }
 
@@ -445,6 +709,172 @@ mod tests {
         assert_eq!(payload.management_state, vec![9, 9, 9]);
     }
 
+    /// TDD proof for this task's acceptance criterion: a checkpoint
+    /// carrying real chronicle data round-trips it identically.
+    #[test]
+    fn a_checkpoint_with_chronicle_data_round_trips_identically() {
+        let mut event_log = chronicle::EventLog::new(chronicle::EventLogConfig::default());
+        event_log.record(chronicle::Event::ToolAssistedHuntSucceeded {
+            individual: IndividualId::new(1),
+            tick: 3,
+        });
+        let chronicle_snapshot = RegionChronicleSnapshot {
+            current_era: chronicle::Era::RegularToolUse,
+            current_dynamics: chronicle::SocialDynamics {
+                cooperation_rate: 0.75,
+                aggression_rate: 0.25,
+                resource_inequality: 0.4,
+                total_interactions: 4,
+            },
+            population_label: chronicle::PopulationLabel::SelfChosen("S3-S7-S1".to_string()),
+            event_log,
+        };
+
+        let checkpoint = Checkpoint::new_with_population_and_chronicle(
+            CheckpointId::new(1),
+            WorldId::new(1),
+            10,
+            vec![9, 9, 9],
+            vec![sample_individual(1)],
+            chronicle_snapshot.clone(),
+        );
+        let bytes = checkpoint.to_bytes();
+        let decoded = Checkpoint::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.schema_version, POPULATION_SCHEMA_VERSION);
+        let payload = decoded.decode_population().unwrap();
+
+        assert_eq!(payload.chronicle.current_era, chronicle_snapshot.current_era);
+        assert_eq!(
+            payload.chronicle.current_dynamics,
+            chronicle_snapshot.current_dynamics
+        );
+        assert_eq!(
+            payload.chronicle.population_label,
+            chronicle_snapshot.population_label
+        );
+        assert_eq!(
+            payload.chronicle.event_log.events(),
+            chronicle_snapshot.event_log.events()
+        );
+    }
+
+    /// Backward-compatibility proof: a `POPULATION_SCHEMA_VERSION`
+    /// checkpoint written by code that predates the `chronicle` field
+    /// entirely (the exact [`RegionalPayloadV2`] shape, pre-dating this
+    /// task) must still decode today, with `chronicle` defaulting to
+    /// [`RegionChronicleSnapshot::empty`] rather than erroring or
+    /// misreading trailing bytes as this field. Reuses the production
+    /// `RegionalPayloadV2` shim directly (not a test-local lookalike),
+    /// same discipline as the held-object compat test below.
+    #[test]
+    fn a_pre_chronicle_population_checkpoint_still_decodes_with_an_empty_chronicle_snapshot() {
+        let old_payload = RegionalPayloadV2 {
+            management_state: vec![5, 5, 5],
+            population: vec![sample_individual(9)],
+        };
+        let old_payload_bytes =
+            postcard::to_allocvec(&old_payload).expect("old-shape payload always serializes");
+
+        let old_checkpoint = Checkpoint {
+            schema_version: POPULATION_SCHEMA_VERSION,
+            checkpoint_id: CheckpointId::new(2),
+            world_id: WorldId::new(1),
+            captured_tick: 6,
+            payload: old_payload_bytes,
+        };
+        let bytes = old_checkpoint.to_bytes();
+
+        let decoded = Checkpoint::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.schema_version, POPULATION_SCHEMA_VERSION);
+        let payload = decoded
+            .decode_population()
+            .expect("a pre-chronicle checkpoint must still decode cleanly, not error");
+        assert_eq!(payload.management_state, vec![5, 5, 5]);
+        assert_eq!(payload.population.len(), 1);
+        assert_eq!(payload.population[0].id, IndividualId::new(9));
+        let expected = RegionChronicleSnapshot::empty(RegionId::new(1));
+        assert_eq!(
+            payload.chronicle.current_era, expected.current_era,
+            "a checkpoint written before the chronicle field existed must default its era, \
+             not error and not misread trailing bytes as this field"
+        );
+        assert_eq!(payload.chronicle.current_dynamics, expected.current_dynamics);
+        assert_eq!(
+            payload.chronicle.population_label, expected.population_label,
+            "the default label must derive its RegionId from the pre-chronicle population's \
+             own real region (here, region 1), not an arbitrary placeholder"
+        );
+        assert!(payload.chronicle.event_log.is_empty());
+    }
+
+    #[test]
+    fn a_pre_held_object_population_checkpoint_still_decodes_with_a_none_held_object() {
+        // Regression/compat proof for Task D1.2's additive field: a
+        // POPULATION_SCHEMA_VERSION checkpoint written by code that
+        // predates `held_object` entirely (no schema version bump, per
+        // docs/mechanics/checkpoint-population.md's documented
+        // extension path) must still decode today — with `held_object`
+        // defaulting to `None` via `decode_population`'s
+        // `RegionalPayloadV1` fallback, not an error and not silently
+        // misreading subsequent bytes as if they belonged to this
+        // field. Reuses the *production* `IndividualRecordV1`/
+        // `RegionalPayloadV1` shim types directly (rather than a
+        // test-local duplicate) so this test exercises the exact same
+        // fallback shape `decode_population` actually falls back to,
+        // not a lookalike that could silently drift from it.
+        let old_record = IndividualRecordV1 {
+            id: IndividualId::new(3),
+            region: RegionId::new(1),
+            position: geography::GlobalPosition { x: 1, y: 2 },
+            traits: biology::Traits::new(
+                0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 50_000.0, 0.5,
+            ),
+            biology: biology::BiologicalState::founder(biology::Sex::Female),
+            genealogy: None,
+            brain: brain_api::BrainSnapshot {
+                architecture: brain_api::BrainArchitecture::Random,
+                payload: Vec::new(),
+            },
+            associative_memory: memory::AssociativeMemory::new(
+                memory::AssociativeMemoryConfig::default(),
+            ),
+            spatial_memory: memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+        };
+        let old_payload = RegionalPayloadV1 {
+            management_state: vec![7, 7, 7],
+            population: vec![old_record],
+        };
+        let old_payload_bytes =
+            postcard::to_allocvec(&old_payload).expect("old-shape payload always serializes");
+
+        // Hand-build the `Checkpoint` envelope the same way
+        // `Checkpoint::new_with_population` would have, but with the
+        // genuinely old-shape payload bytes in place of today's
+        // `RegionalPayload` encoding.
+        let old_checkpoint = Checkpoint {
+            schema_version: POPULATION_SCHEMA_VERSION,
+            checkpoint_id: CheckpointId::new(1),
+            world_id: WorldId::new(1),
+            captured_tick: 5,
+            payload: old_payload_bytes,
+        };
+        let bytes = old_checkpoint.to_bytes();
+
+        let decoded = Checkpoint::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.schema_version, POPULATION_SCHEMA_VERSION);
+        let payload = decoded
+            .decode_population()
+            .expect("a pre-held_object checkpoint must still decode cleanly, not error");
+        assert_eq!(payload.management_state, vec![7, 7, 7]);
+        assert_eq!(payload.population.len(), 1);
+        assert_eq!(payload.population[0].id, IndividualId::new(3));
+        assert_eq!(
+            payload.population[0].held_object, None,
+            "a checkpoint written before held_object existed must default it to None, \
+             not error and not misread trailing bytes as this field"
+        );
+    }
+
     /// The literal B4.4 acceptance criterion: "a full population
     /// (biology+brain+genome+memory) round-trips through checkpoint/
     /// restore identically." Unlike the other tests above, this one
@@ -504,6 +934,9 @@ mod tests {
             brain: brain_snapshot,
             associative_memory: associative,
             spatial_memory: spatial,
+            held_object: Some(
+                materials::MaterialProperties::new(1.2, 0.8, 0.6, 0.9, -0.1, 0.7).unwrap(),
+            ),
         };
 
         let checkpoint = Checkpoint::new_with_population(
@@ -572,6 +1005,12 @@ mod tests {
             Some(0.5)
         );
         assert_eq!(restored_individual.spatial_memory.recall((3, 4)), Some(0.7));
+
+        // The held-object slot (Task D1.2) round-trips exactly too.
+        assert_eq!(
+            restored_individual.held_object,
+            Some(materials::MaterialProperties::new(1.2, 0.8, 0.6, 0.9, -0.1, 0.7).unwrap())
+        );
 
         // And the genome is recoverable from the restored phenotype —
         // the documented reason a separate genome field isn't stored.
