@@ -23,13 +23,48 @@ use geography::{RegionMap, TerrainType, REGION_SIZE};
 pub fn foraging_kinds_for(terrain: TerrainType) -> &'static [(ResourceKind, f32)] {
     use ResourceKind::*;
     use TerrainType::*;
+    // Carrion is placed only where live hunted kinds (AnimalBiomass/
+    // Fish) already are, at roughly half their weight — scavenging an
+    // already-dead animal is plausible wherever live game/fish exist,
+    // but rarer than encountering it alive. Terrain with no live hunted
+    // kind (Desert, Wetland's gathered-only neighbors) gets no Carrion
+    // either — expanding *where* scavenging is possible at all is a
+    // separate terrain-balance decision, not this task's job.
     match terrain {
-        Forest => &[(Fruit, 1.0), (Vegetation, 0.8), (AnimalBiomass, 0.4)],
-        Grassland => &[(Vegetation, 1.0), (Roots, 0.6), (AnimalBiomass, 0.5)],
-        Highland => &[(Roots, 0.7), (AnimalBiomass, 0.5)],
-        Wetland => &[(FreshWater, 1.0), (Fish, 0.6), (Vegetation, 0.5)],
-        Coast => &[(Fish, 1.0), (FreshWater, 0.3)],
-        ShallowWater => &[(Fish, 0.9)],
+        // Wood (T2.1): Forest is the primary source (dense tree cover —
+        // the obvious fuel terrain); Highland is a secondary source at
+        // a lower weight (sparser scrub/deadwood, not a forest canopy).
+        // No other terrain places Wood — matches the project's existing
+        // "ask first before a new TerrainType/ResourceKind" boundary by
+        // staying within the already-declared kind and not inventing a
+        // reason to spread it everywhere.
+        Forest => &[
+            (Fruit, 1.0),
+            (Vegetation, 0.8),
+            (Wood, 1.0),
+            (AnimalBiomass, 0.4),
+            (Carrion, 0.2),
+        ],
+        Grassland => &[
+            (Vegetation, 1.0),
+            (Roots, 0.6),
+            (AnimalBiomass, 0.5),
+            (Carrion, 0.25),
+        ],
+        Highland => &[
+            (Roots, 0.7),
+            (Wood, 0.3),
+            (AnimalBiomass, 0.5),
+            (Carrion, 0.25),
+        ],
+        Wetland => &[
+            (FreshWater, 1.0),
+            (Fish, 0.6),
+            (Vegetation, 0.5),
+            (Carrion, 0.3),
+        ],
+        Coast => &[(Fish, 1.0), (FreshWater, 0.3), (Carrion, 0.5)],
+        ShallowWater => &[(Fish, 0.9), (Carrion, 0.45)],
         Desert => &[(Roots, 0.15)],
         Mountain | DeepOcean | Ice => &[],
     }
@@ -62,6 +97,19 @@ pub struct ForagingConfig {
     /// 0.50 ~85%. Diminishing returns set in well before 0.50, so 0.35
     /// keeps real scarcity (not "food everywhere") while fixing the
     /// actual sustainability problem, not just reducing it.
+    ///
+    /// Deliberately left at this historical value rather than bumped for
+    /// SPEC-discovery-and-chronicle.md Task D1.4 (tool-gated `Ingest`):
+    /// `applications/experiment-runner`'s own, separately-calibrated
+    /// scarcity tests (e.g.
+    /// `a_full_run_with_metabolic_consequences_active_actually_produces_starvation_deaths`)
+    /// also construct `ForagingGrid`s straight from this shared default,
+    /// and depend on it staying scarce enough to actually starve
+    /// individuals within a bounded tick window — this type has no way
+    /// to know which caller is asking. `simulation_core::RegionRuntime::generate`
+    /// (the one `region-node` actually runs) applies its own, higher,
+    /// locally-scoped override instead — see that function's doc comment
+    /// for the real measured sweep behind the override's value.
     pub placement_probability: f32,
 }
 
@@ -283,6 +331,107 @@ mod tests {
     }
 
     #[test]
+    fn carrion_only_appears_where_live_hunted_kinds_already_do() {
+        // Every terrain that offers AnimalBiomass or Fish must also
+        // offer Carrion (scavenging is plausible wherever live game is);
+        // terrain with neither (Desert, impassable terrain) must offer
+        // neither — expanding scavenging to new terrain is a separate
+        // decision, not this task's.
+        for terrain in [
+            TerrainType::Forest,
+            TerrainType::Grassland,
+            TerrainType::Highland,
+            TerrainType::Wetland,
+            TerrainType::Coast,
+            TerrainType::ShallowWater,
+            TerrainType::Desert,
+            TerrainType::Mountain,
+            TerrainType::DeepOcean,
+            TerrainType::Ice,
+        ] {
+            let kinds = foraging_kinds_for(terrain);
+            let has_live_prey = kinds
+                .iter()
+                .any(|(k, _)| matches!(k, ResourceKind::AnimalBiomass | ResourceKind::Fish));
+            let has_carrion = kinds.iter().any(|(k, _)| *k == ResourceKind::Carrion);
+            assert_eq!(
+                has_live_prey, has_carrion,
+                "{terrain:?}: Carrion presence must exactly match live-prey presence"
+            );
+        }
+    }
+
+    #[test]
+    fn carrion_weight_is_lower_than_the_live_prey_it_scavenges_from() {
+        // Scavenging an already-dead animal should be rarer than
+        // encountering it alive, on every terrain that offers both.
+        for terrain in [
+            TerrainType::Forest,
+            TerrainType::Grassland,
+            TerrainType::Highland,
+            TerrainType::Coast,
+            TerrainType::ShallowWater,
+        ] {
+            let kinds = foraging_kinds_for(terrain);
+            let live_prey_weight = kinds
+                .iter()
+                .find(|(k, _)| matches!(k, ResourceKind::AnimalBiomass | ResourceKind::Fish))
+                .map(|(_, w)| *w)
+                .unwrap();
+            let carrion_weight = kinds
+                .iter()
+                .find(|(k, _)| *k == ResourceKind::Carrion)
+                .map(|(_, w)| *w)
+                .unwrap();
+            assert!(
+                carrion_weight < live_prey_weight,
+                "{terrain:?}: Carrion weight ({carrion_weight}) should be lower than live prey's ({live_prey_weight})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_placed_carrion_patch_gets_the_hunting_regeneration_rate() {
+        let region = test_region();
+        let config = ForagingConfig::default();
+        // Placement is probabilistic; scan several seeds rather than
+        // trusting one to place a Carrion patch. Finding none across
+        // this many seeds (with a 64x64 region and real Carrion weights
+        // on 6 of 10 terrain types) would itself indicate a real
+        // placement bug, so this is a hard failure, not a skip.
+        let found = (0..20u64).find_map(|seed| {
+            let grid = ForagingGrid::generate(&region, &config, seed);
+            grid.patches
+                .iter()
+                .find(|p| p.pool.kind == ResourceKind::Carrion)
+                .map(|p| p.pool)
+        });
+        let Some(carrion_pool) = found else {
+            panic!("no Carrion patch placed across 20 seeds — placement is broken, not just unlucky");
+        };
+        let mut probe = carrion_pool;
+        probe.consume(probe.quantity() * 0.5);
+        let before = probe.quantity();
+        probe.regenerate();
+        let hunted_growth = probe.quantity() - before;
+
+        let mut gathered_probe = ResourcePool::new(
+            ResourceKind::Vegetation,
+            before,
+            config.patch_capacity,
+            config.gathering_regeneration_rate,
+        );
+        let gathered_before = gathered_probe.quantity();
+        gathered_probe.regenerate();
+        let gathered_growth = gathered_probe.quantity() - gathered_before;
+
+        assert!(
+            hunted_growth > gathered_growth,
+            "a placed Carrion patch must regenerate at the hunting tier, not the gathering tier"
+        );
+    }
+
+    #[test]
     fn a_hunted_patch_regenerates_faster_than_a_gathered_one_at_an_identical_deficit() {
         let config = ForagingConfig {
             gathering_regeneration_rate: 0.06,
@@ -306,6 +455,69 @@ mod tests {
         let kinds = foraging_kinds_for(TerrainType::Forest);
         assert!(kinds.iter().any(|(k, _)| *k == ResourceKind::Fruit));
         assert!(!kinds.iter().any(|(k, _)| *k == ResourceKind::Fish));
+    }
+
+    #[test]
+    fn forest_places_wood_as_its_primary_fuel_source() {
+        // T2.1: Wood was declared but never placed by foraging_kinds_for
+        // — Forest is the primary terrain for it.
+        let kinds = foraging_kinds_for(TerrainType::Forest);
+        assert!(
+            kinds.iter().any(|(k, _)| *k == ResourceKind::Wood),
+            "Forest must offer Wood"
+        );
+    }
+
+    #[test]
+    fn highland_also_places_wood_as_a_secondary_source() {
+        // Secondary terrain for Wood, per T2.1's "your call on secondary
+        // terrain" — sparse highland trees/scrub.
+        let kinds = foraging_kinds_for(TerrainType::Highland);
+        assert!(
+            kinds.iter().any(|(k, _)| *k == ResourceKind::Wood),
+            "Highland must offer Wood as a secondary source"
+        );
+    }
+
+    #[test]
+    fn wood_is_placed_at_the_gathering_regeneration_tier_not_the_hunting_tier() {
+        // Wood is not is_hunted(), so a real placed Wood patch must
+        // regenerate at the slower gathering rate, exactly like every
+        // other plant-origin kind — scanning several seeds the same way
+        // a_placed_carrion_patch_gets_the_hunting_regeneration_rate does
+        // for the opposite tier.
+        let region = test_region();
+        let config = ForagingConfig::default();
+        let found = (0..20u64).find_map(|seed| {
+            let grid = ForagingGrid::generate(&region, &config, seed);
+            grid.patches
+                .iter()
+                .find(|p| p.pool.kind == ResourceKind::Wood)
+                .map(|p| p.pool)
+        });
+        let Some(wood_pool) = found else {
+            panic!("no Wood patch placed across 20 seeds — placement is broken, not just unlucky");
+        };
+        let mut probe = wood_pool;
+        probe.consume(probe.quantity() * 0.5);
+        let before = probe.quantity();
+        probe.regenerate();
+        let wood_growth = probe.quantity() - before;
+
+        let mut hunted_probe = ResourcePool::new(
+            ResourceKind::Fish,
+            before,
+            config.patch_capacity,
+            config.hunting_regeneration_rate,
+        );
+        let hunted_before = hunted_probe.quantity();
+        hunted_probe.regenerate();
+        let hunted_growth = hunted_probe.quantity() - hunted_before;
+
+        assert!(
+            wood_growth < hunted_growth,
+            "a placed Wood patch must regenerate at the gathering tier, not the hunting tier"
+        );
     }
 
     #[test]
