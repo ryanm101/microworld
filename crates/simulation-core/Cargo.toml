@@ -10,9 +10,12 @@ ecology = { path = "../ecology" }
 biology = { path = "../biology" }
 senses = { path = "../senses" }
 motor = { path = "../motor" }
+materials = { path = "../materials" }
 memory = { path = "../memory" }
 migration = { path = "../migration" }
 brain-api = { path = "../brain/api" }
+social = { path = "../social" }
+communication = { path = "../communication" }
 
 [dev-dependencies]
 brain-tabular = { path = "../brain/tabular" }

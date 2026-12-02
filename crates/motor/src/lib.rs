@@ -19,7 +19,14 @@ pub enum Direction {
 }
 
 impl Direction {
-    fn delta(self) -> (i64, i64) {
+    /// The `(dx, dy)` step this direction moves one tile. `pub` (not
+    /// just used internally by [`evaluate_action_with`]'s `Move`
+    /// handling) because `simulation-core`'s real `Strike(Direction)`
+    /// dispatch needs the exact same tile-offset rule to find the
+    /// target tile a strike points at — see `ActionKind::Strike`'s doc
+    /// comment ("a tick loop decides whether a target exists"), which
+    /// requires this computation outside `motor` itself.
+    pub fn delta(self) -> (i64, i64) {
         match self {
             Direction::North => (0, -1),
             Direction::South => (0, 1),

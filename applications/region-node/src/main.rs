@@ -595,6 +595,86 @@ struct RegionPopulation {
     /// than continuing where it left off, so it may linger somewhat
     /// longer than intended, never shorter.
     death_ticks: HashMap<identifiers::IndividualId, u64>,
+    /// SPEC-discovery-and-chronicle.md's gap-closing task: chronicle's
+    /// `Event`/`EventLog`/`SustainableHarvestTracker` types existed
+    /// (Tasks D2.1/D2.2/D3.1) with real detection logic and real unit
+    /// tests, but no live caller ever fed them real per-tick data —
+    /// this is that wiring. Both are chronicle's own owned types,
+    /// mutated only here (never by `crates/chronicle` itself, which
+    /// stays `&`-only internally per its architectural invariant — see
+    /// `chronicle::lib`'s doc comment) — the same "this binary owns the
+    /// bookkeeping, the library crate only computes it" split already
+    /// used for `pregnancies`/`genealogies`/`death_ticks` above.
+    ///
+    /// Not persisted across a restart (same accepted-limitation
+    /// category as `pregnancies`/`death_ticks`): a fresh `EventLog`/
+    /// `SustainableHarvestTracker` on restart means a sustained-harvest
+    /// streak or the bounded event history can restart from empty —
+    /// narrower, not incorrect (a milestone that already happened
+    /// before a restart did happen; this binary just no longer
+    /// remembers narrating it, same category of loss telemetry/
+    /// observability is already allowed to have, per
+    /// `SPEC-web-observatory.md`'s stated tolerance).
+    event_log: chronicle::EventLog,
+    harvest_tracker: chronicle::SustainableHarvestTracker,
+    /// SPEC-discovery-and-chronicle.md's checkpoint gap-closing task:
+    /// the live rolling-window accumulator `chronicle::era::Era`
+    /// classification needs (Task D4.1 defined the type with real unit
+    /// tests; nothing fed it real per-tick data until now). Fed a real
+    /// `chronicle::ResourceUsageFact` whenever this tick's `Ingest`
+    /// actually consumed something (`TickOutcome::harvested`) — see
+    /// `advance_one_tick`'s feeding call site for the exact fact shape
+    /// and its one documented simplification (event-weighted, not
+    /// literal-energy-weighted, since `TickOutcome` deliberately
+    /// doesn't expose the raw consumed amount/kind pair — see
+    /// `TickOutcome`'s own doc comment). Never persisted directly (see
+    /// `chronicle_snapshot`'s doc comment) — only its *current*
+    /// `.classify()` output is.
+    era_window: chronicle::ResourceUsageWindow,
+    /// The naming-threshold rolling window Task D5.1 defined
+    /// (`chronicle::SelfNamingWindow`) with real unit tests, kept here
+    /// as live per-region state. **Now actually fed real data**
+    /// (SPEC-communication-social.md's gap-closing task): this binary
+    /// has a real `communication` call site
+    /// (`simulation_core::apply_tick_communication`, dispatched from a
+    /// live `motor::ActionKind::Vocalise`), so every
+    /// `chronicle::IndividualSnapshot` built each tick now sets a real
+    /// `strongest_signal_outcome_strength` (see `advance_one_tick`'s
+    /// `strongest_signal_outcome_strength` helper call), and
+    /// `feed_naming_window` records a real `chronicle::
+    /// SignalAssociationFact` here whenever a real association crosses
+    /// `chronicle::SIGNAL_OUTCOME_CONFIDENCE_THRESHOLD`. A population
+    /// whose founders never happen to vocalise near each other enough to
+    /// cross `chronicle::SELF_NAMING_DISTINCT_ASSOCIATION_THRESHOLD`/
+    /// `SELF_NAMING_MINIMUM_INDEPENDENT_INDIVIDUALS` still correctly
+    /// stays at `PopulationLabel::Default` — that's the real threshold
+    /// working as designed, not a lingering gap.
+    naming_window: chronicle::SelfNamingWindow,
+    /// Per-population "has this population-wide milestone already been
+    /// recorded at least once" flags, for the four `chronicle::Event`
+    /// variants Success Criterion 3 frames as "first X" milestones
+    /// (`ToolAssistedHuntSucceeded`/`ScavengedCarrion`/`CraftedObject`/
+    /// `SignalOutcomeAssociationLearned`). Deliberately tracked here,
+    /// outside `event_log`: `chronicle::EventLog` is a bounded FIFO
+    /// (see its doc comment) that can evict the original first-
+    /// occurrence record once capacity is exceeded, which would make a
+    /// dedup check against the log's *current* contents alone
+    /// eventually forget a milestone was already seen and start
+    /// re-recording it — this flag set is unaffected by that eviction
+    /// since it never shrinks. `chronicle::events`'s own module doc
+    /// explicitly leaves "first occurrence only" as caller policy (see
+    /// its "Detection architecture" section) — this is that policy,
+    /// not something `detect_events` itself does.
+    milestones_recorded: MilestoneFlags,
+}
+
+/// See `RegionPopulation::milestones_recorded`'s doc comment.
+#[derive(Debug, Clone, Copy, Default)]
+struct MilestoneFlags {
+    tool_assisted_hunt_succeeded: bool,
+    scavenged_carrion: bool,
+    crafted_object: bool,
+    signal_outcome_association_learned: bool,
 }
 
 impl RegionPopulation {
@@ -641,6 +721,11 @@ impl RegionPopulation {
             carrying_capacity: config.carrying_capacity(),
             world_seed,
             death_ticks: HashMap::new(),
+            event_log: chronicle::EventLog::new(chronicle::EventLogConfig::default()),
+            harvest_tracker: chronicle::SustainableHarvestTracker::new(),
+            era_window: chronicle::ResourceUsageWindow::with_default_capacity(),
+            naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
+            milestones_recorded: MilestoneFlags::default(),
         }
     }
 
@@ -659,12 +744,49 @@ impl RegionPopulation {
         // guaranteed eventual total starvation with no way back.
         for region in self.regions.values_mut() {
             region.food.regenerate_all();
+            // SPEC-thermal-and-shelter.md Task T2.3: a real `FireGrid`
+            // entry's fuel only decays once something actually drives
+            // it forward each tick — `simulation_core` (which only ever
+            // sees one individual plus shared region state, per
+            // `advance_individual_one_tick`'s own doc comment) has no
+            // single-call-per-tick driver of its own, so this binary
+            // owns it, the same "per-tick driver lives in the real
+            // caller" shape `food.regenerate_all()` right above already
+            // has.
+            region.fire.advance_all();
         }
         let layout = migration::RegionGridLayout::default();
         let boundary_config = migration::BoundaryConfig::default();
         let metabolic_config = biology::MetabolicConfig::default();
+        // SPEC-communication-social.md's gap-closing task: real `Vocalise`
+        // production/propagation needs a real `SignalRepertoire`/
+        // `PropagationConfig`. Both are cheap, stateless, and fully
+        // deterministic given a fixed size/config (`SignalRepertoire::new`
+        // has no RNG dependency at all — see that type's own doc comment),
+        // so there's no reason to carry either as persistent
+        // `RegionPopulation` state; building them fresh each tick is
+        // exactly as real as storing them.
+        let repertoire = communication::SignalRepertoire::default_size();
+        let propagation_config = communication::PropagationConfig::default();
+        // First pass: advance every individual's own sense/decide/act/
+        // consequences through `advance_individual_one_tick`. This only
+        // ever sees one individual plus shared terrain/foraging state —
+        // it cannot resolve `Strike`/`PhysicalInteraction` (which need
+        // to see *another* individual) itself. `was_alive_before_this_tick`/
+        // `outcome` are kept per-individual (same index as
+        // `self.individuals`) for the snapshot-building pass below.
+        //
+        // Skipping harvest/era bookkeeping for an individual already
+        // dead *before* this tick started (a retained corpse — see
+        // `CORPSE_RETENTION_TICKS`) is still checked *before* calling
+        // `advance_individual_one_tick` (not after): an individual that
+        // dies *during* this tick still gets real bookkeeping, since
+        // death is permanent and this flag can only ever go
+        // true-to-false once.
+        let mut tick_bookkeeping = Vec::with_capacity(self.individuals.len());
         for individual in &mut self.individuals {
-            simulation_core::advance_individual_one_tick(
+            let was_alive_before_this_tick = individual.biology.is_alive();
+            let outcome = simulation_core::advance_individual_one_tick(
                 individual,
                 &mut self.regions,
                 &layout,
@@ -672,6 +794,125 @@ impl RegionPopulation {
                 &metabolic_config,
                 tick,
             );
+            tick_bookkeeping.push((was_alive_before_this_tick, outcome));
+        }
+        // Second: resolve this tick's real `Strike`/`PhysicalInteraction`
+        // consequences across the whole population — SPEC-discovery-and-
+        // chronicle.md's established pattern (`simulation_core::
+        // apply_tick_discovery`) extended to the one case it couldn't
+        // cover on its own. Must run after every individual's own
+        // `advance_individual_one_tick` call above (it needs this tick's
+        // final, post-movement positions), and before the snapshot pass
+        // below (so a `Strike`-induced death is visible to
+        // `detect_events` on the exact tick it happened, not one tick
+        // late, and `recently_injured` reflects this tick's real
+        // interaction history, not a stale one).
+        simulation_core::apply_tick_social_interactions(&mut self.individuals, tick);
+        // Third: resolve this tick's real `Vocalise` production/
+        // perception — SPEC-communication-social.md's gap-closing task,
+        // the identical kind of gap `apply_tick_social_interactions`
+        // closed for `Strike`/`PhysicalInteraction` just above: a real
+        // `communication::VocalSignal`/`memory::AssociativeMemory`
+        // existed and were tested, and `motor::ActionKind::Vocalise` was
+        // already selectable by a live brain, but nothing in this live
+        // tick loop ever produced or perceived a real signal. Must run
+        // after every individual's own tick (needs final positions/
+        // `last_action`) and, like the social pass above, before the
+        // snapshot pass below, so this tick's real learning is visible
+        // to `strongest_signal_outcome_strength`/`naming_window` on the
+        // exact tick it happened.
+        simulation_core::apply_tick_communication(
+            &mut self.individuals,
+            &repertoire,
+            &propagation_config,
+            tick,
+        );
+        // Fourth: real, caller-assembled chronicle::IndividualSnapshots for
+        // this tick — SPEC-discovery-and-chronicle.md's gap-closing task:
+        // `chronicle::detect_events` existed with real detection logic
+        // and real unit tests (Task D2.2), but nothing in this live tick
+        // loop ever called it with real data. Each snapshot's facts come
+        // straight from this tick's real `simulation_core::TickOutcome`/
+        // `BiologicalState`/`SimIndividual::interaction_history` — no
+        // field here is a fabricated/guessed value.
+        // `strongest_signal_outcome_strength` is now real too (fed by
+        // `strongest_signal_outcome_strength` below, scanning this
+        // individual's real `associative_memory()` against the real
+        // repertoire `apply_tick_communication` just fed) — this binary
+        // now has a real `communication` call site. `recently_injured`
+        // is real: `social::inflict_injury` is wired via
+        // `apply_tick_social_interactions` above, so a `Strike` that
+        // actually landed this tick leaves a real
+        // `social::InteractionKind::Injury` record in the victim's
+        // `interaction_history` at this exact `tick`.
+        let mut snapshots = Vec::with_capacity(self.individuals.len());
+        for (individual, (was_alive_before_this_tick, outcome)) in
+            self.individuals.iter().zip(tick_bookkeeping)
+        {
+            if !was_alive_before_this_tick {
+                continue;
+            }
+            if outcome.harvested {
+                let visit = chronicle::HarvestVisit {
+                    individual: individual.id,
+                    patch: chronicle::PatchId::new(individual.position.x, individual.position.y),
+                    drove_to_exactly_zero: outcome.drove_to_exactly_zero,
+                };
+                if let Some(event) = self.harvest_tracker.record_visit(visit, tick) {
+                    self.event_log.record(event);
+                }
+                // Feeds `era_window` a real fact for this tick's real
+                // `Ingest`: `used_tool` is the same already-evaluated
+                // `tool_assisted_hunt_succeeded` fact (true only for a
+                // live hunted kind actually consumed while holding a
+                // qualifying tool — see `IngestOutcome`'s doc comment;
+                // `false` for a scavenged `Carrion` or gathered kind,
+                // even if a tool happened to be held). `energy_amount`
+                // is a fixed `1.0` per real harvest event, not the
+                // literal restored-energy magnitude: `TickOutcome`
+                // deliberately does not expose the raw `consumed`
+                // amount/`ResourceKind` pair it derives from (see its
+                // own doc comment — "no consumer of this struct needs
+                // the exact amount"), and extending it to do so is
+                // beyond this task's "keep it deliberately small" scope.
+                // This still correctly computes the fraction of real
+                // harvest events that were tool-assisted — the window
+                // ends up event-weighted rather than energy-weighted, a
+                // named, documented simplification, not a fabricated
+                // value.
+                self.era_window.record(chronicle::ResourceUsageFact {
+                    energy_amount: 1.0,
+                    used_tool: outcome.tool_assisted_hunt_succeeded,
+                });
+            }
+            let recently_injured = individual.interaction_history().records().iter().any(|r| {
+                r.tick == tick && matches!(r.kind, social::InteractionKind::Injury { .. })
+            });
+            let strongest_signal_outcome_strength =
+                strongest_signal_outcome_strength(individual.associative_memory(), &repertoire);
+            // Feeds `naming_window` real `chronicle::SignalAssociationFact`s
+            // for this tick — see `feed_naming_window`'s own doc comment
+            // for why this is level-triggered (fed every tick a real
+            // association stays above threshold), matching
+            // `chronicle::detect_events`'s own `Event::
+            // SignalOutcomeAssociationLearned` detection against the
+            // identical threshold.
+            feed_naming_window(
+                &mut self.naming_window,
+                individual.id,
+                individual.associative_memory(),
+                &repertoire,
+            );
+            snapshots.push(chronicle::IndividualSnapshot {
+                individual: individual.id,
+                biology: individual.biology,
+                lifespan_ticks: individual.traits.lifespan_ticks,
+                tool_assisted_hunt_succeeded: outcome.tool_assisted_hunt_succeeded,
+                scavenged_carrion: outcome.scavenged_carrion,
+                crafted_object: outcome.crafted_object,
+                strongest_signal_outcome_strength,
+                recently_injured,
+            });
         }
         // Without this, every founder is a fixed, non-renewable
         // resource: this node has no other source of individuals, so a
@@ -686,8 +927,53 @@ impl RegionPopulation {
         // unbounded memory growth on a node that runs forever.
         // `carrying_capacity` only bounds the *living* count — it does
         // nothing about individuals who have already died.
+        //
+        // Must run before `detect_events` below:
+        // `prune_dead_individuals` is what actually records a newly-dead
+        // individual's tick of death into `self.death_ticks`, which
+        // `detect_events` needs to tell "died exactly this tick" from
+        // "died earlier, still a tracked corpse."
         self.prune_dead_individuals(tick);
+        let events = chronicle::detect_events(&snapshots, &self.death_ticks, tick);
+        self.record_events(events);
         self.last_completed_tick = Some(tick);
+    }
+
+    /// Records real chronicle events into `self.event_log`, applying the
+    /// "first occurrence only" policy Success Criterion 3 frames as a
+    /// population-level milestone for four specific event kinds (see
+    /// `MilestoneFlags`'s doc comment) — every other kind (a death, a
+    /// sustained-harvest pattern) is recorded every time it's detected,
+    /// since those are real per-occurrence facts, not "has this ever
+    /// happened to this population before" milestones.
+    fn record_events(&mut self, events: Vec<chronicle::Event>) {
+        for event in events {
+            let already_recorded_once = match event {
+                chronicle::Event::ToolAssistedHuntSucceeded { .. } => std::mem::replace(
+                    &mut self.milestones_recorded.tool_assisted_hunt_succeeded,
+                    true,
+                ),
+                chronicle::Event::ScavengedCarrion { .. } => {
+                    std::mem::replace(&mut self.milestones_recorded.scavenged_carrion, true)
+                }
+                chronicle::Event::CraftedObject { .. } => {
+                    std::mem::replace(&mut self.milestones_recorded.crafted_object, true)
+                }
+                chronicle::Event::SignalOutcomeAssociationLearned { .. } => std::mem::replace(
+                    &mut self
+                        .milestones_recorded
+                        .signal_outcome_association_learned,
+                    true,
+                ),
+                chronicle::Event::IndividualDied { .. }
+                | chronicle::Event::SustainableHarvestObserved { .. }
+                | chronicle::Event::EraTransitioned { .. }
+                | chronicle::Event::PopulationNamed { .. } => false,
+            };
+            if !already_recorded_once {
+                self.event_log.record(event);
+            }
+        }
     }
 
     /// How long a dead individual's full state is kept in memory after
@@ -894,18 +1180,21 @@ impl RegionPopulation {
                     .expect("this node's own region always exists")
                     .map,
             );
-            self.individuals.push(simulation_core::SimIndividual {
-                id: child_id,
-                region: region_id,
-                position: start,
-                traits: newborn.traits,
-                biology: newborn.biology,
-                brain: Box::new(brain_tabular::TabularBrain::with_defaults(
+            self.individuals.push(simulation_core::SimIndividual::new(
+                child_id,
+                region_id,
+                start,
+                newborn.traits,
+                newborn.biology,
+                Box::new(brain_tabular::TabularBrain::with_defaults(
                     self.world_seed ^ child_id.value().wrapping_mul(0x9E37_79B9_7F4A_7C15),
                 )),
-                pending: None,
-                spatial_memory: memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
-            });
+                None,
+                memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+                None,
+                social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+                memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+            ));
         }
     }
 
@@ -914,6 +1203,72 @@ impl RegionPopulation {
             .iter()
             .filter(|i| i.biology.is_alive())
             .count()
+    }
+
+    /// Computes the derived chronicle snapshot a checkpoint actually
+    /// carries (`persistence::RegionChronicleSnapshot`) —
+    /// SPEC-discovery-and-chronicle.md's checkpoint gap-closing task.
+    /// Deliberately just the CURRENT computed values, never
+    /// `self.era_window`/`self.naming_window` themselves (see that
+    /// struct's own doc comment: "do NOT persist full rolling-window
+    /// history").
+    ///
+    /// `current_dynamics`'s `InteractionCounts` half is now real, not
+    /// the permanent zero default it used to be: `advance_one_tick`'s
+    /// `apply_tick_social_interactions` call feeds every real `Strike`/
+    /// `PhysicalInteraction` consequence into each participant's own
+    /// `SimIndividual::interaction_history`, and this just counts
+    /// `social::InteractionKind::ResourceTransfer`/`Injury` occurrences
+    /// across every *currently-living* individual's own history — the
+    /// exact "caller assembles `InteractionCounts` from whatever real
+    /// `social`/`biology` state it already holds" shape
+    /// `chronicle::character`'s own module doc describes. `resource_
+    /// inequality` is unaffected, still computed from every currently-
+    /// living individual's actual `BiologicalState::carried_resources()`.
+    ///
+    /// **Honest double-counting, not a bug:** `InteractionHistory`
+    /// records each real interaction from *both* participants' own
+    /// perspective (see `apply_tick_social_interactions`'s own doc
+    /// comment — "both participants' interaction_history"), so summing
+    /// across every living individual's full history counts each real
+    /// pairwise interaction twice (once per side). This is a simple,
+    /// named approximation kept exactly because it was permanently zero
+    /// before this task, not because it's the only possible rule — a
+    /// future task could de-duplicate by pairing `other`/`tick` entries
+    /// if a precisely-once count is ever needed. Also note this sums
+    /// each living individual's *entire* bounded history
+    /// (`InteractionHistoryConfig::default().capacity == 64` most-recent
+    /// records), not just this tick's — a real rolling-window count, per
+    /// the task's own "this tick's (or a rolling window's)" framing, not
+    /// a single-tick-only measurement.
+    fn chronicle_snapshot(&self, region: identifiers::RegionId) -> persistence::RegionChronicleSnapshot {
+        let carried_resources: Vec<f32> = self
+            .individuals
+            .iter()
+            .filter(|individual| individual.biology.is_alive())
+            .map(|individual| individual.biology.carried_resources())
+            .collect();
+        let mut interaction_counts = chronicle::InteractionCounts::default();
+        for individual in self.individuals.iter().filter(|i| i.biology.is_alive()) {
+            for record in individual.interaction_history().records() {
+                match record.kind {
+                    social::InteractionKind::ResourceTransfer { .. } => {
+                        interaction_counts.resource_transfers += 1;
+                    }
+                    social::InteractionKind::Injury { .. } => {
+                        interaction_counts.injuries += 1;
+                    }
+                }
+            }
+        }
+        let current_dynamics =
+            chronicle::measure_social_dynamics(interaction_counts, &carried_resources);
+        persistence::RegionChronicleSnapshot {
+            current_era: self.era_window.classify(),
+            current_dynamics,
+            population_label: chronicle::population_label(&self.naming_window, region),
+            event_log: self.event_log.clone(),
+        }
     }
 
     /// Restores a population from a previously-written
@@ -1023,6 +1378,11 @@ impl RegionPopulation {
             carrying_capacity: config.carrying_capacity(),
             world_seed,
             death_ticks: HashMap::new(),
+            event_log: chronicle::EventLog::new(chronicle::EventLogConfig::default()),
+            harvest_tracker: chronicle::SustainableHarvestTracker::new(),
+            era_window: chronicle::ResourceUsageWindow::with_default_capacity(),
+            naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
+            milestones_recorded: MilestoneFlags::default(),
         })
     }
 }
@@ -1037,6 +1397,79 @@ fn splitmix64(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// The strongest current `memory::AssociativeMemory::strength_for`
+/// value among `memory`'s learned associations for any signal in
+/// `repertoire` — SPEC-communication-social.md's gap-closing task's
+/// real feed for `chronicle::IndividualSnapshot::
+/// strongest_signal_outcome_strength` (previously permanently `None`).
+/// `memory::AssociativeMemory` has no enumeration API of its own
+/// (`strength_for` only ever answers "what is the strength for THIS
+/// specific signature"), so this scans every one of the repertoire's
+/// own known signatures instead — cheap and exhaustive, since
+/// `SignalRepertoire::len()` is small and fixed
+/// (`communication::DEFAULT_REPERTOIRE_SIZE == 8`), and a real
+/// `communication::VocalSignal` can only ever carry one of those exact
+/// signatures (see `VocalSignal::vocalise`'s own signature). `None` if
+/// this individual has never learned any real association at all —
+/// genuinely unmeasurable, not a fabricated zero, same convention this
+/// project uses for every other undefined ratio/measurement.
+fn strongest_signal_outcome_strength(
+    memory: &memory::AssociativeMemory,
+    repertoire: &communication::SignalRepertoire,
+) -> Option<f32> {
+    (0..repertoire.len() as u8)
+        .filter_map(|id| repertoire.signature_for(communication::SignalId(id)))
+        .filter_map(|signature| memory.strength_for(&signature))
+        .fold(None, |max, strength| {
+            Some(max.map_or(strength, |current: f32| current.max(strength)))
+        })
+}
+
+/// Records a real `chronicle::SignalAssociationFact` into `naming_window`
+/// for every signal in `repertoire` whose current real
+/// `memory::AssociativeMemory::strength_for` is at/above
+/// `chronicle::SIGNAL_OUTCOME_CONFIDENCE_THRESHOLD` — SPEC-communication-
+/// social.md's gap-closing task's real feed for
+/// `chronicle::SelfNamingWindow` (previously never fed at all).
+///
+/// Deliberately **level-triggered**, not edge-triggered: a real
+/// association that stays above threshold is recorded again every tick,
+/// not just the first tick it crosses — matching
+/// `chronicle::detect_events`'s own `Event::SignalOutcomeAssociationLearned`
+/// detection, which checks the identical threshold the same way, every
+/// tick, with no "already recorded once" memory of its own (that policy
+/// lives one layer up, in `RegionPopulation::record_events`'s
+/// `MilestoneFlags`, which only governs `self.event_log` — not this
+/// window). Because `SelfNamingWindow::distinct_association_count` is
+/// `HashSet`-backed (see that method's own doc comment), re-recording an
+/// already-counted `(individual, signal_id)` pair adds no new distinct
+/// association — it only keeps the window's rolling FIFO contents "warm"
+/// with real, current facts instead of letting them age out and evict
+/// to empty the moment nothing *new* gets learned, which would make an
+/// already-self-named population spuriously fall back to its default
+/// label.
+fn feed_naming_window(
+    naming_window: &mut chronicle::SelfNamingWindow,
+    individual: identifiers::IndividualId,
+    memory: &memory::AssociativeMemory,
+    repertoire: &communication::SignalRepertoire,
+) {
+    for id in 0..repertoire.len() as u8 {
+        let Some(signature) = repertoire.signature_for(communication::SignalId(id)) else {
+            continue;
+        };
+        let Some(strength) = memory.strength_for(&signature) else {
+            continue;
+        };
+        if strength >= chronicle::SIGNAL_OUTCOME_CONFIDENCE_THRESHOLD {
+            naming_window.record(chronicle::SignalAssociationFact {
+                individual,
+                signal_id: id,
+            });
+        }
+    }
 }
 
 /// Converts one in-process individual into its durable checkpoint
@@ -1068,10 +1501,23 @@ fn individual_to_record(
         biology: ind.biology,
         genealogy: None,
         brain: ind.brain.snapshot(),
-        associative_memory: memory::AssociativeMemory::new(
-            memory::AssociativeMemoryConfig::default(),
-        ),
+        // Real, learned state (SPEC-communication-social.md's gap-
+        // closing task): `ind.associative_memory()` now carries
+        // whatever real signal/outcome associations this individual
+        // actually learned via `simulation_core::apply_tick_communication`
+        // — unlike `interaction_history`, which this binary deliberately
+        // never round-trips (see that field's own doc comment), learned
+        // associative memory is kept: it's the individual's own
+        // genuinely-earned long-term state, not a rolling log of past
+        // events, so losing it on every restart would silently erase
+        // real learning for no structural reason `persistence::
+        // IndividualRecord` doesn't already solve for (this field has
+        // existed in the checkpoint format since before this task; it
+        // was simply never fed anything but a fresh, empty placeholder
+        // until now).
+        associative_memory: ind.associative_memory().clone(),
         spatial_memory: ind.spatial_memory.clone(),
+        held_object: ind.held_object(),
     }
 }
 
@@ -1091,19 +1537,29 @@ fn record_to_individual(
     let brain =
         brain_tabular::TabularBrain::from_snapshot(&record.brain, record.id.value(), tabular_config)
             .ok()?;
-    Some(simulation_core::SimIndividual {
-        id: record.id,
-        region: record.region,
-        position: motor::LocalPosition {
+    Some(simulation_core::SimIndividual::new(
+        record.id,
+        record.region,
+        motor::LocalPosition {
             x: local_x,
             y: local_y,
         },
-        traits: record.traits,
-        biology: record.biology,
-        brain: Box::new(brain),
-        pending: None,
-        spatial_memory: record.spatial_memory.clone(),
-    })
+        record.traits,
+        record.biology,
+        Box::new(brain),
+        None,
+        record.spatial_memory.clone(),
+        record.held_object,
+        // Not part of `persistence::IndividualRecord` — see
+        // `SimIndividual::interaction_history`'s own field doc for why
+        // a restored individual always starts with a fresh, empty
+        // history rather than a round-tripped one.
+        social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+        // Unlike `interaction_history`, this IS round-tripped — see
+        // `individual_to_record`'s matching doc comment for why learned
+        // associative memory is persisted rather than reset.
+        record.associative_memory.clone(),
+    ))
 }
 
 /// Reads, increments, and durably persists a per-node incarnation
@@ -1135,22 +1591,29 @@ fn next_durable_incarnation(storage: &mut dyn platform_api::Storage) -> Incarnat
 /// Builds the on-shutdown population-dump checkpoint bytes for
 /// `--population-checkpoint-out` (see `Args`). Pure/unit-testable:
 /// actually writing the bytes to disk happens in `main`.
+///
+/// `chronicle_snapshot` is the real derived chronicle state a caller
+/// computed at this exact checkpoint-write instant — see
+/// `RegionPopulation::chronicle_snapshot`, this binary's only producer
+/// of one.
 fn population_checkpoint_bytes(
     world_id: u64,
     region_id: identifiers::RegionId,
     captured_tick: u64,
     individuals: &[simulation_core::SimIndividual],
+    chronicle_snapshot: persistence::RegionChronicleSnapshot,
 ) -> Vec<u8> {
     let records: Vec<_> = individuals
         .iter()
         .map(|ind| individual_to_record(region_id, ind))
         .collect();
-    persistence::Checkpoint::new_with_population(
+    persistence::Checkpoint::new_with_population_and_chronicle(
         identifiers::CheckpointId::new(captured_tick),
         identifiers::WorldId::new(world_id),
         captured_tick,
         Vec::new(),
         records,
+        chronicle_snapshot,
     )
     .to_bytes()
 }
@@ -1182,12 +1645,14 @@ fn replay_snapshot_bytes(
     region_id: u64,
     tick: u64,
     individuals: &[simulation_core::SimIndividual],
+    chronicle_snapshot: persistence::RegionChronicleSnapshot,
 ) -> Vec<u8> {
     population_checkpoint_bytes(
         world_id,
         identifiers::RegionId::new(region_id),
         tick,
         individuals,
+        chronicle_snapshot,
     )
 }
 
@@ -1250,9 +1715,10 @@ fn write_replay_snapshot(
     region_id: u64,
     tick: u64,
     individuals: &[simulation_core::SimIndividual],
+    chronicle_snapshot: persistence::RegionChronicleSnapshot,
     keep: usize,
 ) -> std::io::Result<()> {
-    let bytes = replay_snapshot_bytes(world_id, region_id, tick, individuals);
+    let bytes = replay_snapshot_bytes(world_id, region_id, tick, individuals, chronicle_snapshot);
     write_replay_snapshot_bytes(dir, world_id, region_id, tick, &bytes, keep)
 }
 
@@ -1574,6 +2040,7 @@ async fn main() {
                             args.node_id,
                             state.authorized_tick,
                             &population.individuals,
+                            population.chronicle_snapshot(identifiers::RegionId::new(args.node_id)),
                         );
                         write_replay_snapshot_in_background(
                             dir.clone(),
@@ -1675,11 +2142,13 @@ async fn main() {
     }
 
     if let Some(path) = &args.population_checkpoint_out {
+        let region_id = identifiers::RegionId::new(args.node_id);
         let bytes = population_checkpoint_bytes(
             args.world_id,
-            identifiers::RegionId::new(args.node_id),
+            region_id,
             storage.management_state().authorized_tick,
             &population.individuals,
+            population.chronicle_snapshot(region_id),
         );
         match std::fs::write(path, &bytes) {
             Ok(()) => println!(
@@ -1704,9 +2173,9 @@ mod tests {
         build_telemetry_sink, emit_telemetry, individual_to_record, mqtt_sink_config,
         next_durable_incarnation, population_checkpoint_bytes, prune_old_snapshots,
         record_to_individual, replay_snapshot_path, report_port, resolve_peer_addr,
-        resolve_peer_addr_with_timeout, should_ack_region, write_replay_snapshot,
-        PopulationConfig, RegionPopulation, RegionTickReport, FOUNDERS_PER_REGION,
-        NEWBORN_ID_BASE_OFFSET,
+        resolve_peer_addr_with_timeout, should_ack_region, strongest_signal_outcome_strength,
+        write_replay_snapshot, MilestoneFlags, PopulationConfig, RegionPopulation,
+        RegionTickReport, FOUNDERS_PER_REGION, NEWBORN_ID_BASE_OFFSET,
     };
     use platforms_linux::FilesystemStorage;
     use std::collections::HashMap;
@@ -1791,6 +2260,7 @@ mod tests {
             7,
             5,
             &population.individuals,
+            population.chronicle_snapshot(identifiers::RegionId::new(7)),
             50,
         )
         .unwrap();
@@ -1813,6 +2283,7 @@ mod tests {
                 7,
                 tick,
                 &population.individuals,
+                population.chronicle_snapshot(identifiers::RegionId::new(7)),
                 2,
             )
             .unwrap();
@@ -2176,6 +2647,253 @@ mod tests {
     }
 
     #[test]
+    fn a_grasped_held_object_survives_an_individual_to_record_and_back_round_trip() {
+        // End-to-end proof for SPEC-discovery-and-chronicle.md Task
+        // D1.2's held-object slot: a real `Grasp` evaluated through
+        // `motor::evaluate_action_with` populates a real
+        // `SimIndividual`'s held slot, and that slot survives this
+        // binary's actual checkpoint conversion (`individual_to_record`
+        // -> `persistence::IndividualRecord` -> `record_to_individual`)
+        // byte-identically, not just within `simulation-core`'s own
+        // unit tests.
+        let region_id = identifiers::RegionId::new(2);
+        let mut population = RegionPopulation::bootstrap(9, 2);
+        let region_map = population.regions.get(&region_id).unwrap().map.clone();
+        let props = materials::MaterialProperties::new(2.0, 1.0, 0.7, 0.9, 0.0, 1.0).unwrap();
+
+        let grasped = population.individuals[0]
+            .apply_grasp_release(
+                motor::ActionIntent {
+                    kind: motor::ActionKind::Grasp,
+                },
+                &region_map,
+                &motor::MotorConfig::default(),
+                Some(props),
+            )
+            .is_ok();
+        assert!(grasped, "a living founder's Grasp must be legal");
+        assert_eq!(population.individuals[0].held_object(), Some(props));
+
+        let record = individual_to_record(region_id, &population.individuals[0]);
+        assert_eq!(record.held_object, Some(props));
+
+        let restored = record_to_individual(&record, brain_tabular::TabularConfig::default())
+            .expect("a Tabular record must decode");
+        assert_eq!(restored.held_object(), Some(props));
+    }
+
+    /// End-to-end proof, half one of the round trip: a real `Vocalise`
+    /// through several real `advance_one_tick` calls lets an adjacent
+    /// listener learn a real signal/outcome association
+    /// (`memory::AssociativeMemory`, via
+    /// `simulation_core::apply_tick_communication`), and
+    /// `individual_to_record` now carries that real learned value
+    /// through to the checkpoint shape instead of the fresh, empty
+    /// placeholder it used to hardcode.
+    ///
+    /// Uses a fixed-action `AlwaysAct` brain (same deterministic-action
+    /// fixture `apply_tick_social_interactions`'s own tests above use)
+    /// so the speaker reliably vocalises every tick — `AlwaysAct::
+    /// snapshot` reports `BrainArchitecture::Random`, which
+    /// `record_to_individual` legitimately refuses to decode back into a
+    /// live individual (this binary's real population only ever uses
+    /// `TabularBrain`), so the *restore* half of this round trip is
+    /// proven separately below
+    /// (`record_to_individual_restores_a_real_persisted_associative_memory`)
+    /// against a real, decodable `Tabular` snapshot instead.
+    #[test]
+    fn individual_to_record_carries_a_real_learned_signal_association_not_a_fresh_placeholder() {
+        let region_id = identifiers::RegionId::new(1);
+        let runtime = simulation_core::RegionRuntime::generate(1, region_id);
+        let speaker_position = motor::LocalPosition { x: 5, y: 5 };
+        let listener_position = motor::LocalPosition { x: 6, y: 5 };
+
+        let speaker = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            speaker_position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Vocalise(3))),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let listener = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(2),
+            region_id,
+            listener_position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Male),
+            Box::new(AlwaysAct(motor::ActionKind::Rest)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population =
+            multi_individual_population(region_id, runtime, vec![speaker, listener]);
+
+        for tick in 1..=5u64 {
+            population.advance_one_tick(tick);
+        }
+
+        let repertoire = communication::SignalRepertoire::default_size();
+        let signature = repertoire
+            .signature_for(communication::SignalId(3))
+            .unwrap();
+        let learned = population.individuals[1].associative_memory().predict(&signature);
+        assert!(
+            learned.is_some(),
+            "the listener must have learned a real association after several real ticks"
+        );
+
+        let record = individual_to_record(region_id, &population.individuals[1]);
+        assert_eq!(
+            record.associative_memory.predict(&signature),
+            learned,
+            "individual_to_record must carry the real learned memory, not a fresh placeholder"
+        );
+    }
+
+    /// Other half of the round trip: `record_to_individual` must thread
+    /// `persistence::IndividualRecord::associative_memory` into the
+    /// reconstructed `SimIndividual` rather than discarding it (which is
+    /// what it did before this task — see `record_to_individual`'s own
+    /// call site, which used to always pass a fresh
+    /// `AssociativeMemory::new(..)`). Builds a real, decodable `Tabular`
+    /// record from a real bootstrapped founder (same base
+    /// `individual_to_record` call the other persistence tests above
+    /// use), then overrides only `associative_memory` with a real value
+    /// seeded via that type's own public `observe` API — `memory::
+    /// AssociativeMemory`'s own test module already proves `observe`/
+    /// `predict` correct in isolation; this test proves `record_to_
+    /// individual` actually uses the field, not that the field's own
+    /// learning mechanism works.
+    #[test]
+    fn record_to_individual_restores_a_real_persisted_associative_memory() {
+        let region_id = identifiers::RegionId::new(2);
+        let population = RegionPopulation::bootstrap(9, 2);
+        let mut record = individual_to_record(region_id, &population.individuals[0]);
+
+        let mut seeded = memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default());
+        seeded.observe([0.3; 8], 0.75, 0);
+        record.associative_memory = seeded;
+
+        let restored = record_to_individual(&record, brain_tabular::TabularConfig::default())
+            .expect("a Tabular record must decode");
+        assert_eq!(
+            restored.associative_memory().predict(&[0.3; 8]),
+            Some(0.75),
+            "record_to_individual must restore the real persisted associative memory, not \
+             discard it in favor of a fresh one"
+        );
+    }
+
+    /// End-to-end proof that `chronicle_snapshot`'s
+    /// `strongest_signal_outcome_strength`/`population_label` are now
+    /// fed real data instead of the permanent `None`/`Default` this
+    /// task found: several speakers, each vocalising a distinct signal,
+    /// and two listeners who both perceive all of them over enough
+    /// real ticks to cross both halves of `chronicle::
+    /// SelfNamingWindow::crosses_self_naming_threshold` (enough
+    /// *distinct* associations, earned by enough *distinct
+    /// individuals*).
+    #[test]
+    fn repeated_real_vocalisation_feeds_the_naming_window_until_the_population_self_names() {
+        let region_id = identifiers::RegionId::new(1);
+        let runtime = simulation_core::RegionRuntime::generate(1, region_id);
+
+        fn speaker(id: u64, position: motor::LocalPosition, signal_index: u8) -> simulation_core::SimIndividual {
+            simulation_core::SimIndividual::new(
+                identifiers::IndividualId::new(id),
+                identifiers::RegionId::new(1),
+                position,
+                biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+                biology::BiologicalState::founder(biology::Sex::Female),
+                Box::new(AlwaysAct(motor::ActionKind::Vocalise(signal_index))),
+                None,
+                memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+                None,
+                social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+                memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+            )
+        }
+        fn listener(id: u64, position: motor::LocalPosition) -> simulation_core::SimIndividual {
+            simulation_core::SimIndividual::new(
+                identifiers::IndividualId::new(id),
+                identifiers::RegionId::new(1),
+                position,
+                biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+                biology::BiologicalState::founder(biology::Sex::Male),
+                Box::new(AlwaysAct(motor::ActionKind::Rest)),
+                None,
+                memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+                None,
+                social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+                memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+            )
+        }
+
+        let individuals = vec![
+            speaker(1, motor::LocalPosition { x: 5, y: 5 }, 0),
+            speaker(2, motor::LocalPosition { x: 5, y: 6 }, 1),
+            speaker(3, motor::LocalPosition { x: 5, y: 7 }, 2),
+            listener(4, motor::LocalPosition { x: 5, y: 8 }),
+            listener(5, motor::LocalPosition { x: 5, y: 9 }),
+        ];
+        let mut population = multi_individual_population(region_id, runtime, individuals);
+
+        assert_eq!(
+            population.chronicle_snapshot(region_id).population_label,
+            chronicle::PopulationLabel::Default(region_id),
+            "before any real learning, the population label must stay at its default"
+        );
+
+        // `AssociativeMemoryConfig::default().reinforcement_amount ==
+        // 0.1`, so 6 consistent real observations comfortably clears
+        // `chronicle::SIGNAL_OUTCOME_CONFIDENCE_THRESHOLD == 0.5`.
+        for tick in 1..=6u64 {
+            population.advance_one_tick(tick);
+        }
+
+        let snapshot = population.chronicle_snapshot(region_id);
+        match snapshot.population_label {
+            chronicle::PopulationLabel::SelfChosen(name) => {
+                assert!(
+                    !name.is_empty(),
+                    "a self-chosen name must be a real, non-empty derived string"
+                );
+            }
+            chronicle::PopulationLabel::Default(_) => panic!(
+                "after enough real, independently-learned signal/outcome associations, the \
+                 population label must have replaced its default — naming_window is still not \
+                 being fed real data"
+            ),
+        }
+
+        let listener_four_strength = population
+            .individuals
+            .iter()
+            .find(|i| i.id == identifiers::IndividualId::new(4))
+            .map(|i| {
+                strongest_signal_outcome_strength(
+                    i.associative_memory(),
+                    &communication::SignalRepertoire::default_size(),
+                )
+            })
+            .unwrap();
+        assert!(
+            listener_four_strength.is_some_and(|s| s > 0.0),
+            "strongest_signal_outcome_strength must now reflect real learned state, not the \
+             permanent None this task found"
+        );
+    }
+
+    #[test]
     fn restore_or_bootstrap_falls_back_to_a_fresh_population_with_no_checkpoint_path() {
         let population = RegionPopulation::restore_or_bootstrap(9, 2, None);
         assert_eq!(population.individuals.len(), FOUNDERS_PER_REGION as usize);
@@ -2200,7 +2918,13 @@ mod tests {
         population.advance_one_tick(2);
         let original_ids: Vec<_> = population.individuals.iter().map(|i| i.id).collect();
 
-        let bytes = population_checkpoint_bytes(9, region_id, 2, &population.individuals);
+        let bytes = population_checkpoint_bytes(
+            9,
+            region_id,
+            2,
+            &population.individuals,
+            population.chronicle_snapshot(region_id),
+        );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("population.checkpoint");
         std::fs::write(&path, &bytes).unwrap();
@@ -2289,7 +3013,13 @@ mod tests {
         mother.biology.set_pregnant(true).unwrap();
         let mother_id = mother.id;
 
-        let bytes = population_checkpoint_bytes(1, region_id, 0, &population.individuals);
+        let bytes = population_checkpoint_bytes(
+            1,
+            region_id,
+            0,
+            &population.individuals,
+            population.chronicle_snapshot(region_id),
+        );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("population.checkpoint");
         std::fs::write(&path, &bytes).unwrap();
@@ -2351,7 +3081,13 @@ mod tests {
     fn population_checkpoint_bytes_round_trips_the_real_bootstrapped_population() {
         let population = RegionPopulation::bootstrap(9, 2);
         let region_id = identifiers::RegionId::new(2);
-        let bytes = population_checkpoint_bytes(9, region_id, 0, &population.individuals);
+        let bytes = population_checkpoint_bytes(
+            9,
+            region_id,
+            0,
+            &population.individuals,
+            population.chronicle_snapshot(region_id),
+        );
 
         let checkpoint = persistence::Checkpoint::from_bytes(&bytes).unwrap();
         let decoded = checkpoint.decode_population().unwrap().population;
@@ -2361,7 +3097,14 @@ mod tests {
 
     #[test]
     fn population_checkpoint_bytes_is_empty_population_when_no_individuals_remain() {
-        let bytes = population_checkpoint_bytes(9, identifiers::RegionId::new(2), 0, &[]);
+        let empty_region = identifiers::RegionId::new(2);
+        let bytes = population_checkpoint_bytes(
+            9,
+            empty_region,
+            0,
+            &[],
+            persistence::RegionChronicleSnapshot::empty(empty_region),
+        );
         let checkpoint = persistence::Checkpoint::from_bytes(&bytes).unwrap();
         assert!(checkpoint
             .decode_population()
@@ -2480,6 +3223,676 @@ mod tests {
         resolve_peer_addr_with_timeout(
             "this-host-does-not-exist.invalid:9001",
             Duration::from_millis(100),
+        );
+    }
+
+    // --- SPEC-discovery-and-chronicle.md's gap-closing task: real
+    // chronicle wiring, end to end through `advance_one_tick` ---
+    //
+    // Everything below drives a real `RegionPopulation`/`RegionRuntime`
+    // through real ticks and asserts on `population.event_log`'s actual
+    // contents afterward — not a synthetic `chronicle::IndividualSnapshot`
+    // built by hand (every unit test in `crates/chronicle` already does
+    // that; the real gap this task closes is that nothing in the live
+    // tick loop ever called `chronicle::detect_events` at all).
+
+    /// A brain that always proposes the same fixed action regardless of
+    /// what it senses — the same controlled-brain pattern
+    /// `crates/simulation-core`'s own tests use (`AlwaysAct`), needed
+    /// here too since `brain_tabular::TabularBrain` makes no reliable,
+    /// deterministic promise about which action it picks on a given
+    /// tick.
+    struct AlwaysAct(motor::ActionKind);
+    impl brain_api::Brain for AlwaysAct {
+        fn decide(&mut self, _observation: &senses::Observation) -> motor::ActionIntent {
+            motor::ActionIntent { kind: self.0 }
+        }
+        fn learn(&mut self, _experience: &brain_api::Experience) {}
+        fn snapshot(&self) -> brain_api::BrainSnapshot {
+            brain_api::BrainSnapshot {
+                architecture: brain_api::BrainArchitecture::Random,
+                payload: Vec::new(),
+            }
+        }
+    }
+
+    /// A held object comfortably over both of `simulation_core`'s
+    /// hunting-qualification floors — same fixture shape
+    /// `simulation-core`'s own tests use.
+    fn qualifying_held_object() -> materials::MaterialProperties {
+        materials::MaterialProperties::new(1.0, 1.0, 0.8, 0.9, 0.0, 1.0)
+            .expect("fixed sample values are always valid")
+    }
+
+    /// Searches a range of seeds for a real `RegionRuntime` whose `food`
+    /// grid placed `kind` at some real tile — the same search
+    /// `crates/simulation-core`'s own tests use to get a deterministic,
+    /// real (not fabricated) patch of a specific kind to test against.
+    fn region_runtime_with_a_guaranteed_patch_of_kind(
+        region_id: identifiers::RegionId,
+        starting_seed: u64,
+        kind: ecology::ResourceKind,
+    ) -> (simulation_core::RegionRuntime, motor::LocalPosition) {
+        for seed in starting_seed..starting_seed + 500 {
+            let mut probe = simulation_core::RegionRuntime::generate(seed, region_id);
+            for y in 0..geography::REGION_SIZE {
+                for x in 0..geography::REGION_SIZE {
+                    let (_, found) = probe.food.consume_at_with_kind(x, y, 0.0);
+                    if found == Some(kind) {
+                        let runtime = simulation_core::RegionRuntime::generate(seed, region_id);
+                        return (runtime, motor::LocalPosition { x, y });
+                    }
+                }
+            }
+        }
+        panic!(
+            "no seed in range placed a {kind:?} patch — RegionRuntime::generate's defaults may \
+             have changed"
+        );
+    }
+
+    /// Builds a minimal, otherwise-empty `RegionPopulation` wrapping one
+    /// real `RegionRuntime` and one controlled individual — a direct
+    /// struct literal (not `bootstrap_with_config`) so the test can hold
+    /// an `AlwaysAct` brain and a chosen starting position/held object
+    /// instead of a real, non-deterministic `TabularBrain` founder.
+    fn single_individual_population(
+        region_id: identifiers::RegionId,
+        runtime: simulation_core::RegionRuntime,
+        individual: simulation_core::SimIndividual,
+    ) -> RegionPopulation {
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+        RegionPopulation {
+            regions,
+            individuals: vec![individual],
+            last_completed_tick: None,
+            pregnancies: HashMap::new(),
+            genealogies: HashMap::new(),
+            next_newborn_id: region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64,
+            carrying_capacity: 1_000,
+            world_seed: 1,
+            death_ticks: HashMap::new(),
+            event_log: chronicle::EventLog::new(chronicle::EventLogConfig::default()),
+            harvest_tracker: chronicle::SustainableHarvestTracker::new(),
+            era_window: chronicle::ResourceUsageWindow::with_default_capacity(),
+            naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
+            milestones_recorded: MilestoneFlags::default(),
+        }
+    }
+
+    /// Like [`single_individual_population`], but for the `Strike`/
+    /// `PhysicalInteraction` tests below, which need *two* controlled
+    /// individuals in the same region at once (both actions require
+    /// seeing another individual — see `simulation_core::
+    /// apply_tick_social_interactions`'s own doc comment).
+    fn multi_individual_population(
+        region_id: identifiers::RegionId,
+        runtime: simulation_core::RegionRuntime,
+        individuals: Vec<simulation_core::SimIndividual>,
+    ) -> RegionPopulation {
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+        RegionPopulation {
+            regions,
+            individuals,
+            last_completed_tick: None,
+            pregnancies: HashMap::new(),
+            genealogies: HashMap::new(),
+            next_newborn_id: region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64,
+            carrying_capacity: 1_000,
+            world_seed: 1,
+            death_ticks: HashMap::new(),
+            event_log: chronicle::EventLog::new(chronicle::EventLogConfig::default()),
+            harvest_tracker: chronicle::SustainableHarvestTracker::new(),
+            era_window: chronicle::ResourceUsageWindow::with_default_capacity(),
+            naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
+            milestones_recorded: MilestoneFlags::default(),
+        }
+    }
+
+    /// End-to-end proof (not a synthetic fixture) of this task's real
+    /// gap-closing wiring: a `Strike` chosen by a real individual
+    /// through a real `advance_one_tick` call against a real adjacent
+    /// individual in the same `RegionPopulation` actually lands —
+    /// real injury via `social::inflict_injury`, a real
+    /// `InteractionHistory` record on both sides, and a real,
+    /// non-zero `chronicle_snapshot().current_dynamics` afterward
+    /// (replacing the permanent `InteractionCounts::default()` this
+    /// task found at that exact call site).
+    #[test]
+    fn a_real_strike_against_a_real_adjacent_individual_lands_through_a_real_tick_and_feeds_real_chronicle_dynamics(
+    ) {
+        let region_id = identifiers::RegionId::new(1);
+        let runtime = simulation_core::RegionRuntime::generate(1, region_id);
+        let striker_position = motor::LocalPosition { x: 5, y: 5 };
+        let target_position = motor::LocalPosition { x: 6, y: 5 };
+
+        let striker = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            striker_position,
+            biology::Traits::new(1.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Strike(motor::Direction::East))),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let target = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(2),
+            region_id,
+            target_position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Male),
+            Box::new(AlwaysAct(motor::ActionKind::Rest)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population =
+            multi_individual_population(region_id, runtime, vec![striker, target]);
+
+        population.advance_one_tick(1);
+
+        let target_health = population.individuals[1].biology.health();
+        assert!(
+            target_health < 1.0,
+            "a real Strike against a real adjacent target must do real health damage, got \
+             health {target_health}"
+        );
+        assert_eq!(
+            population.individuals[0].interaction_history().len(),
+            1,
+            "the striker must get a real InteractionHistory record"
+        );
+        assert_eq!(
+            population.individuals[1].interaction_history().len(),
+            1,
+            "the target must get a real InteractionHistory record"
+        );
+
+        let snapshot = population.chronicle_snapshot(region_id);
+        assert_eq!(
+            snapshot.current_dynamics.total_interactions, 2,
+            "chronicle_snapshot must count the real injury from both participants' histories, \
+             not stay at the permanent InteractionCounts::default() zero this task found"
+        );
+        assert!(
+            snapshot.current_dynamics.aggression_rate > 0.0,
+            "a real injury with zero real resource transfers must show up as real aggression, \
+             not a silent zero"
+        );
+    }
+
+    /// End-to-end proof of the `PhysicalInteraction` half: two real,
+    /// adjacent individuals who both choose `PhysicalInteraction`
+    /// through a real `advance_one_tick` call actually trigger a real
+    /// `social::transfer_resources` call between them, a real
+    /// `InteractionHistory` record on both sides, and a real,
+    /// cooperation-only `chronicle_snapshot().current_dynamics`.
+    #[test]
+    fn mutual_physical_interaction_through_a_real_tick_transfers_real_resources_and_feeds_real_chronicle_dynamics(
+    ) {
+        let region_id = identifiers::RegionId::new(1);
+        let runtime = simulation_core::RegionRuntime::generate(1, region_id);
+        let position_a = motor::LocalPosition { x: 5, y: 5 };
+        let position_b = motor::LocalPosition { x: 6, y: 5 };
+
+        let mut a = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            position_a,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::PhysicalInteraction)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        a.biology
+            .adjust_carried_resources(10.0)
+            .expect("adjusting a living founder's carried resources always succeeds");
+        let b = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(2),
+            region_id,
+            position_b,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Male),
+            Box::new(AlwaysAct(motor::ActionKind::PhysicalInteraction)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population = multi_individual_population(region_id, runtime, vec![a, b]);
+
+        population.advance_one_tick(1);
+
+        assert_eq!(population.individuals[0].biology.carried_resources(), 5.0);
+        assert_eq!(population.individuals[1].biology.carried_resources(), 5.0);
+        assert_eq!(population.individuals[0].interaction_history().len(), 1);
+        assert_eq!(population.individuals[1].interaction_history().len(), 1);
+
+        let snapshot = population.chronicle_snapshot(region_id);
+        assert_eq!(
+            snapshot.current_dynamics.total_interactions, 2,
+            "chronicle_snapshot must count the real transfer from both participants' \
+             histories, not stay at the permanent InteractionCounts::default() zero this \
+             task found"
+        );
+        assert_eq!(
+            snapshot.current_dynamics.cooperation_rate, 1.0,
+            "a real resource transfer with zero real injuries must show up as pure \
+             cooperation, not a silent zero"
+        );
+    }
+
+    /// The real bar this task closes: a tool-assisted hunt actually
+    /// produces `chronicle::Event::ToolAssistedHuntSucceeded` in
+    /// `population.event_log` after a real `advance_one_tick` call —
+    /// not a synthetic snapshot handed straight to
+    /// `chronicle::detect_events`.
+    #[test]
+    fn a_real_tool_assisted_hunt_lands_in_the_event_log_after_a_real_tick() {
+        let region_id = identifiers::RegionId::new(1);
+        let (runtime, position) = region_runtime_with_a_guaranteed_patch_of_kind(
+            region_id,
+            1,
+            ecology::ResourceKind::AnimalBiomass,
+        );
+
+        let individual = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Ingest)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            Some(qualifying_held_object()),
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population = single_individual_population(region_id, runtime, individual);
+
+        population.advance_one_tick(1);
+
+        assert!(
+            population.event_log.events().contains(&chronicle::Event::ToolAssistedHuntSucceeded {
+                individual: identifiers::IndividualId::new(1),
+                tick: 1,
+            }),
+            "a real tool-assisted hunt must be recorded into the real EventLog after a real \
+             tick, got: {:?}",
+            population.event_log.events()
+        );
+    }
+
+    /// SPEC-discovery-and-chronicle.md's checkpoint gap-closing task:
+    /// proves `era_window` is actually fed a real fact by a real tick
+    /// (not left at its fresh, never-updated default), and that the
+    /// derived `chronicle_snapshot` a checkpoint would carry reflects
+    /// it — plus the honest `naming_window` limitation documented on
+    /// that field: with no live `communication` call site in this
+    /// binary (unlike `social`, which is now wired — see
+    /// `apply_tick_social_interactions`), the population label must stay
+    /// at its default, not a fabricated self-chosen name.
+    #[test]
+    fn a_real_tool_assisted_hunt_feeds_the_era_window_and_the_checkpoint_snapshot_reflects_it() {
+        let region_id = identifiers::RegionId::new(1);
+        let (runtime, position) = region_runtime_with_a_guaranteed_patch_of_kind(
+            region_id,
+            1,
+            ecology::ResourceKind::AnimalBiomass,
+        );
+
+        let individual = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Ingest)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            Some(qualifying_held_object()),
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population = single_individual_population(region_id, runtime, individual);
+
+        population.advance_one_tick(1);
+
+        assert_eq!(
+            population.era_window.classify(),
+            chronicle::Era::RegularToolUse,
+            "a real tool-assisted hunt must feed era_window a real used_tool=true fact, \
+             classifying the population as RegularToolUse rather than its fresh NoToolUse \
+             default"
+        );
+
+        let snapshot = population.chronicle_snapshot(region_id);
+        assert_eq!(snapshot.current_era, chronicle::Era::RegularToolUse);
+        assert_eq!(
+            snapshot.population_label,
+            chronicle::PopulationLabel::Default(region_id),
+            "naming_window is never fed real data (this binary has no live communication \
+             call site yet — see that field's doc comment), so the population label must \
+             stay at its default, not a fabricated self-chosen name"
+        );
+        assert!(
+            snapshot
+                .event_log
+                .events()
+                .contains(&chronicle::Event::ToolAssistedHuntSucceeded {
+                    individual: identifiers::IndividualId::new(1),
+                    tick: 1,
+                }),
+            "the checkpoint snapshot's event_log must be the same real log advance_one_tick \
+             already populated, not a fresh empty one"
+        );
+    }
+
+    /// Dedup policy proof: the same individual succeeding at the exact
+    /// same kind of milestone again on a later tick must NOT add a
+    /// second `ToolAssistedHuntSucceeded` entry — Success Criterion 3
+    /// frames this as a population-level "first" milestone, and
+    /// `MilestoneFlags` is the caller-side policy that enforces it (see
+    /// `RegionPopulation::record_events`'s doc comment).
+    #[test]
+    fn a_second_tool_assisted_hunt_does_not_duplicate_the_milestone_event() {
+        let region_id = identifiers::RegionId::new(1);
+        let (runtime, position) = region_runtime_with_a_guaranteed_patch_of_kind(
+            region_id,
+            1,
+            ecology::ResourceKind::AnimalBiomass,
+        );
+
+        let individual = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Ingest)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            Some(qualifying_held_object()),
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population = single_individual_population(region_id, runtime, individual);
+
+        population.advance_one_tick(1);
+        population.advance_one_tick(2);
+
+        let occurrences = population
+            .event_log
+            .events()
+            .iter()
+            .filter(|e| matches!(e, chronicle::Event::ToolAssistedHuntSucceeded { .. }))
+            .count();
+        assert_eq!(
+            occurrences, 1,
+            "a repeated real milestone must be recorded only once, got: {:?}",
+            population.event_log.events()
+        );
+    }
+
+    /// Same real-tick-loop bar for `Event::ScavengedCarrion`: no held
+    /// tool is needed at all (per Success Criterion 2's "scavenging a
+    /// corpse never requires having killed it"), so this exercises a
+    /// genuinely different code path than the tool-assisted-hunt test
+    /// above.
+    #[test]
+    fn a_real_carrion_scavenge_lands_in_the_event_log_after_a_real_tick() {
+        let region_id = identifiers::RegionId::new(1);
+        let (runtime, position) = region_runtime_with_a_guaranteed_patch_of_kind(
+            region_id,
+            1,
+            ecology::ResourceKind::Carrion,
+        );
+
+        let individual = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Ingest)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population = single_individual_population(region_id, runtime, individual);
+
+        population.advance_one_tick(1);
+
+        assert!(
+            population
+                .event_log
+                .events()
+                .contains(&chronicle::Event::ScavengedCarrion {
+                    individual: identifiers::IndividualId::new(1),
+                    tick: 1,
+                }),
+            "a real Carrion scavenge must be recorded into the real EventLog after a real tick, \
+             got: {:?}",
+            population.event_log.events()
+        );
+    }
+
+    /// Real-tick-loop bar for `Event::CraftedObject`: a real `Manipulate`
+    /// combine, dispatched through `advance_one_tick`'s own real
+    /// `simulation_core::advance_individual_one_tick` call, must show up
+    /// in the real event log.
+    #[test]
+    fn a_real_manipulate_combine_lands_in_the_event_log_after_a_real_tick() {
+        let region_id = identifiers::RegionId::new(1);
+        let mut runtime = simulation_core::RegionRuntime::generate(11, region_id);
+        let position = simulation_core::first_passable_tile(&runtime.map);
+        let on_tile = materials::MaterialProperties::new(2.0, 1.5, 0.9, 0.3, -0.2, 0.4)
+            .expect("fixed sample values are always valid");
+        runtime.raw_materials.place_at(position.x, position.y, on_tile);
+
+        let individual = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Manipulate)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            Some(qualifying_held_object()),
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population = single_individual_population(region_id, runtime, individual);
+
+        population.advance_one_tick(1);
+
+        assert!(
+            population
+                .event_log
+                .events()
+                .contains(&chronicle::Event::CraftedObject {
+                    individual: identifiers::IndividualId::new(1),
+                    tick: 1,
+                }),
+            "a real Manipulate combine must be recorded into the real EventLog after a real \
+             tick, got: {:?}",
+            population.event_log.events()
+        );
+    }
+
+    /// Real-tick-loop bar for SPEC-thermal-and-shelter.md Task T2.3: a
+    /// real `Manipulate` by an individual holding a qualifying
+    /// fire-starting tool, standing on a tile with a real
+    /// `ecology::ResourceKind::Wood` patch, dispatched through
+    /// `advance_one_tick`'s own real
+    /// `simulation_core::advance_individual_one_tick` call, must leave a
+    /// real, queryable `ecology::FireGrid` entry behind in the actual
+    /// `RegionPopulation` this binary runs — not just in
+    /// `simulation-core`'s own isolated tests.
+    #[test]
+    fn a_real_manipulate_with_a_qualifying_tool_on_a_real_wood_patch_ignites_a_real_fire_through_a_real_tick(
+    ) {
+        let region_id = identifiers::RegionId::new(1);
+        let (runtime, position) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 1, ecology::ResourceKind::Wood);
+
+        let individual = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Manipulate)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            Some(qualifying_held_object()),
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population = single_individual_population(region_id, runtime, individual);
+
+        population.advance_one_tick(1);
+
+        let fire_fuel = population
+            .regions
+            .get(&region_id)
+            .unwrap()
+            .fire
+            .remaining_fuel_at(position.x, position.y);
+        assert!(
+            matches!(fire_fuel, Some(fuel) if fuel > 0.0),
+            "a real Manipulate with a qualifying tool on a real Wood patch, driven through this \
+             binary's own real advance_one_tick, must leave a real lit FireGrid entry behind, \
+             got {fire_fuel:?}"
+        );
+    }
+
+    /// Reproduces the same category of real gap
+    /// `advance_one_tick_regenerates_partially_depleted_food` already
+    /// found for `ForagingGrid::regenerate_all`: nothing in this
+    /// binary's tick loop drove `ecology::FireGrid::advance_all`
+    /// either, so a real lit fire would never consume fuel or ever
+    /// extinguish, no matter how many real ticks passed.
+    #[test]
+    fn advance_one_tick_advances_real_fire_fuel_consumption_each_tick() {
+        let region_id = identifiers::RegionId::new(1);
+        let mut population = RegionPopulation::bootstrap(1, 1);
+        let region = population.regions.get_mut(&region_id).unwrap();
+        let position = simulation_core::first_passable_tile(&region.map);
+        assert!(
+            region.fire.ignite_at(position.x, position.y, 1.0),
+            "test setup: igniting a fresh fire at an unlit real tile must succeed"
+        );
+
+        population.advance_one_tick(1);
+
+        let region = population.regions.get(&region_id).unwrap();
+        let remaining = region
+            .fire
+            .remaining_fuel_at(position.x, position.y)
+            .expect(
+                "the fire must still be lit after exactly one real tick of \
+                 FireConfig::default()'s fuel_consumption_per_tick",
+            );
+        assert!(
+            remaining < 1.0,
+            "a real tick must have actually consumed real fuel via FireGrid::advance_all, got \
+             remaining={remaining}"
+        );
+    }
+
+    /// Real-tick-loop bar for `Event::IndividualDied`: a founder whose
+    /// age is driven past its own inherited `lifespan_ticks` via the
+    /// real tick loop's own `advance_age` call must produce a real
+    /// `DeathCause::OldAge` event in the log on the exact tick death is
+    /// first noticed — proving `detect_events` is actually wired to
+    /// `self.death_ticks` (populated by `prune_dead_individuals`), not
+    /// just reachable in isolation.
+    #[test]
+    fn a_real_old_age_death_lands_in_the_event_log_after_a_real_tick() {
+        let region_id = identifiers::RegionId::new(1);
+        let runtime = simulation_core::RegionRuntime::generate(11, region_id);
+        let position = simulation_core::first_passable_tile(&runtime.map);
+        let lifespan_ticks = 3.0;
+
+        // `Traits::new` clamps `lifespan_ticks` to
+        // `LifespanRange::default()` (20,000..=100,000 ticks) — far too
+        // long to age past within this test's tick budget.
+        // `with_lifespan_range` with a custom, tiny range is the real,
+        // documented way to get a short-lived individual for a test
+        // (see `crates/biology/src/traits.rs`'s own
+        // `a_custom_lifespan_range_actually_changes_the_clamp_bounds`
+        // test), not a backdoor.
+        let traits = biology::Traits::with_lifespan_range(
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            lifespan_ticks,
+            0.5,
+            &biology::LifespanRange {
+                min_ticks: lifespan_ticks,
+                max_ticks: lifespan_ticks,
+            },
+        );
+        let individual = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            position,
+            traits,
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Rest)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population = single_individual_population(region_id, runtime, individual);
+
+        let mut died_at = None;
+        for tick in 1..=10u64 {
+            population.advance_one_tick(tick);
+            if !population.individuals[0].biology.is_alive() && died_at.is_none() {
+                died_at = Some(tick);
+            }
+        }
+        let died_at = died_at.expect("a lifespan of 3.0 ticks must cause death within 10 ticks");
+
+        assert!(
+            population
+                .event_log
+                .events()
+                .contains(&chronicle::Event::IndividualDied {
+                    individual: identifiers::IndividualId::new(1),
+                    cause: chronicle::DeathCause::OldAge,
+                    tick: died_at,
+                }),
+            "a real old-age death must be recorded with DeathCause::OldAge at the real tick it \
+             was first noticed dead, got: {:?}",
+            population.event_log.events()
         );
     }
 

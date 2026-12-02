@@ -80,6 +80,7 @@ fn real_individual_payload() -> Vec<u8> {
         brain: brain.snapshot(),
         associative_memory: associative,
         spatial_memory: spatial,
+        held_object: None,
     };
 
     postcard::to_allocvec(&individual).expect("IndividualRecord always serializes")

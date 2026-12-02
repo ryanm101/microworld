@@ -13,21 +13,46 @@
 //! transition and the shared data shapes it operates on.
 
 use biology::{
-    apply_metabolic_consequences, calculate_reward, BiologicalDelta, BiologicalState,
-    MetabolicConfig, RewardWeights,
+    apply_metabolic_consequences, apply_thermal_consequences, calculate_reward, BiologicalDelta,
+    BiologicalState, MetabolicConfig, RewardWeights, ThermalConfig,
 };
 use brain_api::{Brain, Experience};
-use ecology::{ForageSignal, ForagingConfig, ForagingGrid, ResourceKind};
+use ecology::{
+    FireConfig, FireGrid, ForageSignal, ForagingConfig, ForagingGrid, RawMaterialConfig,
+    RawMaterialGrid, ResourceKind,
+};
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use identifiers::{IndividualId, RegionId};
 use migration::{attempt_boundary_crossing, BoundaryConfig, RegionGridLayout};
-use motor::{evaluate_action, ActionError, ActionIntent, ActionKind, Direction, LocalPosition};
+use motor::{
+    evaluate_action, evaluate_action_with, ActionError, ActionIntent, ActionKind, Direction,
+    LocalPosition, MotorConfig,
+};
 use senses::Observation;
+use social::{InteractionHistory, InteractionHistoryConfig, InteractionKind};
 use std::collections::HashMap;
 
 /// Passive per-tick biological drift, applied regardless of action.
 pub const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 pub const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
+
+/// Base rate at which `BiologicalState.temperature` moves toward a tile's
+/// real ambient value each tick — see
+/// [`apply_tick_biology`]'s thermal-drift step (`SPEC-thermal-and-shelter.md`
+/// Task T1.3). The actual per-tick step is this rate multiplied by
+/// `geography::TerrainType::thermal_buffer_coefficient()` (lower
+/// coefficient = more buffered = smaller step), so this constant is the
+/// *maximum* possible drift rate (fully exposed terrain), not a flat
+/// rate every terrain gets.
+///
+/// **Placeholder, uncalibrated** against any real thermoregulation
+/// model — same discipline as `biology::ThermalConfig::default()`'s own
+/// onset/curve constants (see that type's module doc comment) and every
+/// other uncalibrated constant this project has introduced so far. Picked
+/// only to make drift and its downstream `apply_thermal_consequences`
+/// damage observable within a few hundred ticks in tests, not as a claim
+/// about a realistic body-temperature-equilibration timescale.
+pub const THERMAL_DRIFT_BASE_RATE: f32 = 0.05;
 
 /// How many tiles away a forager can sense a food patch.
 pub const FOOD_SENSING_RANGE: u32 = 12;
@@ -55,19 +80,340 @@ pub fn energy_restored_per_unit_food(kind: ResourceKind) -> f32 {
 /// range is close enough to also register in the smell channel.
 pub const SMELL_RANGE_FRACTION: f32 = 0.25;
 
-/// One region's generated terrain plus its live foraging state.
+/// SPEC-discovery-and-chronicle.md Task D1.4's Plan-phase qualifying-
+/// threshold decision (same "placeholder, not perfectly calibrated"
+/// status `ecology::raw_materials::material_range_for`'s terrain ranges
+/// already carry — the *shape* of the choice is what matters here, not
+/// an exactly-tuned number): a held object is sharp/hard enough to hunt
+/// a live `AnimalBiomass`/`Fish` with if its `sharpness` is at least
+/// [`MINIMUM_HUNTING_SHARPNESS`] AND its `hardness` is at least
+/// [`MINIMUM_HUNTING_HARDNESS`] — see [`qualifies_for_hunting`].
+///
+/// Sharpness is the real, primary gate (an edge is what actually kills
+/// and butchers); the hardness floor does almost no independent
+/// discriminating work by design — every raw-material terrain range in
+/// `ecology::raw_materials::material_range_for` except Forest/Wetland
+/// already clears it on its own, so it mostly just rules out a sharp
+/// edge embedded in something too soft/mushy to hold it (wet clay,
+/// reeds), not "duller rocks."
+///
+/// Checked directly against `material_range_for`'s current terrain
+/// ranges: only Highland's raw sharpness range (`0.3..0.7`) ever
+/// reaches 0.5 on its own, and only in its upper half — every other
+/// terrain's raw objects (Desert, Coast, ShallowWater, Grassland, Ice,
+/// Forest, Wetland all top out at or below 0.4) can **never** qualify
+/// alone, by construction of their sampled ranges. This is deliberate:
+/// it is what motivates `Manipulate`/`materials::interactions::combine`
+/// (which takes the **max** sharpness of the held and adjacent object)
+/// as the reliable way to cross the bar on most terrain — "a plain rock
+/// (high hardness, low sharpness) vs. a combined/crafted tool (higher
+/// sharpness) should plausibly differ in whether they qualify," per the
+/// task's design note — rather than every rock already being a
+/// passable weapon on its own.
+pub const MINIMUM_HUNTING_SHARPNESS: f32 = 0.5;
+
+/// See [`MINIMUM_HUNTING_SHARPNESS`]'s doc comment — this floor is the
+/// secondary, mostly-non-discriminating half of
+/// [`qualifies_for_hunting`]'s precondition.
+pub const MINIMUM_HUNTING_HARDNESS: f32 = 0.3;
+
+/// Whether a held object's physical properties qualify it as a hunting
+/// tool for `Ingest`-ing a live hunted [`ResourceKind`]
+/// (`AnimalBiomass`/`Fish` — see [`ResourceKind::requires_tool_to_acquire`]).
+/// See [`MINIMUM_HUNTING_SHARPNESS`]'s doc comment for the exact
+/// threshold values and the reasoning behind them.
+pub fn qualifies_for_hunting(props: &materials::MaterialProperties) -> bool {
+    props.sharpness >= MINIMUM_HUNTING_SHARPNESS && props.hardness >= MINIMUM_HUNTING_HARDNESS
+}
+
+/// SPEC-thermal-and-shelter.md Task T2.3's Plan-phase ignition-trigger
+/// design decision. The spec's Open Question offered two shapes: (a)
+/// grasping Wood populates a new per-individual "carried fuel"
+/// quantity (requiring either a new `BiologicalState` field or
+/// repurposing `carried_resources` as a generic slot it was never
+/// designed to be — both real new mechanisms), or (b) a held
+/// *fire-starting tool* (a real `materials::MaterialProperties` object,
+/// same type `held_object` already is) plus a real, consumable `Wood`
+/// patch at the individual's own tile supplies the fuel directly from
+/// the environment, with no new state at all.
+///
+/// (b) is what's built here (see `apply_tick_discovery`'s
+/// `try_ignite_fire`): it needs zero new fields on anything — the tile
+/// a `ForagingGrid` already places `Wood` on *is* the real fuel source,
+/// the same "the environment holds the fact, not the individual" shape
+/// `RawMaterialGrid`/`held_object` already use for `Grasp`. (a) would
+/// have been the honest choice only if Wood's physical role here were
+/// "something carried long-distance in bulk" — but a fire is lit at
+/// wherever the individual is standing (per `FireGrid`'s own doc
+/// comment: ignition is a `Manipulate` consequence at the individual's
+/// current position), and `Wood` is already real and placed at exactly
+/// that kind of position by T2.1 — so there is no honest reason to also
+/// invent a parallel "carried" copy of the exact same resource.
+///
+/// The tool precondition reuses [`qualifies_for_hunting`]'s identical
+/// sharp+hard thresholds rather than a separately-calibrated pair: a
+/// held object sharp and hard enough to butcher live prey with (e.g. a
+/// Highland flint-like edge — see `ecology::raw_materials`'s own
+/// calibration note) is also plausibly a real fire-starting tool
+/// (striking sparks from flint/stone, or a hard, sharp point for a
+/// friction hearth-board) — the same physical object category this
+/// codebase already models, not a different one that would need its
+/// own unrelated threshold. Kept as a distinct, named predicate (rather
+/// than calling `qualifies_for_hunting` directly at the ignition call
+/// site) so this reuse reads as a deliberate design choice, not an
+/// accidental shared call.
+pub fn qualifies_for_fire_starting(props: &materials::MaterialProperties) -> bool {
+    qualifies_for_hunting(props)
+}
+
+/// Amount of real `ecology::ResourceKind::Wood` consumed from a real
+/// `ForagingGrid` patch to supply as a freshly-ignited
+/// `ecology::FireGrid` entry's starting fuel (`FireGrid::ignite_at`'s
+/// `fuel_amount`) — see [`qualifies_for_fire_starting`]'s doc comment
+/// for why the tile's real Wood quantity is the fire's fuel, not a
+/// fabricated value. Picked to sit comfortably within a typical placed
+/// Wood patch's starting stock (`ForagingConfig::patch_capacity *
+/// (0.5..=1.0)`, i.e. `10.0..=20.0` at the default `20.0` capacity)
+/// while, combined with `FireConfig::default()`'s
+/// `fuel_consumption_per_tick` of `0.01`, keeping a fire burning for a
+/// long, easily observable window (~100 ticks at this value) once
+/// `region-node`'s per-tick `FireGrid::advance_all` driver is wired up
+/// (Task T2.3's thermal-integration half). An uncalibrated placeholder,
+/// same documented status as every other constant in this file.
+pub const WOOD_FUEL_PER_IGNITION: f32 = 1.0;
+
+/// Base energy cost of successfully processing (butchering/preparing)
+/// a hunted-tier (`ResourceKind::is_hunted`) `Ingest` — the "effort"
+/// `materials::apply_effort_multiplier` scales down continuously as a
+/// held object's sharpness increases, reusing that already-tested
+/// mechanism exactly as it's designed (a base cost scaled by sharpness)
+/// rather than inventing a parallel one. This is the "effort scales
+/// continuously" half of Task D1.4: a qualifying-but-barely-so tool
+/// (sharpness at [`MINIMUM_HUNTING_SHARPNESS`]) still pays most of this
+/// cost; a much sharper tool pays close to
+/// `materials::ProcessingEffortConfig::default().floor_multiplier`'s
+/// fraction of it. Applies to `Carrion` too (also `is_hunted`) even
+/// though `Carrion` is never blocked by the hard-fail precondition — "a
+/// tool helps scavenging, it just isn't required for it," so a held
+/// object's sharpness (any value, not gated by
+/// [`qualifies_for_hunting`]) still reduces this cost there, down to
+/// `sharpness == 0.0` (no held object) paying the full, undiscounted
+/// cost.
+///
+/// Deliberately kept well below a typical single `Ingest`'s energy
+/// payoff: `apply_tick_biology` consumes up to `0.3` units per attempt,
+/// and a hunted kind restores `0.12` energy/unit
+/// ([`energy_restored_per_unit_food`]), so a typical single successful
+/// hunted `Ingest` nets up to `0.036` energy before this cost. `0.01` —
+/// this cost's undiscounted ceiling at `sharpness == 0.0` — is smaller
+/// than that ceiling, so hunting (once the hard-fail precondition is
+/// met) and scavenging both remain net energy-positive across the
+/// qualifying-and-above sharpness range; sharper tools just make that
+/// gain more efficient, not the difference between gain and loss.
+pub const BASE_HUNTED_INGEST_EFFORT_COST: f32 = 0.01;
+
+/// This is the real gap-closing task's open design call for
+/// `Strike`'s injury amount — `motor::ActionKind::Strike`'s own doc
+/// comment explicitly defers "whether a target exists and, if so,
+/// calls `social::inflict_injury`" to a tick loop, without specifying
+/// a magnitude. Picked against `biology::BiologicalState::health`'s own
+/// `0.0..=1.0` scale (same scale `social::interaction`'s own tests use
+/// — `inflict_injury(&mut victim, 0.3)` takes a founder from full
+/// health to `0.7`): a single hit at this floor (strength `0.0`) is a
+/// minor, survivable graze; a few repeated hits are a real threat, not
+/// instant death. See [`strike_injury_amount`] for how this combines
+/// with [`STRIKE_INJURY_STRENGTH_SCALE`].
+///
+/// **Re-measured, not just guessed, against a real regression this
+/// exact value caused:** an initial guess of `0.05` (plus `0.15` for
+/// [`STRIKE_INJURY_STRENGTH_SCALE`]) made `applications/region-node`'s
+/// own `a_majority_of_founders_survive_past_the_tick_window_that_
+/// previously_killed_them_all` test fail — every founder in a region
+/// starts at the exact same tile (`first_passable_tile`), so a
+/// `TabularBrain`'s early epsilon-greedy exploration produces heavy
+/// mutual `Strike` traffic among a tightly-clustered founding
+/// population, and `0.05`/`0.15` made that traffic lethal enough to
+/// drop 4 of 5 seeds' majority-survival outcome (`1/5` passing, versus
+/// the test's own `>= 3/5` bar) — a real, measured finding, not a
+/// hypothetical one. Re-measured by sweeping this constant down
+/// (same "measure, don't guess" discipline `region_node_foraging_
+/// config`'s own placement-probability doc comment already models):
+/// `0.05` → `1/5` seeds surviving, `0.025` → `2/5`, `0.015` → exactly
+/// `3/5` (the test's own bare-minimum bar, no spare margin), `0.01` →
+/// `5/5` with comfortable margin (`10`-`24` of `20` founders living at
+/// tick 2,500 across every seed). `0.01` is kept for that real margin,
+/// not the bare-minimum passing value — the same reasoning
+/// `region_node_foraging_config` already documents for its own
+/// placement-probability pick.
+///
+/// Still a **placeholder, not fully calibrated** — same documented
+/// status every other constant in this file carries
+/// (`MINIMUM_HUNTING_SHARPNESS`, `BASE_HUNTED_INGEST_EFFORT_COST`,
+/// etc.): this sweep only proves `0.01` doesn't wipe out a founding
+/// population through exploration-driven friendly fire, not that it's
+/// the "correct" combat magnitude for any particular design goal.
+pub const BASE_STRIKE_INJURY_AMOUNT: f32 = 0.01;
+
+/// How much of [`strike_injury_amount`]'s total is additionally scaled
+/// by the striker's `biology::Traits::strength` (already clamped to
+/// `0.0..=1.0` by `Traits::with_lifespan_range`) — the task's own
+/// suggested design: "scaled by the striker's `Traits::strength`." At
+/// `strength == 1.0`, a single strike costs
+/// `BASE_STRIKE_INJURY_AMOUNT + STRIKE_INJURY_STRENGTH_SCALE == 0.04`
+/// of a victim's health — many hits from a single kill against a
+/// full-health victim, so `Strike` remains a real but not even close
+/// to one-shot-lethal threat across the whole strength range.
+/// Re-measured down from an initial `0.15` guess alongside
+/// [`BASE_STRIKE_INJURY_AMOUNT`] (kept at the same `3:1` ratio to that
+/// constant throughout the sweep) — see that constant's doc comment
+/// for the exact measured survival numbers driving this value.
+pub const STRIKE_INJURY_STRENGTH_SCALE: f32 = 0.03;
+
+/// Real injury amount a `Strike` from a striker with `striker_strength`
+/// (`biology::Traits::strength`) inflicts on its target — see
+/// [`BASE_STRIKE_INJURY_AMOUNT`]/[`STRIKE_INJURY_STRENGTH_SCALE`]'s doc
+/// comments for the exact reasoning. `striker_strength` is clamped to
+/// `0.0..=1.0` here too (defensive — `Traits` itself already clamps it
+/// at construction, but this function makes no assumption about its
+/// caller's input).
+pub fn strike_injury_amount(striker_strength: f32) -> f32 {
+    BASE_STRIKE_INJURY_AMOUNT + striker_strength.clamp(0.0, 1.0) * STRIKE_INJURY_STRENGTH_SCALE
+}
+
+/// This is the real gap-closing task's open design call for
+/// `PhysicalInteraction`'s resource-transfer rule.
+/// `motor::ActionKind::PhysicalInteraction`'s own doc comment
+/// deliberately carries no "intent to share" payload — it only asserts
+/// mutual contact — so the *amount* and *direction* of any resulting
+/// transfer has to be a world-side rule, not something read off the
+/// action itself.
+///
+/// Chosen rule (kept deliberately simple, per the task's own guidance):
+/// of the two mutually-interacting individuals, whichever currently
+/// carries strictly more `biology::BiologicalState::carried_resources()`
+/// is the giver, and gives this fraction of their current holdings to
+/// the other. A tie (including the common "neither is carrying
+/// anything" case) is treated as a legal no-op with nothing to give —
+/// same "legal no-op" shape `Grasp` already has for "nothing there to
+/// grasp" — rather than forcing an arbitrary direction when there is no
+/// real asymmetry to break. `0.5` (an even half-split) is picked over a
+/// smaller skimming fraction because `social::transfer_resources`
+/// already guarantees exact conservation (nothing is created or
+/// destroyed), so a generous, clearly-observable split is the simplest
+/// rule that still can't ever imbalance the population's total carried
+/// resources.
+pub const PHYSICAL_INTERACTION_TRANSFER_FRACTION: f32 = 0.5;
+
+/// Real `VocalSignal` intensity/duration a `Vocalise` action produces —
+/// this is the real gap-closing task's open design call for
+/// `motor::ActionKind::Vocalise`: that type's own doc comment defers
+/// production and propagation to a tick loop (same "world-side rule,
+/// not read off the action itself" shape `Strike`'s injury amount and
+/// `PhysicalInteraction`'s transfer rule both already have), without
+/// specifying a magnitude. Reuses the exact values `applications/
+/// experiment-runner`'s own `communication_experiment.rs` already
+/// proved out end-to-end in its own standalone harness
+/// (`VocalSignal::vocalise(&repertoire, .., 1.0, 5)`) rather than
+/// picking fresh, unprecedented numbers — same "measure or reuse,
+/// don't invent" discipline this file's other constants document.
+pub const VOCALISE_SIGNAL_INTENSITY: f32 = 1.0;
+
+/// See [`VOCALISE_SIGNAL_INTENSITY`]'s doc comment.
+pub const VOCALISE_SIGNAL_DURATION_TICKS: u16 = 5;
+
+/// One region's generated terrain plus its live foraging and
+/// raw-material state.
+///
+/// `raw_materials` is `ecology::RawMaterialGrid` (SPEC-discovery-and-
+/// chronicle.md Task D1.1's "raw materials" half) — real, placed
+/// `materials::MaterialProperties` objects this crate's `Grasp`/
+/// `Release`/`Manipulate` dispatch (see
+/// [`advance_individual_one_tick`]) looks up and mutates, replacing the
+/// `available`/`adjacent` test-fixture-only parameters
+/// [`SimIndividual::apply_grasp_release`]/[`SimIndividual::apply_manipulate`]
+/// previously had no real source for.
 pub struct RegionRuntime {
     pub map: RegionMap,
     pub food: ForagingGrid,
+    pub raw_materials: RawMaterialGrid,
+    /// This region's real, dynamically-created lit fires
+    /// (SPEC-thermal-and-shelter.md Task T2.2/T2.3) — starts empty
+    /// (`FireGrid::new`, not world-gen placement, same as `FireGrid`'s
+    /// own doc comment describes) and is only ever populated by a real
+    /// `Manipulate`-driven ignition during play (see
+    /// `apply_tick_discovery`'s `try_ignite_fire`). Advanced once per
+    /// tick by the caller (`region-node`'s `RegionPopulation::
+    /// advance_one_tick`, alongside its existing `food.regenerate_all()`
+    /// call) — this crate's own tests, which drive `advance_individual_
+    /// one_tick` directly without that per-tick driver, therefore leave
+    /// a lit fire burning indefinitely for the duration of the test,
+    /// which is fine: fuel decay is that caller's responsibility, not
+    /// this struct's.
+    pub fire: FireGrid,
+}
+
+/// `region-node`'s real `ForagingConfig`, used by [`RegionRuntime::generate`]
+/// instead of `ecology::ForagingConfig::default()`'s shared value.
+///
+/// Only `placement_probability` differs from the default (0.6 instead
+/// of 0.35) — re-measured as part of SPEC-discovery-and-chronicle.md
+/// Task D1.4 (tool-gated `Ingest`): that task made `Ingest`-ing a live
+/// `AnimalBiomass`/`Fish` patch a hard failure for any individual
+/// without a qualifying held object, and no founder brain here has any
+/// learned (or reward-shaped) incentive to actually acquire one before
+/// hunting — `Grasp`/`Manipulate` carry no immediate biological
+/// consequence for `calculate_reward` to reinforce. In practice this
+/// means a population's live-hunted-tier patches become mostly-unusable
+/// "traps" its forage signal still points toward, not the free bonus
+/// energy source `ecology::ForagingConfig::default()`'s own 0.35
+/// measurement assumed (that measurement predates tool-gating). This is
+/// a real, reusable finding (tool-use acquisition is a hard multi-step
+/// exploration problem no brain here currently solves reliably within
+/// a few thousand ticks) worth a future dedicated reward-shaping or
+/// senses extension, not something to quietly paper over — see
+/// `SPEC-discovery-and-chronicle.md`'s own acknowledged "Food/energy
+/// gap" open item.
+///
+/// Re-measured directly (not guessed), re-running `region-node`'s exact
+/// 5-seed, 2,500-tick majority-survival check
+/// (`a_majority_of_founders_survive_past_the_tick_window_that_previously_killed_them_all`)
+/// against the tool-gated tick loop: 0.35 → 0/5 seeds surviving, 0.45 →
+/// 2/5, 0.50 → 3/5 (a bare, fragile margin against that test's own "at
+/// least 3 of 5" bar), 0.55 → 4/5, 0.60 → 5/5. 0.6 is kept for real
+/// margin, not the bare-minimum passing value.
+///
+/// Deliberately a `RegionRuntime`-local override rather than a change
+/// to `ecology::ForagingConfig::default()` itself:
+/// `applications/experiment-runner` constructs `ForagingGrid`s straight
+/// from that shared default in several of its own, separately-
+/// calibrated experiments (e.g. its scarcity/starvation tests expect
+/// food to stay scarce enough to actually starve individuals within a
+/// bounded tick window) and does not go through
+/// `simulation_core::RegionRuntime` at all — raising the shared default
+/// would have silently broken that unrelated calibration for a
+/// consumer this task has no reason to touch.
+fn region_node_foraging_config() -> ForagingConfig {
+    ForagingConfig {
+        placement_probability: 0.6,
+        ..ForagingConfig::default()
+    }
 }
 
 impl RegionRuntime {
-    /// Deterministically generates a region's terrain and an initial
-    /// foraging grid for it, from the world seed and region id.
+    /// Deterministically generates a region's terrain, an initial
+    /// foraging grid, and an initial raw-material grid for it, from the
+    /// world seed and region id.
     pub fn generate(seed: u64, region_id: RegionId) -> Self {
         let map = generate_region(seed, region_id);
-        let food = ForagingGrid::generate(&map, &ForagingConfig::default(), seed);
-        Self { map, food }
+        let food = ForagingGrid::generate(&map, &region_node_foraging_config(), seed);
+        let raw_materials = RawMaterialGrid::generate(&map, &RawMaterialConfig::default(), seed);
+        let fire = FireGrid::new(FireConfig::default());
+        Self {
+            map,
+            food,
+            raw_materials,
+            fire,
+        }
     }
 }
 
@@ -88,6 +434,337 @@ pub struct SimIndividual {
     pub brain: Box<dyn Brain>,
     pub pending: Option<Pending>,
     pub spatial_memory: memory::SpatialMemory,
+    /// What this individual is currently holding, if anything —
+    /// SPEC-discovery-and-chronicle.md's held-object slot (Task D1.2).
+    /// Real `materials::MaterialProperties`, never a `ToolKind` enum
+    /// (per the spec's Code Style: "physical properties only, no
+    /// semantic shortcut"). Deliberately a single `Option`, not a
+    /// `Vec` — the spec and task both use singular "the held slot"
+    /// language, i.e. an individual holds at most one object at a
+    /// time; a second `Grasp` while already holding something simply
+    /// overwrites the slot (see [`apply_grasp_release`]'s doc comment)
+    /// rather than stacking, since there is no inventory concept here.
+    ///
+    /// Deliberately **private**: the only ways code outside this module
+    /// can populate it with a *new* value during a live tick are
+    /// [`apply_grasp_release`] (a fresh `Grasp`) and [`apply_manipulate`]
+    /// (replacing it with the result of combining it with an adjacent
+    /// object), both of which only write it after re-deriving the
+    /// action's legality themselves via `motor::evaluate_action_with`
+    /// — there is no public setter that takes a `MaterialProperties`
+    /// value directly, so there is no backdoor "just set the slot"
+    /// path for this crate's own callers (`region-node`,
+    /// `experiment-runner`) to accidentally take. [`SimIndividual::new`]
+    /// and checkpoint restore (`applications/region-node`'s
+    /// `record_to_individual`) may still construct an individual with
+    /// a non-`None` starting value — that's reconstructing previously
+    /// legitimate state (it was set via a real `Grasp` before the
+    /// checkpoint was written), not a live-tick mutation, the same way
+    /// `biology`/`traits`/`brain` are restored wholesale rather than
+    /// re-derived through their own gated mutators.
+    held_object: Option<materials::MaterialProperties>,
+    /// Bounded log of this individual's real `Strike`/
+    /// `PhysicalInteraction` consequences (`social::InteractionHistory`
+    /// — already real and tested in `crates/social`, just never fed by
+    /// a live tick loop before this). Mutated *only* by
+    /// [`apply_tick_social_interactions`], the single gated point where
+    /// a real `social::inflict_injury`/`social::transfer_resources` call
+    /// actually lands — same "private field, single gated mutation
+    /// point" discipline `held_object` already uses.
+    ///
+    /// **Not persisted across a checkpoint restart** — same accepted-
+    /// limitation category `pending` already has (see
+    /// `applications/region-node`'s `record_to_individual`, which always
+    /// passes `None` for `pending` on restore): [`SimIndividual::new`]
+    /// always receives this as an explicit, caller-supplied starting
+    /// value, but every real call site in this codebase today
+    /// (`generate_population`, `applications/region-node`'s founder/
+    /// newborn/checkpoint-restore construction) passes a fresh, empty
+    /// history, never a restored one. A population's interaction history
+    /// therefore resets to empty on every restart — narrower, not
+    /// incorrect (a past interaction that already happened did happen;
+    /// this binary just no longer remembers it after a restart), the
+    /// same honest tradeoff `RegionPopulation::pregnancies`/
+    /// `death_ticks`/`event_log` already accept for the same reason.
+    interaction_history: InteractionHistory,
+    /// The `motor::ActionKind` this individual chose on its most
+    /// recently completed [`advance_individual_one_tick`] call, or
+    /// `None` if it was already dead when that tick started (and is
+    /// therefore reset to `None`, not left stale from an earlier tick —
+    /// see that function's dead-individual early return).
+    ///
+    /// Exists *only* so [`apply_tick_social_interactions`] — which must
+    /// run as a separate pass over the whole population, since
+    /// `advance_individual_one_tick` structurally only ever sees one
+    /// individual plus shared terrain/foraging state, never another
+    /// individual (see that function's own doc comment) — can learn
+    /// what each individual chose this tick without this crate needing
+    /// to thread the action through `TickOutcome` and back out again.
+    /// Always recomputed fresh every tick; never part of
+    /// [`SimIndividual::new`]'s parameters (there is no sensible
+    /// "restored" value — a newly-constructed individual hasn't chosen
+    /// an action yet) and never persisted.
+    last_action: Option<ActionKind>,
+    /// This tick's real `biology::calculate_reward` result for this
+    /// individual's own `BiologicalDelta`, computed inside
+    /// [`advance_individual_one_tick`] — `0.0` if this individual was
+    /// already dead when this tick started (never computed at all, see
+    /// that function's dead-individual early return; a corpse has no
+    /// real reward to report, and `0.0` is the same honest "no real
+    /// change occurred" value `calculate_reward` itself returns for a
+    /// dead individual — see `crates/communication`'s own
+    /// `a_dead_individual_produces_no_reward_change...` test).
+    ///
+    /// Exists *only* so [`apply_tick_communication`] — which, like
+    /// [`apply_tick_social_interactions`], must run as its own
+    /// population-wide pass after every individual's own tick has
+    /// already completed — can look up "what real outcome did this
+    /// listener experience this tick" without this crate needing to
+    /// thread reward through `TickOutcome` and back out again. Same
+    /// "always recomputed fresh, never part of `new`'s parameters, never
+    /// persisted" discipline as `last_action`.
+    last_reward: f32,
+    /// This individual's own real, learned signal/outcome associations
+    /// (`memory::AssociativeMemory` — SPEC-communication-social.md
+    /// §26.3, already real and tested in `crates/communication`/
+    /// `crates/memory`, just never fed by a live tick loop before this).
+    /// Mutated *only* by [`apply_tick_communication`], the single gated
+    /// point where a real `communication::observe_signal_outcome` call
+    /// actually lands — same "private field, single gated mutation
+    /// point" discipline `held_object`/`interaction_history` already
+    /// use.
+    ///
+    /// Unlike `interaction_history`, this field IS meant to be persisted
+    /// across a checkpoint restart (`applications/region-node`'s own
+    /// design decision — see that binary's `individual_to_record`/
+    /// `record_to_individual` doc comments): learned associative memory
+    /// is genuinely-earned long-term state, not a rolling log of past
+    /// events, so `persistence::IndividualRecord::associative_memory`
+    /// (which has existed in the checkpoint format since before this
+    /// task) is now actually round-tripped through this field instead of
+    /// always being a fresh, empty placeholder.
+    associative_memory: memory::AssociativeMemory,
+}
+
+impl SimIndividual {
+    /// Constructs a `SimIndividual` with an explicit starting
+    /// `held_object` — `None` for every fresh founder/newborn (nothing
+    /// has been grasped yet), or a restored value when reconstructing
+    /// one from a checkpoint's `IndividualRecord`. See `held_object`'s
+    /// field doc for why this is the only non-gated way to set it.
+    /// `interaction_history` follows the same shape but, unlike
+    /// `held_object`, is never actually restored from a checkpoint
+    /// today — see that field's own doc comment for why every real
+    /// call site still passes a fresh, empty history. `associative_memory`
+    /// follows the `held_object` shape instead: a real call site may
+    /// (and, in `applications/region-node`'s checkpoint-restore path,
+    /// does) pass a previously-learned value rather than always a fresh
+    /// one — see that field's own doc comment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: IndividualId,
+        region: RegionId,
+        position: LocalPosition,
+        traits: biology::Traits,
+        biology: BiologicalState,
+        brain: Box<dyn Brain>,
+        pending: Option<Pending>,
+        spatial_memory: memory::SpatialMemory,
+        held_object: Option<materials::MaterialProperties>,
+        interaction_history: InteractionHistory,
+        associative_memory: memory::AssociativeMemory,
+    ) -> Self {
+        Self {
+            id,
+            region,
+            position,
+            traits,
+            biology,
+            brain,
+            pending,
+            spatial_memory,
+            held_object,
+            interaction_history,
+            last_action: None,
+            last_reward: 0.0,
+            associative_memory,
+        }
+    }
+
+    /// What this individual is currently holding, if anything. Read
+    /// access is unrestricted — only *writing a new value* during a
+    /// live tick is gated (see `held_object`'s field doc).
+    pub fn held_object(&self) -> Option<materials::MaterialProperties> {
+        self.held_object
+    }
+
+    /// This individual's real, bounded log of past `Strike`/
+    /// `PhysicalInteraction` consequences. Read access is unrestricted,
+    /// same as `held_object` — only [`apply_tick_social_interactions`]
+    /// may append a new record (see `interaction_history`'s field doc).
+    pub fn interaction_history(&self) -> &InteractionHistory {
+        &self.interaction_history
+    }
+
+    /// This individual's real, learned signal/outcome associations.
+    /// Read access is unrestricted, same as `held_object`/
+    /// `interaction_history` — only [`apply_tick_communication`] may
+    /// record a new observation (see `associative_memory`'s field doc).
+    pub fn associative_memory(&self) -> &memory::AssociativeMemory {
+        &self.associative_memory
+    }
+
+    /// Applies `Grasp`/`Release`'s mechanical consequence to this
+    /// individual's held-object slot. This is the *only* function
+    /// anywhere that may populate `held_object` with a freshly-grasped
+    /// value during a live tick (see the field's doc comment) — it
+    /// enforces that by re-deriving the action's legality itself via
+    /// `motor::evaluate_action_with` before touching the slot, rather
+    /// than trusting a caller's claim that a `Grasp`/`Release` action
+    /// was already evaluated elsewhere. If `intent` isn't legal (e.g.
+    /// this individual is dead), the slot is left completely untouched
+    /// and the error is returned, exactly like every other motor
+    /// action's failure mode.
+    ///
+    /// `available` stands in for "a raw-material object with these
+    /// properties was adjacent and graspable." There is deliberately
+    /// no real environmental raw-material-placement system this
+    /// function can query yet — `ecology::ForagingGrid` only knows
+    /// about food, not loose material objects, and building that
+    /// placement system is its own, separate, not-yet-built follow-up
+    /// task (SPEC-discovery-and-chronicle.md's Task D1.1's "raw
+    /// materials" half / Open Question). This function's signature is
+    /// written so that once that system exists, a caller supplies its
+    /// real lookup result as `available` instead of a test fixture
+    /// value — nothing about this gate needs to change. `Grasp` with
+    /// `available == None` (nothing was actually there to grasp) is
+    /// still a *legal* action — it just has no effect on the slot,
+    /// which already holds whatever it held before.
+    ///
+    /// `Release` always clears the slot to `None` when legal,
+    /// regardless of `available` — "back to the environment" is this
+    /// task's documented scope boundary too: there is nowhere real to
+    /// place a released object back into yet (same missing placement
+    /// system), so the object is simply dropped rather than tracked
+    /// anywhere, which is honest about what's actually implemented
+    /// rather than faking a destination for it.
+    pub fn apply_grasp_release(
+        &mut self,
+        intent: ActionIntent,
+        region: &RegionMap,
+        config: &MotorConfig,
+        available: Option<materials::MaterialProperties>,
+    ) -> Result<LocalPosition, ActionError> {
+        let resulting_position = evaluate_action_with(
+            intent,
+            self.biology.is_alive(),
+            self.position,
+            region,
+            config,
+        )?;
+        match intent.kind {
+            ActionKind::Grasp => {
+                if let Some(props) = available {
+                    self.held_object = Some(props);
+                }
+            }
+            ActionKind::Release => {
+                self.held_object = None;
+            }
+            _ => {}
+        }
+        Ok(resulting_position)
+    }
+
+    /// Applies `Manipulate`'s real mechanical consequence —
+    /// `motor::ActionKind::Manipulate`'s doc comment anticipates this
+    /// exact wiring: "a tick loop with access to
+    /// `materials::interactions` decides the actual physical
+    /// consequence." This is purely that wiring, not new physics: on
+    /// success, with both a held object and an `adjacent` one present,
+    /// it calls `materials::interactions::combine` — the already-
+    /// tested, already-correct function — and does nothing else to its
+    /// output (Task D1.3's regression-proof requirement: the result
+    /// must be bit-for-bit what `combine` already produces in
+    /// isolation).
+    ///
+    /// Design decision — what a successful combine does to the held
+    /// slot: `held_object` becomes the combined result, and the
+    /// `adjacent` object is consumed conceptually (it does not appear
+    /// anywhere afterward). This is the physically sensible choice
+    /// given what this codebase actually has: there is still no real
+    /// environmental "loose adjacent object" system (same honest scope
+    /// line `apply_grasp_release`'s `Release` already draws for "back
+    /// to the environment") for a *second* output slot to live in, and
+    /// an individual only has one hand's worth of held-object state to
+    /// begin with (see `held_object`'s field doc: singular, not a
+    /// `Vec`). Producing one combined object that replaces what was
+    /// held is also the real-world intuition `combine`'s own doc
+    /// comment already encodes (attaching a sharp edge to a shaft
+    /// yields one spear, not a spear plus a leftover edge) — so this
+    /// function doesn't invent a new rule, it just stops short of
+    /// pretending a second output has anywhere to go.
+    ///
+    /// `adjacent` stands in for "a raw-material (or previously
+    /// combined) object was adjacent and reachable," exactly the same
+    /// honest stand-in role `apply_grasp_release`'s `available`
+    /// parameter plays for "something graspable was adjacent" — see
+    /// that method's doc comment for why there is no real
+    /// environmental lookup yet. `Manipulate` is still legal with
+    /// nothing held, nothing adjacent, or both: it simply has no
+    /// physical effect in those cases
+    /// ([`ManipulateOutcome::NoCombination`]), the same "legal no-op"
+    /// shape `Grasp` already has for "nothing there to grasp."
+    ///
+    /// `separate` is deliberately not wired here: unlike `combine`,
+    /// which combines exactly the two objects this function already
+    /// has in hand (held + adjacent), `separate` takes one object plus
+    /// a fraction with no natural source yet (no action payload, no
+    /// adjacency parameter it corresponds to) — it isn't the "cheap and
+    /// symmetric" case, so it's left as a named follow-up rather than
+    /// bolting on a fraction parameter nothing in the tick loop can
+    /// supply honestly yet.
+    pub fn apply_manipulate(
+        &mut self,
+        intent: ActionIntent,
+        region: &RegionMap,
+        config: &MotorConfig,
+        adjacent: Option<materials::MaterialProperties>,
+    ) -> Result<ManipulateOutcome, ActionError> {
+        evaluate_action_with(
+            intent,
+            self.biology.is_alive(),
+            self.position,
+            region,
+            config,
+        )?;
+        if !matches!(intent.kind, ActionKind::Manipulate) {
+            return Ok(ManipulateOutcome::NoCombination);
+        }
+        match (self.held_object, adjacent) {
+            (Some(held), Some(adjacent)) => {
+                let combined = materials::interactions::combine(held, adjacent);
+                self.held_object = Some(combined);
+                Ok(ManipulateOutcome::Combined(combined))
+            }
+            _ => Ok(ManipulateOutcome::NoCombination),
+        }
+    }
+}
+
+/// What a `Manipulate` action actually did, once evaluated through
+/// [`SimIndividual::apply_manipulate`] — the real, observable state
+/// change a later chronicle task (`SPEC-discovery-and-chronicle.md`'s
+/// D2.2, detecting `CraftedObject` events) reads, per Task D1.3's
+/// acceptance criteria. `NoCombination` covers every legal case with
+/// nothing to combine (nothing held, nothing adjacent, or an action
+/// other than `Manipulate`); `Combined` carries the exact value
+/// `materials::interactions::combine` produced, which is also the new
+/// value of `held_object`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ManipulateOutcome {
+    NoCombination,
+    Combined(materials::MaterialProperties),
 }
 
 /// The first passable tile in a region, used as every founder's
@@ -160,11 +837,117 @@ pub fn sense(
     )
 }
 
-/// Applies one tick's passive drift, `Ingest` consequences (if the
-/// action was `Ingest` and a real food patch is at `position`),
-/// starvation/exhaustion, and ageing. Returns the amount of food
-/// actually consumed (0.0 if none), so the caller can decide whether
-/// this location is now worth remembering.
+/// How much food one `Ingest` attempt requests from a patch (`food.
+/// consume_at_with_kind(.., INGEST_ATTEMPT_AMOUNT)`). Named (not an
+/// inline literal) because [`IngestOutcome::drove_to_exactly_zero`]'s
+/// derivation needs to compare the amount actually consumed against
+/// exactly this requested amount — see that field's doc comment.
+const INGEST_ATTEMPT_AMOUNT: f32 = 0.3;
+
+/// What one call to [`apply_tick_biology`] actually did to `food` and
+/// `biology` this tick — SPEC-discovery-and-chronicle.md's gap-closing
+/// task (D1-D3 wired the mechanics and chronicle's detection functions,
+/// but nothing yet fed real per-tick facts between them): `chronicle::
+/// IndividualSnapshot`/`chronicle::HarvestVisit` need exactly these
+/// facts, and `f32`-only (the previous return type) couldn't carry any
+/// of them. Every field is a plain fact this function itself already
+/// computes while applying the tick — nothing is re-derived by a
+/// caller from richer state it shouldn't need to see.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct IngestOutcome {
+    /// Amount of food actually consumed this tick (`0.0` if none —
+    /// dead, no `Ingest`, no patch here, or a hard-failed tool-gated
+    /// hunt attempt).
+    pub consumed: f32,
+    /// The `ResourceKind` actually consumed, if `consumed > 0.0`.
+    /// Deliberately `None` (not "whatever kind was peeked") when
+    /// nothing was actually consumed — mirrors the existing `kind.
+    /// filter(|_| consumed > 0.0)` idiom this function already used
+    /// before this struct existed, so "a kind was here" and "a kind
+    /// was eaten" stay distinguishable.
+    pub kind: Option<ResourceKind>,
+    /// This attempt was a successful `Ingest` of a *live* hunted
+    /// `ResourceKind` (`AnimalBiomass`/`Fish`,
+    /// `requires_tool_to_acquire() == true`) — which, by construction
+    /// of the hard-fail precondition below, only ever happens while
+    /// holding a qualifying tool. `false` on a hard-failed attempt
+    /// (`consumed == 0.0`) and on any non-live-hunted kind (gathered,
+    /// or `Carrion` — scavenging is reported separately, see
+    /// [`scavenged_carrion`](Self::scavenged_carrion)), even though
+    /// `Carrion` is also hunted-tier.
+    pub tool_assisted_hunt_succeeded: bool,
+    /// This attempt successfully `Ingest`-ed `ResourceKind::Carrion` —
+    /// never requires a tool, so this can be `true` with or without one
+    /// held.
+    pub scavenged_carrion: bool,
+    /// Whether this visit's real consumption left the patch at exactly
+    /// `0.0` — derived from `ResourcePool::consume`'s own documented
+    /// semantics (requesting more than remaining stock caps the actual
+    /// amount removed at exactly what was left): `consumed > 0.0 &&
+    /// consumed < INGEST_ATTEMPT_AMOUNT` means the request was capped,
+    /// i.e. the patch had less than `INGEST_ATTEMPT_AMOUNT` left and is
+    /// now at exactly `0.0`. (The one theoretical edge case this can't
+    /// distinguish — a patch whose remaining stock happens to equal
+    /// `INGEST_ATTEMPT_AMOUNT` exactly, which would also reach `0.0`
+    /// but report `consumed == INGEST_ATTEMPT_AMOUNT` — is a
+    /// zero-probability floating-point coincidence against this
+    /// project's continuously-randomized patch quantities, not a
+    /// reachable real case.) Always `false` when `consumed == 0.0`.
+    pub drove_to_exactly_zero: bool,
+}
+
+/// Applies one tick's passive drift (hunger/energy *and*, per
+/// `SPEC-thermal-and-shelter.md` Task T1.3, body temperature toward
+/// `ambient_temperature`), `Ingest` consequences (if the action was
+/// `Ingest` and a real food patch is at `position`),
+/// starvation/exhaustion and hypothermia/hyperthermia consequences, and
+/// ageing. Returns an [`IngestOutcome`] capturing the real facts a
+/// chronicle-detection caller needs (amount consumed, which kind,
+/// whether it was a tool-assisted hunt or a carrion scavenge, whether
+/// this visit emptied the patch) — see that struct's doc comment.
+///
+/// `ambient_temperature`/`thermal_buffer_coefficient` are the caller's
+/// real per-tile lookup — `geography::Tile.temperature` at the
+/// individual's current position and
+/// `geography::TerrainType::thermal_buffer_coefficient()` for that same
+/// tile's terrain — this function has no `RegionMap` access of its own,
+/// same "caller supplies the real environmental lookup" shape `food`
+/// already has.
+///
+/// `held_object`, if any, is the individual's current
+/// `SimIndividual::held_object()` — SPEC-discovery-and-chronicle.md
+/// Success Criterion 2's tool-gated `Ingest`. A live hunted
+/// `ResourceKind` (`ResourceKind::requires_tool_to_acquire() == true`,
+/// i.e. `AnimalBiomass`/`Fish`) is only actually consumed from `food`
+/// when `held_object` is `Some` and [`qualifies_for_hunting`] it;
+/// otherwise this is a **hard failure**, not a penalty — the patch is
+/// peeked (via `consume_at_with_kind`'s own non-mutating `amount ==
+/// 0.0` idiom, already used elsewhere in this crate's tests) to learn
+/// what kind is there without ever touching its quantity, and if the
+/// precondition isn't met, `food.consume_at_with_kind` is simply never
+/// called with a real amount — so zero food and zero energy fall out
+/// naturally from "nothing was actually consumed," the same shape as
+/// "no patch was here at all," rather than a dedicated new
+/// `ActionError` variant. This deliberately does **not** go through
+/// `motor::ActionError`/`evaluate_action_with`: `motor` explicitly
+/// disclaims owning "is there something to [...] ingest" legality (see
+/// that crate's `evaluate_action_with` doc comment) because it has no
+/// access to ecology/inventory state — the tool precondition is
+/// exactly that kind of deeper, world-state-dependent legality, so it
+/// belongs here, next to the food-patch lookup it depends on, not in
+/// `motor`.
+///
+/// `ResourceKind::Carrion` (`is_hunted() == true` but
+/// `requires_tool_to_acquire() == false`) never hits the precondition
+/// above — scavenging never requires a tool — but every hunted-tier
+/// kind that *is* actually consumed (including `Carrion`) still pays
+/// [`BASE_HUNTED_INGEST_EFFORT_COST`], scaled down continuously by
+/// `held_object`'s sharpness via `materials::apply_effort_multiplier`
+/// (`sharpness == 0.0`/no held object pays the full, undiscounted
+/// cost) — see that constant's doc comment for why this, rather than
+/// directly discounting `energy_restored_per_unit_food`, is the chosen
+/// mechanism.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_tick_biology(
     biology: &mut BiologicalState,
     lifespan_ticks: f32,
@@ -172,36 +955,595 @@ pub fn apply_tick_biology(
     position: LocalPosition,
     food: &mut ForagingGrid,
     metabolic_config: &MetabolicConfig,
-) -> f32 {
+    held_object: Option<materials::MaterialProperties>,
+    ambient_temperature: f32,
+    thermal_buffer_coefficient: f32,
+) -> IngestOutcome {
     if !biology.is_alive() {
-        return 0.0;
+        return IngestOutcome::default();
     }
     let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
     let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
-    let mut consumed = 0.0;
+    // Thermal drift (Task T1.3): body temperature moves toward the real
+    // per-tile `ambient_temperature` this tick, at a rate `thermal_
+    // buffer_coefficient` modulates — lower coefficient (more buffered
+    // terrain, e.g. Forest) means a smaller step toward ambient than
+    // higher coefficient (more exposed terrain, e.g. Ice) produces for
+    // the same gap, same "drift/drain, then consequence-check" shape
+    // the passive hunger/energy drift above and `apply_metabolic_
+    // consequences` below already have.
+    let thermal_step =
+        (ambient_temperature - biology.temperature()) * THERMAL_DRIFT_BASE_RATE * thermal_buffer_coefficient;
+    let _ = biology.adjust_temperature(thermal_step);
+    let mut outcome = IngestOutcome::default();
     if matches!(action.kind, ActionKind::Ingest) {
-        let (amount, kind) = food.consume_at_with_kind(position.x, position.y, 0.3);
-        consumed = amount;
-        if let Some(kind) = kind.filter(|_| consumed > 0.0) {
-            let _ = biology.adjust_hunger(-consumed);
-            let _ = biology.adjust_energy(consumed * energy_restored_per_unit_food(kind));
+        // Non-mutating peek: `consume(0.0)` never changes a pool's
+        // quantity (see `ResourcePool::consume`), so this only learns
+        // what kind (if any) is here without yet committing to consume
+        // it — required so a disqualified attempt at a live hunted
+        // kind leaves the patch completely untouched, not partially
+        // consumed-then-undone.
+        let (_, peeked_kind) = food.consume_at_with_kind(position.x, position.y, 0.0);
+        let may_ingest = match peeked_kind {
+            Some(kind) if kind.requires_tool_to_acquire() => held_object
+                .map(|props| qualifies_for_hunting(&props))
+                .unwrap_or(false),
+            _ => true,
+        };
+        if may_ingest {
+            let (amount, kind) =
+                food.consume_at_with_kind(position.x, position.y, INGEST_ATTEMPT_AMOUNT);
+            outcome.consumed = amount;
+            if let Some(kind) = kind.filter(|_| outcome.consumed > 0.0) {
+                outcome.kind = Some(kind);
+                outcome.tool_assisted_hunt_succeeded = kind.requires_tool_to_acquire();
+                outcome.scavenged_carrion = kind == ResourceKind::Carrion;
+                outcome.drove_to_exactly_zero = outcome.consumed < INGEST_ATTEMPT_AMOUNT;
+                let _ = biology.adjust_hunger(-outcome.consumed);
+                let mut energy_delta = outcome.consumed * energy_restored_per_unit_food(kind);
+                if kind.is_hunted() {
+                    let sharpness = held_object.map(|props| props.sharpness).unwrap_or(0.0);
+                    energy_delta -= materials::apply_effort_multiplier(
+                        BASE_HUNTED_INGEST_EFFORT_COST,
+                        sharpness,
+                        &materials::ProcessingEffortConfig::default(),
+                    );
+                }
+                let _ = biology.adjust_energy(energy_delta);
+            }
         }
     }
     apply_metabolic_consequences(biology, metabolic_config);
+    // T1.1's placeholder config — real calibration is explicitly out of
+    // this task's scope (see `ThermalConfig::default`'s doc comment).
+    apply_thermal_consequences(biology, &ThermalConfig::default());
     if biology.is_alive() {
         let _ = biology.advance_age(1.0, lifespan_ticks);
     }
-    consumed
+    outcome
+}
+
+/// Applies `Grasp`/`Release`/`Manipulate`'s real environmental
+/// consequence against the individual's actual region state — the
+/// wiring [`SimIndividual::apply_grasp_release`]/[`apply_manipulate`]
+/// 's doc comments say was the missing half (SPEC-discovery-and-
+/// chronicle.md Task D1.1's "raw materials" placement, now real via
+/// `RegionRuntime::raw_materials`). Any other action is left untouched
+/// (`_ => {}`), same dispatch shape `apply_tick_biology` already uses
+/// for `Ingest`.
+///
+/// **`Manipulate`'s `adjacent` source** (the task's one open design
+/// question): `RawMaterialGrid::generate` places at most one object per
+/// tile, and an individual can only `Manipulate` while standing on a
+/// tile — so "an object was adjacent and reachable" and "an object is
+/// at the individual's own tile" collapse to the same real lookup
+/// `Grasp` already uses (`raw_materials.take_at(individual's position)`
+/// ). This is the simpler, honest answer the task asks for: no second
+/// adjacency/radius concept is invented just to give `Manipulate` a
+/// different-looking source than `Grasp` has, since this codebase has
+/// no tile-radius-based adjacency model for anything yet.
+///
+/// **Lost-and-found discipline:** `Grasp`/`Manipulate` both briefly
+/// remove a candidate object from the grid via `take_at` before
+/// re-deriving the action's real legality/effect through
+/// [`SimIndividual::apply_grasp_release`]/[`apply_manipulate`]. If the
+/// gated method reports the action didn't actually consume it (e.g.
+/// `Grasp`'s evaluation failed, or `Manipulate` found nothing held to
+/// combine with), the object is written straight back via `place_at`
+/// rather than silently vanishing from the world. `Release` writes the
+/// previously-held object back into the environment at the
+/// individual's current position when the release is legal — "released
+/// objects shouldn't just vanish" (Task's explicit requirement) — there
+/// is nowhere else physically sensible for it to go than the tile the
+/// individual is standing on when it lets go.
+/// Returns `(crafted_object, fire_ignited)`: whether `Manipulate`
+/// actually combined a held object with an adjacent one this tick
+/// (`ManipulateOutcome::Combined`) — the real trigger for
+/// `chronicle::Event::CraftedObject`, per
+/// `SPEC-discovery-and-chronicle.md`'s gap-closing task — and whether
+/// it separately ignited a real `ecology::FireGrid` entry (Task T2.3 —
+/// see [`try_ignite_fire`]). Both are `(false, false)` for every other
+/// action/outcome, including a legal but no-op `Manipulate` and
+/// `Grasp`/`Release`, which have no "crafted"/"ignited" consequence of
+/// their own. The two are independent: a single `Manipulate` can
+/// combine materials, ignite a fire, both, or neither, depending on
+/// what's actually held/adjacent/underfoot that tick.
+fn apply_tick_discovery(
+    individual: &mut SimIndividual,
+    regions: &mut HashMap<RegionId, RegionRuntime>,
+    action: ActionIntent,
+) -> (bool, bool) {
+    match action.kind {
+        ActionKind::Grasp => {
+            let region = region_runtime_mut(regions, individual.region);
+            let available = region
+                .raw_materials
+                .take_at(individual.position.x, individual.position.y);
+            let grasped = individual.apply_grasp_release(
+                action,
+                &region.map,
+                &MotorConfig::default(),
+                available,
+            );
+            if grasped.is_err() {
+                if let Some(props) = available {
+                    region
+                        .raw_materials
+                        .place_at(individual.position.x, individual.position.y, props);
+                }
+            }
+            (false, false)
+        }
+        ActionKind::Release => {
+            let previously_held = individual.held_object();
+            let region = region_runtime_mut(regions, individual.region);
+            let released =
+                individual.apply_grasp_release(action, &region.map, &MotorConfig::default(), None);
+            if released.is_ok() {
+                if let Some(props) = previously_held {
+                    region
+                        .raw_materials
+                        .place_at(individual.position.x, individual.position.y, props);
+                }
+            }
+            (false, false)
+        }
+        ActionKind::Manipulate => {
+            let region = region_runtime_mut(regions, individual.region);
+            let adjacent = region
+                .raw_materials
+                .take_at(individual.position.x, individual.position.y);
+            let outcome =
+                individual.apply_manipulate(action, &region.map, &MotorConfig::default(), adjacent);
+            let combined = matches!(outcome, Ok(ManipulateOutcome::Combined(_)));
+            if !combined {
+                if let Some(props) = adjacent {
+                    region
+                        .raw_materials
+                        .place_at(individual.position.x, individual.position.y, props);
+                }
+            }
+            let fire_ignited = try_ignite_fire(individual, region);
+            (combined, fire_ignited)
+        }
+        _ => (false, false),
+    }
+}
+
+/// SPEC-thermal-and-shelter.md Task T2.3's real `Manipulate` consequence
+/// for fire — see [`qualifies_for_fire_starting`]'s doc comment for the
+/// full ignition-trigger design decision. A legal `Manipulate` whose
+/// individual currently holds a real object [`qualifies_for_fire_starting`]
+/// AND is standing on a real, consumable `ecology::ResourceKind::Wood`
+/// patch ignites a new `ecology::FireGrid` entry at the individual's
+/// position, consuming up to [`WOOD_FUEL_PER_IGNITION`] real Wood as the
+/// fire's starting fuel.
+///
+/// Checks for an already-lit fire at this exact tile *before* touching
+/// the Wood patch (`FireGrid::remaining_fuel_at`, non-mutating) rather
+/// than consuming Wood first and discovering `FireGrid::ignite_at`
+/// refused it — `ForagingGrid` has no "give a consumed quantity back"
+/// API the way `RawMaterialGrid::place_at` does for a discrete object
+/// (a `ResourcePool`'s quantity isn't a discrete, returnable thing), so
+/// avoiding the wasted consumption in the first place is the only
+/// honest option here, not an optimization.
+///
+/// No real Wood at this tile (peeked non-mutating via
+/// `consume_at_with_kind(.., 0.0)`, the same idiom `apply_tick_biology`'s
+/// `Ingest` peek already uses — including the case where a patch exists
+/// but has already been foraged down to exactly `0.0`, which still
+/// reports `Some(Wood)` from the peek but consumes nothing real when
+/// actually attempted) is a legal no-op, same shape every other
+/// under-qualified/nothing-there action in this crate already has.
+fn try_ignite_fire(individual: &SimIndividual, region: &mut RegionRuntime) -> bool {
+    let Some(held) = individual.held_object() else {
+        return false;
+    };
+    if !qualifies_for_fire_starting(&held) {
+        return false;
+    }
+    let (x, y) = (individual.position.x, individual.position.y);
+    if region.fire.remaining_fuel_at(x, y).is_some() {
+        return false;
+    }
+    let (_, peeked_kind) = region.food.consume_at_with_kind(x, y, 0.0);
+    if peeked_kind != Some(ResourceKind::Wood) {
+        return false;
+    }
+    let fuel = region.food.consume_at(x, y, WOOD_FUEL_PER_IGNITION);
+    if fuel <= 0.0 {
+        return false;
+    }
+    region.fire.ignite_at(x, y, fuel)
+}
+
+/// The exact tile [`Direction::delta`] points to from `position`, or
+/// `None` if that tile would fall outside the region's bounds. Used by
+/// [`apply_tick_social_interactions`] to find `Strike`'s real target
+/// tile.
+///
+/// Deliberately duplicates `motor::evaluate_action_with`'s own `Move`
+/// bounds check rather than reusing it: that function also checks
+/// terrain passability (`MotorConfig::impassable_terrain`), which is
+/// the wrong question here — whether a *tile* is impassable terrain has
+/// nothing to do with whether a *living individual* could physically be
+/// standing on it (an individual's own current position is never
+/// re-validated against passability either, once it's there), so this
+/// stays a narrower, honest "is this tile on the map at all" check.
+fn adjacent_tile(position: LocalPosition, direction: Direction) -> Option<LocalPosition> {
+    let (dx, dy) = direction.delta();
+    let new_x = position.x as i64 + dx;
+    let new_y = position.y as i64 + dy;
+    if new_x < 0 || new_y < 0 || new_x >= REGION_SIZE as i64 || new_y >= REGION_SIZE as i64 {
+        return None;
+    }
+    Some(LocalPosition {
+        x: new_x as u32,
+        y: new_y as u32,
+    })
+}
+
+/// Whether `a`/`b` are "adjacent" for `PhysicalInteraction`'s
+/// proximity-contact precondition — same tile, or any of the 8
+/// surrounding tiles (Chebyshev distance `<= 1`). Deliberately broader
+/// and direction-agnostic, unlike `Strike`'s adjacency (the exact tile
+/// [`adjacent_tile`] computes from a `Direction`):
+/// `motor::ActionKind::PhysicalInteraction` carries no direction at all
+/// (its own doc comment: "only asserts 'I am in contact'"), and this
+/// codebase has no existing tile-radius adjacency model to reuse
+/// (`SimIndividual::apply_manipulate`'s own doc comment makes the same
+/// observation). Same-tile (distance `0`) counts as adjacent too —
+/// `motor` has no collision prevention (see
+/// `motor::evaluate_action_with`), so two individuals ending up
+/// co-located is a real, common case, not a degenerate one to exclude.
+fn are_adjacent(a: LocalPosition, b: LocalPosition) -> bool {
+    let dx = (a.x as i64 - b.x as i64).abs();
+    let dy = (a.y as i64 - b.y as i64).abs();
+    dx <= 1 && dy <= 1
+}
+
+/// Safe, disjoint mutable borrows of `slice[i]` and `slice[j]`
+/// (`i != j`) — the standard split-at-mut idiom, needed because
+/// `Strike`/`PhysicalInteraction`'s real consequence mutates two
+/// different individuals in the same `Vec` at once (biology on one or
+/// both sides, `interaction_history` on both), which a single `&mut
+/// individuals[i]` can't express. Every call site below only ever
+/// passes a `j` already known to differ from `i` by construction.
+fn two_mut<T>(slice: &mut [T], i: usize, j: usize) -> (&mut T, &mut T) {
+    assert_ne!(i, j, "two_mut requires two distinct indices");
+    if i < j {
+        let (left, right) = slice.split_at_mut(j);
+        (&mut left[i], &mut right[0])
+    } else {
+        let (left, right) = slice.split_at_mut(i);
+        (&mut right[0], &mut left[j])
+    }
+}
+
+/// Resolves this tick's real `Strike`/`PhysicalInteraction` world-side
+/// consequences across every individual in `individuals` — the real
+/// gap this task closes: `social::inflict_injury`/`social::
+/// transfer_resources` were real and tested (`crates/social`), and both
+/// actions were already selectable by a live brain
+/// (`brain_api::ALL_ACTIONS`), but nothing in any live tick loop ever
+/// called either function, so choosing `Strike`/`PhysicalInteraction`
+/// was legal but had zero world-side effect.
+///
+/// **Why this is a separate pass, not part of
+/// [`advance_individual_one_tick`]:** that function's own doc comment
+/// is explicit that it only ever has one individual's state plus
+/// shared terrain/foraging/raw-material state in scope — it
+/// structurally cannot see *another* individual, which both `Strike`
+/// and `PhysicalInteraction` require. This function must therefore run
+/// as its own pass over the whole population, **after** every
+/// individual's own `advance_individual_one_tick` call for `tick` has
+/// already completed (it reads each individual's final, post-movement
+/// `position` and the action it chose this tick via
+/// `SimIndividual::last_action`, which `advance_individual_one_tick`
+/// sets before it moves/applies consequences).
+///
+/// Both liveness checks (striker/target, or both `PhysicalInteraction`
+/// participants) are read *after* this tick's own biological
+/// consequences already ran — a documented simplification: an
+/// individual whose action this tick was `Strike`/`PhysicalInteraction`
+/// but who then died this same tick from an unrelated cause (starvation,
+/// old age) is treated as never having acted, rather than resolving a
+/// simultaneity question (did the strike land before or after the fatal
+/// hunger tick?) this codebase has no ordering model to answer honestly.
+///
+/// **`Strike` → injury:** a living striker whose `last_action` was
+/// `Strike(direction)`, with a living target standing on the exact
+/// adjacent tile `direction` points to ([`adjacent_tile`]; off the edge
+/// of the map is simply "no target," not a panic), inflicts
+/// [`strike_injury_amount`] real health damage via `social::
+/// inflict_injury`. No target on that tile is a legal no-op, same shape
+/// `Grasp` already has for "nothing there to grasp." If more than one
+/// living individual occupies that exact tile (motor has no collision
+/// prevention), the lowest-indexed one in `individuals` is the target,
+/// deterministically — an arbitrary but consistent tie-break, not an
+/// unspecified "first found."
+///
+/// **Mutual `PhysicalInteraction` → resource transfer:** a pair of
+/// living individuals, both [`are_adjacent`] and both choosing
+/// `PhysicalInteraction` this tick, triggers exactly one `social::
+/// transfer_resources` call between them (giver/amount rule: see
+/// [`PHYSICAL_INTERACTION_TRANSFER_FRACTION`]'s doc comment). Each pair
+/// is resolved at most once per tick (`i < j` iteration, not twice from
+/// each side).
+///
+/// Every real injury or transfer records a real `social::
+/// InteractionRecord` into **both** participants'
+/// `SimIndividual::interaction_history` — Success Criterion 4's "produce
+/// measurable social interaction history," now actually fed real data
+/// instead of existing with zero live callers.
+pub fn apply_tick_social_interactions(individuals: &mut [SimIndividual], tick: u64) {
+    let len = individuals.len();
+
+    // --- Strike -> injury ---
+    for i in 0..len {
+        if !individuals[i].biology.is_alive() {
+            continue;
+        }
+        let Some(ActionKind::Strike(direction)) = individuals[i].last_action else {
+            continue;
+        };
+        let region_i = individuals[i].region;
+        let position_i = individuals[i].position;
+        let Some(target_position) = adjacent_tile(position_i, direction) else {
+            continue;
+        };
+        let Some(j) = (0..len).find(|&j| {
+            j != i
+                && individuals[j].region == region_i
+                && individuals[j].position == target_position
+                && individuals[j].biology.is_alive()
+        }) else {
+            continue;
+        };
+        let amount = strike_injury_amount(individuals[i].traits.strength);
+        let (striker, target) = two_mut(individuals, i, j);
+        if social::inflict_injury(&mut target.biology, amount).is_ok() {
+            let striker_id = striker.id;
+            let target_id = target.id;
+            striker
+                .interaction_history
+                .record(target_id, InteractionKind::Injury { amount }, tick);
+            target
+                .interaction_history
+                .record(striker_id, InteractionKind::Injury { amount }, tick);
+        }
+    }
+
+    // --- Mutual PhysicalInteraction -> resource transfer ---
+    for i in 0..len {
+        if !individuals[i].biology.is_alive()
+            || !matches!(individuals[i].last_action, Some(ActionKind::PhysicalInteraction))
+        {
+            continue;
+        }
+        for j in (i + 1)..len {
+            if !individuals[j].biology.is_alive()
+                || !matches!(individuals[j].last_action, Some(ActionKind::PhysicalInteraction))
+            {
+                continue;
+            }
+            if individuals[i].region != individuals[j].region
+                || !are_adjacent(individuals[i].position, individuals[j].position)
+            {
+                continue;
+            }
+            let (a, b) = two_mut(individuals, i, j);
+            let (giver, receiver) = match a
+                .biology
+                .carried_resources()
+                .partial_cmp(&b.biology.carried_resources())
+            {
+                Some(std::cmp::Ordering::Greater) => (a, b),
+                Some(std::cmp::Ordering::Less) => (b, a),
+                // Tied (including "neither is carrying anything"):
+                // nothing to give, a legal no-op — see
+                // `PHYSICAL_INTERACTION_TRANSFER_FRACTION`'s doc
+                // comment.
+                _ => continue,
+            };
+            let amount = giver.biology.carried_resources() * PHYSICAL_INTERACTION_TRANSFER_FRACTION;
+            if let Ok(actual) =
+                social::transfer_resources(&mut giver.biology, &mut receiver.biology, amount)
+            {
+                if actual > 0.0 {
+                    let giver_id = giver.id;
+                    let receiver_id = receiver.id;
+                    giver.interaction_history.record(
+                        receiver_id,
+                        InteractionKind::ResourceTransfer { amount: actual },
+                        tick,
+                    );
+                    receiver.interaction_history.record(
+                        giver_id,
+                        InteractionKind::ResourceTransfer { amount: actual },
+                        tick,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Resolves this tick's real `Vocalise` production and perception
+/// across the whole population — the same kind of gap
+/// [`apply_tick_social_interactions`] closed for `Strike`/
+/// `PhysicalInteraction`, now closed for communication:
+/// `communication::{VocalSignal, perceive, observe_signal_outcome}` and
+/// `memory::AssociativeMemory` were real and tested, and
+/// `motor::ActionKind::Vocalise` was already selectable by a live brain
+/// (`brain_api::ALL_ACTIONS`), but nothing in any live tick loop ever
+/// produced a real signal or let anyone perceive one.
+///
+/// **Why this is a separate pass, not part of
+/// [`advance_individual_one_tick`]:** identical structural reason
+/// [`apply_tick_social_interactions`] already documents — perceiving
+/// another individual's vocalisation requires seeing that OTHER
+/// individual's position, which `advance_individual_one_tick`
+/// structurally cannot do. Must run after every individual's own tick
+/// for `tick` has completed (reads each individual's final, post-
+/// movement `position`, this tick's real `last_action`
+/// (`ActionKind::Vocalise` only produces a signal; every other action
+/// produces none) and `last_reward` — see those fields' own doc
+/// comments).
+///
+/// **Design decision — what counts as a learned "outcome":** a listener
+/// associates a perceived signal with **its own** real biological
+/// reward this tick (`SimIndividual::last_reward`, this individual's own
+/// `biology::calculate_reward` result), never the speaker's.
+/// `communication::observe_signal_outcome`'s own doc comment explicitly
+/// leaves "what counts as an outcome" caller-supplied ("this crate has
+/// no opinion..."), and `applications/experiment-runner`'s own
+/// `communication_experiment.rs` — the one existing real, already-proven
+/// integration of this exact mechanism in a live tick loop — already
+/// made the identical choice: whatever reward the *listener* actually
+/// experienced that tick is what gets recorded against whatever it
+/// perceived that tick. This is classical conditioning ("I heard sound
+/// X, then something good/bad happened TO ME"), not observational/
+/// social learning ("I heard sound X, then something happened to
+/// someone else nearby") — the latter would need a concept this
+/// codebase has no other precedent for (attributing one individual's
+/// outcome to a different individual's memory), and is a real, named,
+/// un-built follow-up, not something this pass silently approximates.
+///
+/// A listener who perceives signals from more than one speaker this
+/// tick (motor has no collision/audibility limit, so this is a real,
+/// reachable case) records one separate `observe_signal_outcome` call
+/// per perceived signal, processed in ascending speaker-index order —
+/// deterministic, same tie-break discipline
+/// [`apply_tick_social_interactions`] already uses. A listener never
+/// perceives its own vocalisation (`i != j`), and a dead speaker/listener
+/// never produces or perceives anything (both liveness checks happen
+/// after this tick's own biological consequences already ran, same
+/// documented simplification `apply_tick_social_interactions` already
+/// accepts for `Strike`/`PhysicalInteraction`).
+pub fn apply_tick_communication(
+    individuals: &mut [SimIndividual],
+    repertoire: &communication::SignalRepertoire,
+    propagation_config: &communication::PropagationConfig,
+    tick: u64,
+) {
+    // Every real signal actually produced this tick, paired with its
+    // speaker's index — collected first (before any listener processing)
+    // so a listener's own position/liveness, read below, can never
+    // influence which signals exist to be perceived.
+    let mut signals: Vec<(usize, communication::VocalSignal)> = Vec::new();
+    for (i, individual) in individuals.iter().enumerate() {
+        if !individual.biology.is_alive() {
+            continue;
+        }
+        let Some(ActionKind::Vocalise(repertoire_index)) = individual.last_action else {
+            continue;
+        };
+        if let Some(signal) = communication::VocalSignal::vocalise(
+            repertoire,
+            communication::SignalId(repertoire_index),
+            individual.region,
+            individual.position,
+            VOCALISE_SIGNAL_INTENSITY,
+            VOCALISE_SIGNAL_DURATION_TICKS,
+        ) {
+            signals.push((i, signal));
+        }
+    }
+
+    for (j, individual) in individuals.iter_mut().enumerate() {
+        if !individual.biology.is_alive() {
+            continue;
+        }
+        let listener_region = individual.region;
+        let listener_position = individual.position;
+        let outcome = individual.last_reward;
+        for &(i, signal) in &signals {
+            if i == j {
+                continue; // never perceive one's own vocalisation
+            }
+            if let Some(perceived) = communication::perceive(
+                &signal,
+                listener_region,
+                listener_position,
+                propagation_config,
+            ) {
+                communication::observe_signal_outcome(
+                    &mut individual.associative_memory,
+                    &perceived,
+                    outcome,
+                    tick,
+                );
+            }
+        }
+    }
 }
 
 /// What happened to one individual during one call to
 /// [`advance_individual_one_tick`] — enough for a caller to update its
 /// own bookkeeping (migration counters, death counters, etc.) without
 /// this crate needing to own that bookkeeping itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The four fields beyond `alive`/`migrated` are
+/// SPEC-discovery-and-chronicle.md's gap-closing task's addition: real,
+/// per-tick facts a caller (`region-node`) needs to assemble a real
+/// `chronicle::IndividualSnapshot`/`chronicle::HarvestVisit` each tick,
+/// instead of chronicle's detection functions existing with no live
+/// caller ever feeding them real data. Each is copied straight out of
+/// this tick's real [`IngestOutcome`]/discovery dispatch — see those
+/// for the exact derivation — not re-inferred from `alive`/`migrated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TickOutcome {
     pub alive: bool,
     pub migrated: bool,
+    /// This tick's `Ingest` succeeded on a live hunted `ResourceKind`
+    /// while holding a qualifying tool — see
+    /// [`IngestOutcome::tool_assisted_hunt_succeeded`].
+    pub tool_assisted_hunt_succeeded: bool,
+    /// This tick's `Ingest` succeeded on `ResourceKind::Carrion` — see
+    /// [`IngestOutcome::scavenged_carrion`].
+    pub scavenged_carrion: bool,
+    /// This tick's `Manipulate` actually combined a held and adjacent
+    /// object — see `apply_tick_discovery`'s doc comment.
+    pub crafted_object: bool,
+    /// This tick's `Manipulate` actually ignited a real
+    /// `ecology::FireGrid` entry at this individual's position — see
+    /// `apply_tick_discovery`'s `try_ignite_fire` (SPEC-thermal-and-
+    /// shelter.md Task T2.3). Independent of `crafted_object`: a single
+    /// `Manipulate` can set either, both, or neither.
+    pub fire_ignited: bool,
+    /// This tick's `Ingest` actually consumed something from a real
+    /// foraging patch (any `ResourceKind`) — the real trigger for a
+    /// caller to assemble a `chronicle::HarvestVisit` at the
+    /// individual's current position. Deliberately a `bool`, not the
+    /// raw `f32` amount: no consumer of this struct needs the exact
+    /// amount, only whether a real harvest visit happened this tick
+    /// (keeping `Eq` derivable, which an `f32` field would prevent).
+    pub harvested: bool,
+    /// Whether this tick's harvest (meaningful only if `harvested`)
+    /// drove the patch to exactly `0.0` — see
+    /// [`IngestOutcome::drove_to_exactly_zero`].
+    pub drove_to_exactly_zero: bool,
 }
 
 /// Looks up a region's runtime state. Every caller of this function
@@ -305,9 +1647,16 @@ pub fn advance_individual_one_tick(
     tick: u64,
 ) -> TickOutcome {
     if !individual.biology.is_alive() {
+        // Reset, not just leave stale: a corpse's `last_action`/
+        // `last_reward` must never be read by `apply_tick_social_
+        // interactions`/`apply_tick_communication` as "this tick's real
+        // choice/outcome" — see those fields' own doc comments.
+        individual.last_action = None;
+        individual.last_reward = 0.0;
         return TickOutcome {
             alive: false,
             migrated: false,
+            ..TickOutcome::default()
         };
     }
 
@@ -322,6 +1671,11 @@ pub fn advance_individual_one_tick(
         sense(&individual.biology, forage_signal, spatial_signal)
     };
     let action = individual.brain.decide(&observation);
+    // Recorded *before* movement/consequences below so
+    // `apply_tick_social_interactions` can later read exactly what this
+    // individual chose this tick — see `last_action`'s own doc comment
+    // for why this can't just be threaded through `TickOutcome`.
+    individual.last_action = Some(action.kind);
 
     if let Some(prev) = individual.pending.take() {
         individual.brain.learn(&Experience {
@@ -347,9 +1701,27 @@ pub fn advance_individual_one_tick(
         false
     };
 
+    let (crafted_object, fire_ignited) = apply_tick_discovery(individual, regions, action);
+
     let before = individual.biology;
-    let consumed = {
+    let held_object = individual.held_object();
+    let ingest_outcome = {
         let region = region_runtime_mut(regions, individual.region);
+        // Real per-tile ambient lookup (Task T1.3) — the individual's
+        // own current tile, same position `food`/`raw_materials` are
+        // already looked up at. Task T2.3 extends this: a real, nearby
+        // lit `FireGrid` entry overrides the tile's raw ambient via
+        // `FireGrid::effective_ambient_near` before thermal drift ever
+        // sees it, so a fire genuinely warms a real individual standing
+        // near it instead of only existing as an inert entity.
+        let tile = region.map.tile_at(individual.position.x, individual.position.y);
+        let raw_ambient_temperature = tile.temperature;
+        let thermal_buffer_coefficient = tile.terrain.thermal_buffer_coefficient();
+        let ambient_temperature = region.fire.effective_ambient_near(
+            individual.position.x,
+            individual.position.y,
+            raw_ambient_temperature,
+        );
         apply_tick_biology(
             &mut individual.biology,
             individual.traits.lifespan_ticks,
@@ -357,12 +1729,15 @@ pub fn advance_individual_one_tick(
             individual.position,
             &mut region.food,
             metabolic_config,
+            held_object,
+            ambient_temperature,
+            thermal_buffer_coefficient,
         )
     };
-    if consumed > 0.0 {
+    if ingest_outcome.consumed > 0.0 {
         individual.spatial_memory.remember(
             (individual.position.x as i32, individual.position.y as i32),
-            consumed,
+            ingest_outcome.consumed,
             tick,
         );
     }
@@ -370,6 +1745,12 @@ pub fn advance_individual_one_tick(
 
     let delta = BiologicalDelta::between(&before, &after);
     let reward = calculate_reward(&delta, &RewardWeights::default());
+    // Recorded *before* the terminal/non-terminal branch below so
+    // `apply_tick_communication` can later read exactly what real
+    // outcome this individual experienced this tick, regardless of
+    // whether it's still alive afterward — see `last_reward`'s own doc
+    // comment for why this can't just be threaded through `TickOutcome`.
+    individual.last_reward = reward;
 
     if after.is_alive() {
         individual.pending = Some(Pending {
@@ -392,6 +1773,12 @@ pub fn advance_individual_one_tick(
     TickOutcome {
         alive: after.is_alive(),
         migrated,
+        tool_assisted_hunt_succeeded: ingest_outcome.tool_assisted_hunt_succeeded,
+        scavenged_carrion: ingest_outcome.scavenged_carrion,
+        crafted_object,
+        fire_ignited,
+        harvested: ingest_outcome.consumed > 0.0,
+        drove_to_exactly_zero: ingest_outcome.drove_to_exactly_zero,
     }
 }
 
@@ -407,15 +1794,20 @@ pub fn generate_population(
 ) -> Vec<SimIndividual> {
     biology::generate_founders(seed, region_id, count)
         .into_iter()
-        .map(|founder| SimIndividual {
-            id: founder.id,
-            region: region_id,
-            position: start,
-            traits: founder.traits,
-            biology: founder.biology,
-            brain: brain_factory(seed ^ founder.id.value().wrapping_mul(0x9E3779B97F4A7C15)),
-            pending: None,
-            spatial_memory: memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+        .map(|founder| {
+            SimIndividual::new(
+                founder.id,
+                region_id,
+                start,
+                founder.traits,
+                founder.biology,
+                brain_factory(seed ^ founder.id.value().wrapping_mul(0x9E3779B97F4A7C15)),
+                None,
+                memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+                None,
+                InteractionHistory::new(InteractionHistoryConfig::default()),
+                memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+            )
         })
         .collect()
 }
@@ -442,6 +1834,57 @@ mod tests {
         panic!("no seed/region combination placed any patch — ForagingConfig::default() changed?");
     }
 
+    /// Searches a range of seeds/tiles (dense placement, to maximize
+    /// the odds of finding `kind` quickly) for a real, generated patch
+    /// of exactly `kind`, returning a fresh grid plus its position.
+    /// Used by Task D1.4's tests, which need a specific *live hunted*
+    /// (`AnimalBiomass`/`Fish`) or `Carrion` kind at a known position,
+    /// not just "any patch."
+    fn grid_with_a_guaranteed_patch_of_kind(
+        region: &RegionMap,
+        starting_seed: u64,
+        kind: ResourceKind,
+    ) -> (ForagingGrid, LocalPosition) {
+        let config = ForagingConfig {
+            placement_probability: 1.0,
+            ..ForagingConfig::default()
+        };
+        for seed in starting_seed..starting_seed + 500 {
+            let mut probe = ForagingGrid::generate(region, &config, seed);
+            for y in 0..REGION_SIZE {
+                for x in 0..REGION_SIZE {
+                    let (_, found) = probe.consume_at_with_kind(x, y, 0.0);
+                    if found == Some(kind) {
+                        let grid = ForagingGrid::generate(region, &config, seed);
+                        return (grid, LocalPosition { x, y });
+                    }
+                }
+            }
+        }
+        panic!(
+            "no seed in range placed a {kind:?} patch at placement_probability 1.0 — \
+             foraging_kinds_for's weights may have changed"
+        );
+    }
+
+    /// A held object comfortably over both `MINIMUM_HUNTING_SHARPNESS`
+    /// and `MINIMUM_HUNTING_HARDNESS` — a real "qualifying tool" fixture
+    /// for tests that don't care about the exact sharpness value, only
+    /// that it qualifies.
+    fn qualifying_held_object() -> materials::MaterialProperties {
+        materials::MaterialProperties::new(1.0, 1.0, 0.8, 0.9, 0.0, 1.0)
+            .expect("fixed sample values are always valid")
+    }
+
+    /// A held object that fails to qualify specifically on sharpness —
+    /// "a plain rock": high hardness (it's a real, solid rock), but
+    /// below `MINIMUM_HUNTING_SHARPNESS`. Mirrors the spec's own framing
+    /// of the design decision this threshold encodes.
+    fn plain_rock_held_object() -> materials::MaterialProperties {
+        materials::MaterialProperties::new(1.0, 1.0, 0.85, 0.1, 0.0, 1.0)
+            .expect("fixed sample values are always valid")
+    }
+
     #[test]
     fn hunted_kinds_restore_more_energy_per_unit_than_gathered_kinds() {
         assert!(
@@ -465,6 +1908,12 @@ mod tests {
         bio.adjust_energy(-0.5).unwrap();
         let before = bio;
 
+        // A qualifying held object is supplied so this test's outcome
+        // doesn't depend on which `ResourceKind`
+        // `grid_with_a_guaranteed_patch` happened to find (it could be
+        // a live hunted kind, which would otherwise hard-fail per Task
+        // D1.4 — see the dedicated hard-fail tests below for that case
+        // specifically).
         apply_tick_biology(
             &mut bio,
             100_000.0,
@@ -474,6 +1923,12 @@ mod tests {
             patch_position,
             &mut food,
             &MetabolicConfig::default(),
+            Some(qualifying_held_object()),
+            // No thermal drift exercised in this test: ambient equal
+            // to the ideal midpoint and a zero buffer coefficient both
+            // guarantee a zero drift step regardless of each other.
+            0.5,
+            0.0,
         );
 
         assert!(bio.hunger() < before.hunger());
@@ -506,9 +1961,400 @@ mod tests {
             LocalPosition { x: 0, y: 0 },
             &mut empty,
             &MetabolicConfig::default(),
+            None,
+            0.5,
+            0.0,
         );
 
         assert!((bio.hunger() - (before.hunger() + METABOLIC_HUNGER_PER_TICK)).abs() < 1e-6);
+    }
+
+    // --- Task D1.4: tool-gated Ingest ---
+
+    /// Acceptance criterion 1: "Hard failure (not merely a penalty) for
+    /// live hunted kinds with no qualifying held object — dedicated
+    /// test, not inferred from the penalty curve's low end." No held
+    /// object at all against a real `AnimalBiomass` patch.
+    #[test]
+    fn ingest_on_live_animal_biomass_with_no_held_object_is_a_hard_failure() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(1, region_id);
+        let (mut food, position) =
+            grid_with_a_guaranteed_patch_of_kind(&region_map, 1, ResourceKind::AnimalBiomass);
+
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_hunger(0.5).unwrap();
+        bio.adjust_energy(-0.5).unwrap();
+        let before = bio;
+
+        let outcome = apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            position,
+            &mut food,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            0.0,
+        );
+
+        assert_eq!(outcome.consumed, 0.0, "a disqualified hunt must consume nothing");
+        assert_eq!(
+            outcome,
+            IngestOutcome::default(),
+            "a hard-failed hunt must report no outcome at all — not an attempt, see \
+             IngestOutcome's doc comment for this choice"
+        );
+        assert!(
+            (bio.hunger() - (before.hunger() + METABOLIC_HUNGER_PER_TICK)).abs() < 1e-6,
+            "hunger must move only by passive drift, never by the failed hunt"
+        );
+        assert!(
+            bio.energy() <= before.energy(),
+            "energy must never increase from a hard-failed hunt"
+        );
+        assert_eq!(
+            food.consume_at_with_kind(position.x, position.y, 0.0).0,
+            0.0,
+            "a hard-failed hunt must not have touched the patch's quantity (re-peeked at 0.0)"
+        );
+    }
+
+    /// Same hard-failure acceptance criterion, but with a real held
+    /// object present that simply doesn't qualify (a "plain rock":
+    /// enough hardness, not enough sharpness) — proving the gate checks
+    /// the held object's actual properties, not merely "is anything
+    /// held at all."
+    #[test]
+    fn ingest_on_live_fish_with_a_non_qualifying_held_object_is_still_a_hard_failure() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(1, region_id);
+        let (mut food, position) =
+            grid_with_a_guaranteed_patch_of_kind(&region_map, 1, ResourceKind::Fish);
+
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_hunger(0.5).unwrap();
+        let before = bio;
+
+        let outcome = apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            position,
+            &mut food,
+            &MetabolicConfig::default(),
+            Some(plain_rock_held_object()),
+            0.5,
+            0.0,
+        );
+
+        assert_eq!(outcome.consumed, 0.0);
+        assert!(!outcome.tool_assisted_hunt_succeeded);
+        assert_eq!(outcome.kind, None);
+        assert!((bio.hunger() - (before.hunger() + METABOLIC_HUNGER_PER_TICK)).abs() < 1e-6);
+    }
+
+    /// Mirror image of the hard-failure tests: a qualifying held object
+    /// against the same kind of real live-hunted patch must succeed —
+    /// confirms the gate isn't unconditionally rejecting `AnimalBiomass`/
+    /// `Fish`, only rejecting the no-qualifying-tool case.
+    #[test]
+    fn ingest_on_live_animal_biomass_with_a_qualifying_held_object_succeeds() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(1, region_id);
+        let (mut food, position) =
+            grid_with_a_guaranteed_patch_of_kind(&region_map, 1, ResourceKind::AnimalBiomass);
+
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_hunger(0.5).unwrap();
+        bio.adjust_energy(-0.5).unwrap();
+        let before = bio;
+
+        let outcome = apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            position,
+            &mut food,
+            &MetabolicConfig::default(),
+            Some(qualifying_held_object()),
+            0.5,
+            0.0,
+        );
+
+        assert!(outcome.consumed > 0.0);
+        assert!(
+            outcome.tool_assisted_hunt_succeeded,
+            "a qualifying-tool live hunt must report tool_assisted_hunt_succeeded"
+        );
+        assert!(!outcome.scavenged_carrion);
+        assert_eq!(outcome.kind, Some(ResourceKind::AnimalBiomass));
+        assert!(bio.hunger() < before.hunger());
+        assert!(bio.energy() > before.energy());
+    }
+
+    /// Acceptance criterion 2: "Effort scales continuously with
+    /// held-object sharpness/hardness (parametrized test across a range
+    /// of values, confirming a curve)." Holding hardness fixed well
+    /// above the qualifying floor and varying only sharpness (all above
+    /// `MINIMUM_HUNTING_SHARPNESS`, so every trial succeeds), the net
+    /// energy gained from an otherwise-identical hunt must increase
+    /// monotonically as sharpness increases — the effort-cost curve
+    /// `BASE_HUNTED_INGEST_EFFORT_COST`/`materials::apply_effort_multiplier`
+    /// actually produces, not just a flat bonus/penalty.
+    #[test]
+    fn ingest_energy_gain_increases_monotonically_with_held_object_sharpness() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(1, region_id);
+
+        let sharpness_values = [
+            MINIMUM_HUNTING_SHARPNESS,
+            0.75,
+            1.5,
+            3.0,
+            8.0,
+            50.0,
+        ];
+        let mut energy_gains = Vec::new();
+        for &sharpness in &sharpness_values {
+            // Fresh patch + fresh biology per trial, so each trial
+            // consumes the exact same amount from an identically-full
+            // patch — isolating sharpness as the only varying input.
+            let (mut food, position) = grid_with_a_guaranteed_patch_of_kind(
+                &region_map,
+                1,
+                ResourceKind::AnimalBiomass,
+            );
+            let mut bio = BiologicalState::founder(Sex::Female);
+            // A founder starts at max (1.0) energy — adjust down first
+            // so there's real headroom for a gain to be visible at all
+            // (otherwise every trial's "gain" clamps to 0.0 regardless
+            // of sharpness, exactly the false negative this comment is
+            // here to prevent future edits from reintroducing).
+            bio.adjust_energy(-0.5)
+                .expect("a founder starts at max energy, so -0.5 always succeeds");
+            let before_energy = bio.energy();
+            let held = materials::MaterialProperties::new(1.0, 1.0, 1.0, sharpness, 0.0, 1.0)
+                .expect("fixed sample values with varying sharpness are always valid");
+
+            let outcome = apply_tick_biology(
+                &mut bio,
+                100_000.0,
+                ActionIntent {
+                    kind: ActionKind::Ingest,
+                },
+                position,
+                &mut food,
+                &MetabolicConfig::default(),
+                Some(held),
+                0.5,
+                0.0,
+            );
+            assert!(
+                outcome.consumed > 0.0,
+                "every trial's sharpness is at/above the qualifying threshold, so every \
+                 trial must succeed"
+            );
+            energy_gains.push(bio.energy() - before_energy);
+        }
+
+        for window in energy_gains.windows(2) {
+            assert!(
+                window[1] > window[0],
+                "energy gain must strictly increase with sharpness: {:?} then {:?} \
+                 (full curve: {energy_gains:?})",
+                window[0],
+                window[1]
+            );
+        }
+    }
+
+    /// Acceptance criterion 3: "`Carrion` always succeeds regardless of
+    /// held object." No held object at all against a real `Carrion`
+    /// patch — must succeed exactly like a gathered kind would, never
+    /// hard-failing the way live `AnimalBiomass`/`Fish` would with the
+    /// same (lack of) held object.
+    #[test]
+    fn ingest_on_carrion_with_no_held_object_always_succeeds() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(1, region_id);
+        let (mut food, position) =
+            grid_with_a_guaranteed_patch_of_kind(&region_map, 1, ResourceKind::Carrion);
+
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_hunger(0.5).unwrap();
+        bio.adjust_energy(-0.5).unwrap();
+        let before = bio;
+
+        let outcome = apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            position,
+            &mut food,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            0.0,
+        );
+
+        assert!(outcome.consumed > 0.0, "scavenging Carrion must never require a tool");
+        assert!(
+            outcome.scavenged_carrion,
+            "a successful Carrion ingest must report scavenged_carrion"
+        );
+        assert!(
+            !outcome.tool_assisted_hunt_succeeded,
+            "scavenging is never reported as a tool-assisted hunt, even hunted-tier"
+        );
+        assert_eq!(outcome.kind, Some(ResourceKind::Carrion));
+        assert!(bio.hunger() < before.hunger());
+        assert!(bio.energy() > before.energy());
+    }
+
+    /// Fifth real scenario the new `IngestOutcome` fields must cover: a
+    /// plain *gathered* kind (never hunted-tier at all) must report
+    /// neither `tool_assisted_hunt_succeeded` nor `scavenged_carrion`,
+    /// while still reporting its real `kind`/`consumed` — proving those
+    /// two flags are specific to their own real triggers, not "anything
+    /// that got eaten."
+    #[test]
+    fn ingest_on_a_gathered_kind_reports_neither_hunt_nor_scavenge_flags() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(1, region_id);
+        let (mut food, position) =
+            grid_with_a_guaranteed_patch_of_kind(&region_map, 1, ResourceKind::Fruit);
+
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_hunger(0.5).unwrap();
+        let before = bio;
+
+        let outcome = apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            position,
+            &mut food,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            0.0,
+        );
+
+        assert!(outcome.consumed > 0.0, "gathering never requires a tool");
+        assert_eq!(outcome.kind, Some(ResourceKind::Fruit));
+        assert!(!outcome.tool_assisted_hunt_succeeded);
+        assert!(!outcome.scavenged_carrion);
+        assert!(bio.hunger() < before.hunger());
+    }
+
+    /// Carrion also still benefits from `effort_multiplier` when a tool
+    /// IS held, even though it's never required — "a tool helps
+    /// scavenging, it just isn't required for it."
+    #[test]
+    fn ingest_on_carrion_with_a_held_object_yields_more_net_energy_than_without_one() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(1, region_id);
+
+        let (mut food_without, position_without) =
+            grid_with_a_guaranteed_patch_of_kind(&region_map, 1, ResourceKind::Carrion);
+        let mut bio_without = BiologicalState::founder(Sex::Female);
+        bio_without
+            .adjust_energy(-0.5)
+            .expect("a founder starts at max energy, so -0.5 always succeeds");
+        let before_without = bio_without.energy();
+        apply_tick_biology(
+            &mut bio_without,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            position_without,
+            &mut food_without,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            0.0,
+        );
+        let gain_without = bio_without.energy() - before_without;
+
+        let (mut food_with, position_with) =
+            grid_with_a_guaranteed_patch_of_kind(&region_map, 1, ResourceKind::Carrion);
+        let mut bio_with = BiologicalState::founder(Sex::Female);
+        bio_with
+            .adjust_energy(-0.5)
+            .expect("a founder starts at max energy, so -0.5 always succeeds");
+        let before_with = bio_with.energy();
+        apply_tick_biology(
+            &mut bio_with,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            position_with,
+            &mut food_with,
+            &MetabolicConfig::default(),
+            Some(qualifying_held_object()),
+            0.5,
+            0.0,
+        );
+        let gain_with = bio_with.energy() - before_with;
+
+        assert!(
+            gain_with > gain_without,
+            "a held tool must still reduce scavenging effort even though it's optional: \
+             without={gain_without}, with={gain_with}"
+        );
+    }
+
+    /// `qualifies_for_hunting` itself, directly: the documented
+    /// threshold's exact shape — sharpness is the real gate, the
+    /// hardness floor is secondary and only rules out soft materials.
+    #[test]
+    fn qualifies_for_hunting_requires_both_sharpness_and_hardness_floors() {
+        assert!(qualifies_for_hunting(&qualifying_held_object()));
+        assert!(
+            !qualifies_for_hunting(&plain_rock_held_object()),
+            "high hardness alone (a plain rock) must not qualify"
+        );
+        let sharp_but_soft = materials::MaterialProperties::new(1.0, 1.0, 0.1, 0.9, 0.0, 1.0)
+            .expect("fixed sample values are always valid");
+        assert!(
+            !qualifies_for_hunting(&sharp_but_soft),
+            "high sharpness on a too-soft material must not qualify either"
+        );
+    }
+
+    /// Demonstrates the spec's explicit motivation for this threshold:
+    /// `Manipulate`'s real `combine` (max of each input's
+    /// sharpness/hardness) can turn two individually-disqualifying
+    /// objects into one that qualifies — "a plain rock vs. a combined/
+    /// crafted tool should plausibly differ."
+    #[test]
+    fn combining_two_non_qualifying_objects_can_produce_a_qualifying_tool() {
+        let dull_but_hard = materials::MaterialProperties::new(1.0, 1.0, 0.9, 0.1, 0.0, 1.0)
+            .expect("fixed sample values are always valid");
+        let sharp_but_soft = materials::MaterialProperties::new(1.0, 1.0, 0.1, 0.9, 0.0, 1.0)
+            .expect("fixed sample values are always valid");
+        assert!(!qualifies_for_hunting(&dull_but_hard));
+        assert!(!qualifies_for_hunting(&sharp_but_soft));
+
+        let combined = materials::interactions::combine(dull_but_hard, sharp_but_soft);
+        assert!(
+            qualifies_for_hunting(&combined),
+            "combining a hard handle with a sharp edge must qualify where neither did alone"
+        );
     }
 
     #[test]
@@ -557,24 +2403,27 @@ mod tests {
             region_id,
             RegionRuntime {
                 food: ForagingGrid::generate(&map, &ForagingConfig::default(), 3),
+                raw_materials: RawMaterialGrid::generate(&map, &RawMaterialConfig::default(), 3),
+                fire: FireGrid::new(FireConfig::default()),
                 map,
             },
         );
-        let mut individual = SimIndividual {
-            id: IndividualId::new(1),
-            region: region_id,
-            position: LocalPosition {
+        let mut individual = SimIndividual::new(
+            IndividualId::new(1),
+            region_id,
+            LocalPosition {
                 x: REGION_SIZE - 1,
                 y: 0,
             },
-            traits: biology::Traits::new(
-                0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5,
-            ),
-            biology: BiologicalState::founder(Sex::Female),
-            brain: Box::new(AlwaysMoveEast),
-            pending: None,
-            spatial_memory: memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
-        };
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            BiologicalState::founder(Sex::Female),
+            Box::new(AlwaysMoveEast),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            InteractionHistory::new(InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
 
         for tick in 0..20 {
             let outcome = advance_individual_one_tick(
@@ -591,5 +2440,1640 @@ mod tests {
             );
             assert_eq!(individual.region, region_id);
         }
+    }
+
+    fn held_object_test_individual(alive: bool) -> SimIndividual {
+        let mut biology = BiologicalState::founder(Sex::Female);
+        if !alive {
+            biology
+                .adjust_health(-1.0)
+                .expect("a founder starts alive, so the first adjustment always succeeds");
+            assert!(!biology.is_alive(), "health at 0.0 must mark death");
+        }
+        SimIndividual::new(
+            IndividualId::new(1),
+            RegionId::new(0),
+            LocalPosition { x: 5, y: 5 },
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology,
+            Box::new(brain_tabular::TabularBrain::with_defaults(1)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            InteractionHistory::new(InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        )
+    }
+
+    fn sample_held_properties() -> materials::MaterialProperties {
+        materials::MaterialProperties::new(1.0, 1.0, 0.6, 0.8, 0.0, 1.0)
+            .expect("fixed sample values are always valid")
+    }
+
+    #[test]
+    fn grasp_on_an_adjacent_raw_material_object_populates_the_held_slot() {
+        let region = generate_region(1, RegionId::new(0));
+        let mut individual = held_object_test_individual(true);
+        assert_eq!(individual.held_object(), None);
+
+        let props = sample_held_properties();
+        let result = individual.apply_grasp_release(
+            ActionIntent {
+                kind: ActionKind::Grasp,
+            },
+            &region,
+            &MotorConfig::default(),
+            Some(props),
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(individual.held_object(), Some(props));
+    }
+
+    #[test]
+    fn release_clears_the_held_slot_back_to_none() {
+        let region = generate_region(1, RegionId::new(0));
+        let mut individual = held_object_test_individual(true);
+        let props = sample_held_properties();
+        individual
+            .apply_grasp_release(
+                ActionIntent {
+                    kind: ActionKind::Grasp,
+                },
+                &region,
+                &MotorConfig::default(),
+                Some(props),
+            )
+            .unwrap();
+        assert_eq!(individual.held_object(), Some(props));
+
+        let result = individual.apply_grasp_release(
+            ActionIntent {
+                kind: ActionKind::Release,
+            },
+            &region,
+            &MotorConfig::default(),
+            None,
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(individual.held_object(), None);
+    }
+
+    #[test]
+    fn grasping_with_nothing_actually_available_leaves_the_slot_unchanged() {
+        // `Grasp` is still legal (the individual is alive), but
+        // `available == None` means there was nothing adjacent to
+        // actually pick up — the slot must not change.
+        let region = generate_region(1, RegionId::new(0));
+        let mut individual = held_object_test_individual(true);
+        let props = sample_held_properties();
+        individual
+            .apply_grasp_release(
+                ActionIntent {
+                    kind: ActionKind::Grasp,
+                },
+                &region,
+                &MotorConfig::default(),
+                Some(props),
+            )
+            .unwrap();
+
+        let result = individual.apply_grasp_release(
+            ActionIntent {
+                kind: ActionKind::Grasp,
+            },
+            &region,
+            &MotorConfig::default(),
+            None,
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(
+            individual.held_object(),
+            Some(props),
+            "nothing available to grasp must not clobber what was already held"
+        );
+    }
+
+    /// The "no backdoor" property from SPEC-discovery-and-chronicle.md's
+    /// Testing Strategy: `apply_grasp_release` must never populate or
+    /// clear the held slot unless the underlying
+    /// `motor::evaluate_action_with` call it makes internally actually
+    /// returns `Ok`. A dead individual is this crate's one real,
+    /// already-proven way to make that call fail (mirrors
+    /// `motor`'s own `a_dead_individual_cannot_act_regardless_of_the_action_or_terrain`
+    /// test) — exercised here across both `Grasp` and `Release`, with
+    /// and without something available, to rule out every combination
+    /// that could sneak a slot mutation through.
+    #[test]
+    fn a_dead_individual_s_grasp_or_release_never_touches_the_held_slot() {
+        let region = generate_region(1, RegionId::new(0));
+        let props = sample_held_properties();
+
+        for (kind, available) in [
+            (ActionKind::Grasp, Some(props)),
+            (ActionKind::Grasp, None),
+            (ActionKind::Release, Some(props)),
+            (ActionKind::Release, None),
+        ] {
+            let mut individual = held_object_test_individual(false);
+            assert_eq!(individual.held_object(), None);
+
+            let result = individual.apply_grasp_release(
+                ActionIntent { kind },
+                &region,
+                &MotorConfig::default(),
+                available,
+            );
+
+            assert_eq!(result, Err(ActionError::IndividualIsDead));
+            assert_eq!(
+                individual.held_object(),
+                None,
+                "a dead individual's {kind:?} must never populate or otherwise touch the held slot"
+            );
+        }
+    }
+
+    /// Task D1.3's regression-proof requirement: `Manipulate` on a held
+    /// object plus an adjacent one must produce the *exact* same value
+    /// `materials::interactions::combine` already produces in
+    /// isolation — proving `apply_manipulate` is a pass-through wire,
+    /// not a reimplementation of the physics.
+    #[test]
+    fn manipulate_on_held_and_adjacent_objects_matches_materials_interactions_combine_exactly() {
+        let region = generate_region(1, RegionId::new(0));
+        let mut individual = held_object_test_individual(true);
+        let held = sample_held_properties();
+        individual
+            .apply_grasp_release(
+                ActionIntent {
+                    kind: ActionKind::Grasp,
+                },
+                &region,
+                &MotorConfig::default(),
+                Some(held),
+            )
+            .unwrap();
+
+        let adjacent = materials::MaterialProperties::new(2.0, 1.5, 0.9, 0.3, -0.2, 0.4)
+            .expect("fixed sample values are always valid");
+        let expected = materials::interactions::combine(held, adjacent);
+
+        let outcome = individual
+            .apply_manipulate(
+                ActionIntent {
+                    kind: ActionKind::Manipulate,
+                },
+                &region,
+                &MotorConfig::default(),
+                Some(adjacent),
+            )
+            .unwrap();
+
+        assert_eq!(outcome, ManipulateOutcome::Combined(expected));
+        assert_eq!(individual.held_object(), Some(expected));
+    }
+
+    #[test]
+    fn manipulate_with_nothing_held_produces_no_combination_and_leaves_the_slot_unchanged() {
+        let region = generate_region(1, RegionId::new(0));
+        let mut individual = held_object_test_individual(true);
+        assert_eq!(individual.held_object(), None);
+
+        let adjacent = sample_held_properties();
+        let outcome = individual
+            .apply_manipulate(
+                ActionIntent {
+                    kind: ActionKind::Manipulate,
+                },
+                &region,
+                &MotorConfig::default(),
+                Some(adjacent),
+            )
+            .unwrap();
+
+        assert_eq!(outcome, ManipulateOutcome::NoCombination);
+        assert_eq!(individual.held_object(), None);
+    }
+
+    #[test]
+    fn manipulate_with_nothing_adjacent_produces_no_combination_and_leaves_the_held_object_unchanged(
+    ) {
+        let region = generate_region(1, RegionId::new(0));
+        let mut individual = held_object_test_individual(true);
+        let held = sample_held_properties();
+        individual
+            .apply_grasp_release(
+                ActionIntent {
+                    kind: ActionKind::Grasp,
+                },
+                &region,
+                &MotorConfig::default(),
+                Some(held),
+            )
+            .unwrap();
+
+        let outcome = individual
+            .apply_manipulate(
+                ActionIntent {
+                    kind: ActionKind::Manipulate,
+                },
+                &region,
+                &MotorConfig::default(),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(outcome, ManipulateOutcome::NoCombination);
+        assert_eq!(individual.held_object(), Some(held));
+    }
+
+    #[test]
+    fn a_dead_individual_s_manipulate_never_touches_the_held_slot_or_combines_anything() {
+        let region = generate_region(1, RegionId::new(0));
+        let mut individual = held_object_test_individual(false);
+        let adjacent = sample_held_properties();
+
+        let result = individual.apply_manipulate(
+            ActionIntent {
+                kind: ActionKind::Manipulate,
+            },
+            &region,
+            &MotorConfig::default(),
+            Some(adjacent),
+        );
+
+        assert_eq!(result, Err(ActionError::IndividualIsDead));
+        assert_eq!(individual.held_object(), None);
+    }
+
+    #[test]
+    fn an_action_other_than_manipulate_never_combines_through_apply_manipulate() {
+        let region = generate_region(1, RegionId::new(0));
+        let mut individual = held_object_test_individual(true);
+        let held = sample_held_properties();
+        individual
+            .apply_grasp_release(
+                ActionIntent {
+                    kind: ActionKind::Grasp,
+                },
+                &region,
+                &MotorConfig::default(),
+                Some(held),
+            )
+            .unwrap();
+
+        let adjacent = materials::MaterialProperties::new(2.0, 1.5, 0.9, 0.3, -0.2, 0.4)
+            .expect("fixed sample values are always valid");
+
+        for kind in [
+            ActionKind::Rest,
+            ActionKind::NoOp,
+            ActionKind::Ingest,
+            ActionKind::Grasp,
+            ActionKind::Release,
+        ] {
+            let outcome = individual
+                .apply_manipulate(ActionIntent { kind }, &region, &MotorConfig::default(), Some(adjacent))
+                .unwrap();
+            assert_eq!(outcome, ManipulateOutcome::NoCombination);
+            assert_eq!(individual.held_object(), Some(held));
+        }
+    }
+
+    #[test]
+    fn an_action_other_than_grasp_or_release_never_touches_the_held_slot() {
+        let region = generate_region(1, RegionId::new(0));
+        let props = sample_held_properties();
+        let mut individual = held_object_test_individual(true);
+        individual
+            .apply_grasp_release(
+                ActionIntent {
+                    kind: ActionKind::Grasp,
+                },
+                &region,
+                &MotorConfig::default(),
+                Some(props),
+            )
+            .unwrap();
+
+        for kind in [
+            ActionKind::Rest,
+            ActionKind::NoOp,
+            ActionKind::Ingest,
+            ActionKind::Manipulate,
+            ActionKind::Vocalise(0),
+        ] {
+            let result =
+                individual.apply_grasp_release(ActionIntent { kind }, &region, &MotorConfig::default(), None);
+            assert!(result.is_ok());
+            assert_eq!(individual.held_object(), Some(props));
+        }
+    }
+
+    /// A brain that always proposes the same fixed action, for
+    /// exercising `advance_individual_one_tick`'s real
+    /// `Grasp`/`Release`/`Manipulate` dispatch (`apply_tick_discovery`)
+    /// deterministically.
+    struct AlwaysAct(ActionKind);
+    impl Brain for AlwaysAct {
+        fn decide(&mut self, _observation: &Observation) -> ActionIntent {
+            ActionIntent { kind: self.0 }
+        }
+        fn learn(&mut self, _experience: &Experience) {}
+        fn snapshot(&self) -> brain_api::BrainSnapshot {
+            brain_api::BrainSnapshot {
+                architecture: brain_api::BrainArchitecture::Random,
+                payload: Vec::new(),
+            }
+        }
+    }
+
+    fn discovery_test_individual(
+        region_id: RegionId,
+        brain_kind: ActionKind,
+        held_object: Option<materials::MaterialProperties>,
+        position: LocalPosition,
+    ) -> SimIndividual {
+        SimIndividual::new(
+            IndividualId::new(1),
+            region_id,
+            position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            BiologicalState::founder(Sex::Female),
+            Box::new(AlwaysAct(brain_kind)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            held_object,
+            InteractionHistory::new(InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        )
+    }
+
+    fn discovery_test_regions(region_id: RegionId, seed: u64) -> HashMap<RegionId, RegionRuntime> {
+        let mut regions = HashMap::new();
+        regions.insert(region_id, RegionRuntime::generate(seed, region_id));
+        regions
+    }
+
+    /// Task D1's real-wiring requirement: `Grasp` through the live tick
+    /// loop must populate the held slot from `RegionRuntime::raw_materials`'s
+    /// real state, not a fabricated value, and must remove the object
+    /// from the grid (GRASP consumes it from the environment entirely).
+    #[test]
+    fn advance_individual_one_tick_grasp_picks_up_a_real_object_from_region_raw_materials() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = first_passable_tile(&regions[&region_id].map);
+        let props = sample_held_properties();
+        regions
+            .get_mut(&region_id)
+            .unwrap()
+            .raw_materials
+            .place_at(position.x, position.y, props);
+
+        let mut individual =
+            discovery_test_individual(region_id, ActionKind::Grasp, None, position);
+
+        advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert_eq!(individual.held_object(), Some(props));
+        assert_eq!(
+            regions
+                .get_mut(&region_id)
+                .unwrap()
+                .raw_materials
+                .take_at(position.x, position.y),
+            None,
+            "the object must be gone from the grid once grasped"
+        );
+    }
+
+    #[test]
+    fn advance_individual_one_tick_grasp_with_nothing_on_the_tile_leaves_held_slot_none() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = first_passable_tile(&regions[&region_id].map);
+        // Guarantee emptiness regardless of what generation placed.
+        while regions
+            .get_mut(&region_id)
+            .unwrap()
+            .raw_materials
+            .take_at(position.x, position.y)
+            .is_some()
+        {}
+
+        let mut individual =
+            discovery_test_individual(region_id, ActionKind::Grasp, None, position);
+
+        advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert_eq!(individual.held_object(), None);
+    }
+
+    /// `Release` must write the held object back into the real region
+    /// state at the individual's current position — "released objects
+    /// shouldn't just vanish."
+    #[test]
+    fn advance_individual_one_tick_release_writes_the_held_object_back_into_the_region() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = first_passable_tile(&regions[&region_id].map);
+        let props = sample_held_properties();
+
+        let mut individual =
+            discovery_test_individual(region_id, ActionKind::Release, Some(props), position);
+
+        advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert_eq!(individual.held_object(), None);
+        assert_eq!(
+            regions
+                .get_mut(&region_id)
+                .unwrap()
+                .raw_materials
+                .take_at(position.x, position.y),
+            Some(props),
+            "a released object must be placed back into the region's raw-material grid"
+        );
+    }
+
+    /// Task D1.3-equivalent regression proof for the real tick loop:
+    /// `Manipulate` dispatched through `advance_individual_one_tick`
+    /// must combine the held object with a real object from
+    /// `RegionRuntime::raw_materials` at the individual's own tile (the
+    /// resolved `adjacent` source — see `apply_tick_discovery`'s doc
+    /// comment), producing exactly what
+    /// `materials::interactions::combine` already produces in
+    /// isolation, and must consume that tile's object from the grid.
+    #[test]
+    fn advance_individual_one_tick_manipulate_combines_held_and_real_tile_object() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = first_passable_tile(&regions[&region_id].map);
+        let held = sample_held_properties();
+        let on_tile = materials::MaterialProperties::new(2.0, 1.5, 0.9, 0.3, -0.2, 0.4)
+            .expect("fixed sample values are always valid");
+        regions
+            .get_mut(&region_id)
+            .unwrap()
+            .raw_materials
+            .place_at(position.x, position.y, on_tile);
+        let expected = materials::interactions::combine(held, on_tile);
+
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Manipulate,
+            Some(held),
+            position,
+        );
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert_eq!(individual.held_object(), Some(expected));
+        assert_eq!(
+            regions
+                .get_mut(&region_id)
+                .unwrap()
+                .raw_materials
+                .take_at(position.x, position.y),
+            None,
+            "the combined-in tile object must be consumed from the grid, not left behind"
+        );
+        assert!(
+            outcome.crafted_object,
+            "a real Manipulate combine driven through the full tick loop must set \
+             TickOutcome::crafted_object — the real trigger chronicle::Event::CraftedObject \
+             detection needs"
+        );
+    }
+
+    /// If `Manipulate` finds nothing held, the tile's object must be
+    /// put back rather than silently disappearing from the world (the
+    /// "lost and found" discipline `apply_tick_discovery` documents).
+    #[test]
+    fn advance_individual_one_tick_manipulate_with_nothing_held_returns_the_tile_object_to_the_grid()
+    {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = first_passable_tile(&regions[&region_id].map);
+        let on_tile = sample_held_properties();
+        regions
+            .get_mut(&region_id)
+            .unwrap()
+            .raw_materials
+            .place_at(position.x, position.y, on_tile);
+
+        let mut individual =
+            discovery_test_individual(region_id, ActionKind::Manipulate, None, position);
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert_eq!(individual.held_object(), None);
+        assert_eq!(
+            regions
+                .get_mut(&region_id)
+                .unwrap()
+                .raw_materials
+                .take_at(position.x, position.y),
+            Some(on_tile),
+            "nothing was combined, so the tile's object must remain takeable afterward"
+        );
+        assert!(
+            !outcome.crafted_object,
+            "no combination happened, so TickOutcome::crafted_object must stay false"
+        );
+    }
+
+    /// Searches a range of seeds for a real `RegionRuntime` (the exact
+    /// shape `region-node` runs) whose `food` grid placed `kind` at
+    /// some real tile, returning a fresh runtime plus that position.
+    /// Used by Task D1.4's Checkpoint-D1-level tests, which exercise
+    /// the tool-gated `Ingest` precondition through the full
+    /// `advance_individual_one_tick` tick loop against real
+    /// `RegionRuntime` state — not just `apply_tick_biology` in
+    /// isolation — per the checkpoint's "demonstrated by real tests...
+    /// against actual region-node state" bar.
+    fn region_runtime_with_a_guaranteed_patch_of_kind(
+        region_id: RegionId,
+        starting_seed: u64,
+        kind: ResourceKind,
+    ) -> (RegionRuntime, LocalPosition) {
+        for seed in starting_seed..starting_seed + 500 {
+            let mut probe = RegionRuntime::generate(seed, region_id);
+            for y in 0..REGION_SIZE {
+                for x in 0..REGION_SIZE {
+                    let (_, found) = probe.food.consume_at_with_kind(x, y, 0.0);
+                    if found == Some(kind) {
+                        let runtime = RegionRuntime::generate(seed, region_id);
+                        return (runtime, LocalPosition { x, y });
+                    }
+                }
+            }
+        }
+        panic!(
+            "no seed in range placed a {kind:?} patch in a real RegionRuntime — \
+             RegionRuntime::generate's defaults may have changed"
+        );
+    }
+
+    /// Checkpoint D1's real bar for Success Criterion 2: no held
+    /// object, real `AnimalBiomass` patch, real `RegionRuntime`, driven
+    /// through the actual `advance_individual_one_tick` tick loop (the
+    /// same function `region-node` calls) — must hard-fail end to end,
+    /// not just when `apply_tick_biology` is called directly.
+    #[test]
+    fn advance_individual_one_tick_ingest_on_live_animal_biomass_without_a_qualifying_tool_hard_fails(
+    ) {
+        let region_id = RegionId::new(0);
+        let (runtime, position) = region_runtime_with_a_guaranteed_patch_of_kind(
+            region_id,
+            1,
+            ResourceKind::AnimalBiomass,
+        );
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+
+        let mut individual =
+            discovery_test_individual(region_id, ActionKind::Ingest, None, position);
+        individual.biology.adjust_hunger(0.5).unwrap();
+        let before = individual.biology;
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert!(
+            (individual.biology.hunger() - (before.hunger() + METABOLIC_HUNGER_PER_TICK)).abs()
+                < 1e-6,
+            "hunger must move only by passive drift when a real tick's hunt hard-fails for \
+             lack of a qualifying tool: before={}, after={}",
+            before.hunger(),
+            individual.biology.hunger()
+        );
+        assert!(
+            !outcome.tool_assisted_hunt_succeeded && !outcome.harvested,
+            "a real, end-to-end hard-failed hunt must report neither a successful hunt nor a \
+             harvest in TickOutcome"
+        );
+    }
+
+    /// Mirror of the above: a qualifying held object, same real
+    /// `RegionRuntime`-shaped `AnimalBiomass` patch, driven through the
+    /// same real tick loop, must succeed — proving Success Criterion 2's
+    /// positive path is also demonstrated end to end, not merely
+    /// inferred from the hard-failure case.
+    #[test]
+    fn advance_individual_one_tick_ingest_on_live_animal_biomass_with_a_qualifying_tool_succeeds()
+    {
+        let region_id = RegionId::new(0);
+        let (runtime, position) = region_runtime_with_a_guaranteed_patch_of_kind(
+            region_id,
+            1,
+            ResourceKind::AnimalBiomass,
+        );
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Ingest,
+            Some(qualifying_held_object()),
+            position,
+        );
+        individual.biology.adjust_hunger(0.5).unwrap();
+        let before = individual.biology;
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert!(
+            individual.biology.hunger() < before.hunger(),
+            "a qualifying tool must let a real tick's hunt actually succeed"
+        );
+        assert!(
+            outcome.tool_assisted_hunt_succeeded && outcome.harvested,
+            "a real, end-to-end qualifying-tool hunt must report both \
+             tool_assisted_hunt_succeeded and harvested in TickOutcome"
+        );
+        assert!(!outcome.scavenged_carrion);
+    }
+
+    // --- Task T1.3: live thermal drift + consequences wiring ---
+
+    /// Searches a range of seeds for a real generated tile matching
+    /// `predicate`, returning that seed and the tile's local position —
+    /// same "search a range of seeds for a real generated instance of
+    /// what this test needs" pattern
+    /// `grid_with_a_guaranteed_patch_of_kind` already uses for a
+    /// specific `ResourceKind`, applied here to `geography::Tile`
+    /// fields instead (Task T1.3's tests need specific real
+    /// terrain/ambient-temperature combinations, not a synthetic
+    /// fixture).
+    fn seed_with_a_tile_matching(
+        starting_seed: u64,
+        region_id: RegionId,
+        predicate: impl Fn(&geography::Tile) -> bool,
+    ) -> (u64, LocalPosition) {
+        for seed in starting_seed..starting_seed + 300 {
+            let region = generate_region(seed, region_id);
+            for y in 0..REGION_SIZE {
+                for x in 0..REGION_SIZE {
+                    if predicate(region.tile_at(x, y)) {
+                        return (seed, LocalPosition { x, y });
+                    }
+                }
+            }
+        }
+        panic!("no seed in range produced a tile matching the predicate");
+    }
+
+    /// Runs `advance_individual_one_tick` for up to `ticks` ticks on a
+    /// stationary (always-`NoOp`) real individual at a fixed real
+    /// position in a `RegionRuntime` generated from `seed`, returning
+    /// the biology after the loop (or after an early death). Stationary
+    /// is essential here: any `Move` could carry the individual off the
+    /// specific terrain tile the test picked via
+    /// [`seed_with_a_tile_matching`]. Asserts `temperature` never
+    /// leaves its valid range at any point along the way (the same
+    /// bounded-vital property `biology::thermal`'s own unit tests
+    /// already prove in isolation — this proves it holds through the
+    /// real tick loop too).
+    fn run_stationary_individual(
+        region_id: RegionId,
+        seed: u64,
+        position: LocalPosition,
+        ticks: u64,
+    ) -> BiologicalState {
+        let mut regions = discovery_test_regions(region_id, seed);
+        let mut individual = discovery_test_individual(region_id, ActionKind::NoOp, None, position);
+        for tick in 0..ticks {
+            let outcome = advance_individual_one_tick(
+                &mut individual,
+                &mut regions,
+                &RegionGridLayout::default(),
+                &BoundaryConfig::default(),
+                &MetabolicConfig::default(),
+                tick,
+            );
+            assert!(
+                (0.0..=1.0).contains(&individual.biology.temperature()),
+                "temperature left its valid range at tick {tick}"
+            );
+            if !outcome.alive {
+                break;
+            }
+        }
+        individual.biology
+    }
+
+    /// Acceptance criterion 1 (`tasks/todo-thermal-and-shelter.md` Task
+    /// T1.3): a real individual on harsh `Ice` terrain with no fire
+    /// nearby drifts toward a cold ambient and eventually takes real
+    /// thermal damage, proven against a real `RegionRuntime`/
+    /// `advance_individual_one_tick` — not a synthetic fixture.
+    #[test]
+    fn a_real_individual_on_ice_terrain_with_no_fire_drifts_cold_and_eventually_takes_thermal_damage(
+    ) {
+        let region_id = RegionId::new(0);
+        let (seed, position) = seed_with_a_tile_matching(1, region_id, |tile| {
+            tile.terrain == geography::TerrainType::Ice && tile.temperature < 0.1
+        });
+
+        // 200 ticks is comfortably inside the window where passive
+        // hunger/energy drift ALONE cannot yet cause any
+        // `apply_metabolic_consequences` damage (hunger reaches only
+        // 0.002*200 = 0.4, strictly below `MetabolicConfig::default()`'s
+        // 0.5 starvation onset; energy only falls to 0.8, nowhere near
+        // its 0.3 exhaustion onset) — so any health loss observed here
+        // is attributable to cold, not starvation/exhaustion. Checked
+        // directly below via the `hunger()` assertion, not just assumed.
+        let biology = run_stationary_individual(region_id, seed, position, 200);
+
+        assert!(
+            biology.hunger() <= 0.5,
+            "test window must stay inside the no-starvation-damage zone so health loss is \
+             attributable to cold, hunger was {}",
+            biology.hunger()
+        );
+        assert!(
+            biology.temperature() < 0.5,
+            "body temperature must have drifted down toward a real cold ambient on Ice \
+             terrain, got {}",
+            biology.temperature()
+        );
+        assert!(
+            biology.health() < 1.0,
+            "sustained real cold exposure on Ice terrain with no fire nearby must \
+             eventually cause measurable thermal damage via a real RegionRuntime/\
+             advance_individual_one_tick run, got health {}",
+            biology.health()
+        );
+    }
+
+    /// Acceptance criterion 2: a real individual on well-buffered
+    /// terrain drifts more slowly than one on exposed terrain.
+    ///
+    /// Confirms `TerrainType::thermal_buffer_coefficient`'s documented
+    /// direction ("lower = more buffered/sheltering, i.e. slower
+    /// drift") actually produces slower drift once wired through
+    /// `apply_tick_biology`'s real formula — not merely assumed from
+    /// the coefficient's doc comment. Both tiles are real, generated
+    /// terrain on the cold side of the ideal midpoint (`0.5`): Ice's
+    /// ambient gap from `0.5` is forced to `> 0.4` (`temperature < 0.1`,
+    /// and `Ice` itself requires `< 0.15`); Forest's is forced to be
+    /// `<= 0.35` but `> 0.15` (`temperature < 0.35`, and `Forest`
+    /// itself requires `>= 0.15`). Even in the least favorable
+    /// combination (Ice's gap at its ~0.4 minimum, Forest's at its
+    /// ~0.35 maximum — only a ~1.14x difference in Ice's favor), the
+    /// terrains' thermal_buffer_coefficient difference (Ice `0.9` vs.
+    /// Forest `0.15`, a 6x difference) dominates: a direct calculation
+    /// from this crate's exact drift formula puts Ice's displacement
+    /// after 30 ticks at roughly 4-12x Forest's across the whole range
+    /// the predicates below allow, so a real measured difference here
+    /// is attributable to the coefficient, not a lucky choice of
+    /// ambient magnitude.
+    #[test]
+    fn a_real_individual_on_better_buffered_forest_terrain_drifts_more_slowly_than_on_ice() {
+        let region_id = RegionId::new(0);
+        let (ice_seed, ice_position) = seed_with_a_tile_matching(1, region_id, |tile| {
+            tile.terrain == geography::TerrainType::Ice && tile.temperature < 0.1
+        });
+        let (forest_seed, forest_position) = seed_with_a_tile_matching(1, region_id, |tile| {
+            tile.terrain == geography::TerrainType::Forest && tile.temperature < 0.35
+        });
+
+        let ticks = 30;
+        let ice_biology = run_stationary_individual(region_id, ice_seed, ice_position, ticks);
+        let forest_biology =
+            run_stationary_individual(region_id, forest_seed, forest_position, ticks);
+
+        let ice_drift = (ice_biology.temperature() - 0.5).abs();
+        let forest_drift = (forest_biology.temperature() - 0.5).abs();
+
+        assert!(ice_drift > 0.0, "the Ice individual must have drifted at all");
+        assert!(
+            forest_drift < ice_drift,
+            "well-buffered Forest terrain must drift more slowly than exposed Ice terrain \
+             over the same number of real ticks: forest drifted {forest_drift}, ice drifted \
+             {ice_drift}"
+        );
+    }
+
+    // --- Task T2.3: fire ignition via Manipulate + fire's thermal effect ---
+
+    #[test]
+    fn qualifies_for_fire_starting_reuses_qualifies_for_hunting_exactly() {
+        assert!(qualifies_for_fire_starting(&qualifying_held_object()));
+        assert!(!qualifies_for_fire_starting(&plain_rock_held_object()));
+    }
+
+    /// Acceptance criterion 1 (`tasks/todo-thermal-and-shelter.md` Task
+    /// T2.3): a real individual can ignite a fire via `Grasp`+
+    /// `Manipulate` on real `Wood` — here, the `Grasp` half is modeled
+    /// by the individual already holding a qualifying tool (the same
+    /// "acquire a tool elsewhere, bring it here" shape Task D1.4's
+    /// tool-gated hunting already established — see
+    /// `qualifies_for_fire_starting`'s doc comment), and `Manipulate` is
+    /// driven through the real `advance_individual_one_tick` tick loop
+    /// against a real, generated `RegionRuntime` whose `food` grid
+    /// genuinely placed a `Wood` patch — not a synthetic fixture.
+    #[test]
+    fn advance_individual_one_tick_manipulate_with_a_qualifying_tool_on_a_real_wood_patch_ignites_a_real_fire(
+    ) {
+        let region_id = RegionId::new(0);
+        let (runtime, position) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 1, ResourceKind::Wood);
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Manipulate,
+            Some(qualifying_held_object()),
+            position,
+        );
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert!(
+            outcome.fire_ignited,
+            "a real Manipulate with a qualifying held tool on a real Wood patch must ignite a \
+             fire"
+        );
+        // Acceptance criterion 2's "resulting FireGrid entry is real and
+        // queryable" — checked directly against the real region state
+        // this tick actually mutated, not inferred from the outcome flag
+        // alone.
+        let fire_fuel = regions
+            .get(&region_id)
+            .unwrap()
+            .fire
+            .remaining_fuel_at(position.x, position.y);
+        assert!(
+            matches!(fire_fuel, Some(fuel) if fuel > 0.0),
+            "the ignited fire must be a real, queryable FireGrid entry with positive remaining \
+             fuel, got {fire_fuel:?}"
+        );
+    }
+
+    /// Negative mirror: a held object that fails
+    /// `qualifies_for_fire_starting` must never ignite a fire, even
+    /// standing on the exact same real Wood patch — proving the gate
+    /// checks the held object's actual properties, same discipline
+    /// `ingest_on_live_fish_with_a_non_qualifying_held_object_is_still_a_hard_failure`
+    /// already uses for the hunting-tool gate.
+    #[test]
+    fn advance_individual_one_tick_manipulate_without_a_qualifying_tool_on_a_real_wood_patch_does_not_ignite_fire(
+    ) {
+        let region_id = RegionId::new(0);
+        let (mut runtime, position) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 1, ResourceKind::Wood);
+        // Guarantee no raw-material object also sits here: otherwise
+        // `Manipulate`'s existing combine step could combine the
+        // non-qualifying held object with an adjacent one and
+        // accidentally produce a qualifying result, which would make
+        // this test about combine's own sharpness-max behavior instead
+        // of the fire-starting gate it's meant to isolate.
+        while runtime.raw_materials.take_at(position.x, position.y).is_some() {}
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Manipulate,
+            Some(plain_rock_held_object()),
+            position,
+        );
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert!(
+            !outcome.fire_ignited,
+            "a non-qualifying held object must never ignite a fire, even on a real Wood patch"
+        );
+        assert_eq!(
+            regions
+                .get(&region_id)
+                .unwrap()
+                .fire
+                .remaining_fuel_at(position.x, position.y),
+            None,
+            "no real FireGrid entry must exist after a disqualified ignition attempt"
+        );
+    }
+
+    /// A qualifying tool with nothing to burn (no real Wood at this
+    /// tile) must also be a legal no-op — the tile itself is the real
+    /// fuel source (see `qualifies_for_fire_starting`'s doc comment), so
+    /// no amount of tool quality substitutes for it.
+    #[test]
+    fn advance_individual_one_tick_manipulate_with_a_qualifying_tool_but_no_real_wood_does_not_ignite_fire(
+    ) {
+        let region_id = RegionId::new(0);
+        let mut runtime = RegionRuntime::generate(1, region_id);
+        let position = (0..REGION_SIZE)
+            .flat_map(|y| (0..REGION_SIZE).map(move |x| (x, y)))
+            .map(|(x, y)| LocalPosition { x, y })
+            .find(|p| {
+                let (_, kind) = runtime.food.consume_at_with_kind(p.x, p.y, 0.0);
+                kind != Some(ResourceKind::Wood)
+            })
+            .expect("a real region must have at least one tile with no real Wood patch");
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Manipulate,
+            Some(qualifying_held_object()),
+            position,
+        );
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert!(
+            !outcome.fire_ignited,
+            "a qualifying tool with no real Wood underfoot must never ignite a fire"
+        );
+    }
+
+    /// Confirms ignition's fuel is real, consumed Wood — not a
+    /// fabricated constant the patch never actually paid.
+    #[test]
+    fn igniting_a_fire_consumes_real_wood_from_the_patch() {
+        let region_id = RegionId::new(0);
+        let (mut runtime, position) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 1, ResourceKind::Wood);
+        while runtime.raw_materials.take_at(position.x, position.y).is_some() {}
+        let before = runtime
+            .food
+            .nearest_within(position.x, position.y, 0)
+            .expect("a real Wood patch must be found here")
+            .abundance_fraction;
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Manipulate,
+            Some(qualifying_held_object()),
+            position,
+        );
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+        assert!(outcome.fire_ignited);
+
+        let after = regions
+            .get(&region_id)
+            .unwrap()
+            .food
+            .nearest_within(position.x, position.y, 0)
+            .map(|signal| signal.abundance_fraction)
+            .unwrap_or(0.0);
+        assert!(
+            after < before,
+            "igniting a fire must consume real Wood from the real patch: before={before}, \
+             after={after}"
+        );
+    }
+
+    /// Acceptance criterion 2 (Checkpoint T2 / Success Criterion 5): a
+    /// real individual standing near a real, lit fire experiences
+    /// measurably reduced thermal drift/damage compared to the same
+    /// individual with no fire nearby, proven end to end against real
+    /// `RegionRuntime`/`advance_individual_one_tick` state. The fire
+    /// here is ignited directly via `FireGrid::ignite_at` rather than
+    /// through a real `Manipulate` call — this test's job is isolating
+    /// the *thermal* half of T2.3 (fire's `effective_ambient_near`
+    /// override reaching the real drift formula), which is independent
+    /// of how the fire came to exist; the ignition-trigger tests above
+    /// already prove the `Manipulate` half end to end.
+    #[test]
+    fn a_real_individual_near_a_lit_fire_drifts_less_cold_than_one_with_no_fire_nearby() {
+        let region_id = RegionId::new(0);
+        let (seed, position) = seed_with_a_tile_matching(1, region_id, |tile| {
+            tile.terrain == geography::TerrainType::Ice && tile.temperature < 0.1
+        });
+        let ticks = 150;
+
+        let no_fire_biology = run_stationary_individual(region_id, seed, position, ticks);
+
+        let mut regions = discovery_test_regions(region_id, seed);
+        assert!(
+            regions
+                .get_mut(&region_id)
+                .unwrap()
+                .fire
+                .ignite_at(position.x, position.y, 5.0),
+            "test setup: igniting a fresh fire at a previously-unlit real tile must succeed"
+        );
+        let mut individual = discovery_test_individual(region_id, ActionKind::NoOp, None, position);
+        for tick in 0..ticks {
+            advance_individual_one_tick(
+                &mut individual,
+                &mut regions,
+                &RegionGridLayout::default(),
+                &BoundaryConfig::default(),
+                &MetabolicConfig::default(),
+                tick,
+            );
+        }
+        let with_fire_biology = individual.biology;
+
+        let no_fire_drift = (no_fire_biology.temperature() - 0.5).abs();
+        let with_fire_drift = (with_fire_biology.temperature() - 0.5).abs();
+        assert!(
+            with_fire_drift < no_fire_drift,
+            "a real individual near a real lit fire must drift less from the ideal midpoint \
+             (0.5) than the same individual with no fire nearby: no_fire_drift={no_fire_drift}, \
+             with_fire_drift={with_fire_drift}"
+        );
+        assert!(
+            with_fire_biology.health() >= no_fire_biology.health(),
+            "reduced cold drift near a real fire must translate into no worse (and in this \
+             window, measurably better) real thermal health than with no fire nearby: \
+             no_fire_health={}, with_fire_health={}",
+            no_fire_biology.health(),
+            with_fire_biology.health()
+        );
+    }
+
+    // --- Real gap-closing task: `Strike`/`PhysicalInteraction` world-side
+    // consequences, end to end through `advance_individual_one_tick` +
+    // `apply_tick_social_interactions` — not a hand-rolled duplicate of
+    // `social::inflict_injury`/`social::transfer_resources`'s own already-
+    // tested logic (`crates/social/src/interaction.rs`'s test module
+    // proves those functions correct in isolation; these tests prove the
+    // live tick loop actually calls them). ---
+
+    fn social_test_individual(
+        id: u64,
+        region_id: RegionId,
+        position: LocalPosition,
+        brain_kind: ActionKind,
+        strength: f32,
+    ) -> SimIndividual {
+        SimIndividual::new(
+            IndividualId::new(id),
+            region_id,
+            position,
+            biology::Traits::new(strength, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            BiologicalState::founder(Sex::Female),
+            Box::new(AlwaysAct(brain_kind)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            InteractionHistory::new(InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        )
+    }
+
+    /// Drives `individual` through one real `advance_individual_one_tick`
+    /// call (so its `last_action` is set the real way, not poked
+    /// directly) against a freshly-generated single-region map.
+    fn advance_one_social_test_tick(
+        individual: &mut SimIndividual,
+        regions: &mut HashMap<RegionId, RegionRuntime>,
+        tick: u64,
+    ) {
+        advance_individual_one_tick(
+            individual,
+            regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            tick,
+        );
+    }
+
+    #[test]
+    fn strike_injury_amount_increases_monotonically_with_striker_strength() {
+        let weak = strike_injury_amount(0.0);
+        let strong = strike_injury_amount(1.0);
+        assert!(weak > 0.0, "even a strength-0.0 strike must do real damage");
+        assert!(strong > weak, "a stronger striker must inflict more injury");
+        assert_eq!(weak, BASE_STRIKE_INJURY_AMOUNT);
+        assert_eq!(
+            strong,
+            BASE_STRIKE_INJURY_AMOUNT + STRIKE_INJURY_STRENGTH_SCALE
+        );
+    }
+
+    #[test]
+    fn strike_against_a_living_adjacent_target_through_the_real_tick_loop_inflicts_real_injury_and_records_both_histories(
+    ) {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let striker_position = LocalPosition { x: 5, y: 5 };
+        let target_position = LocalPosition { x: 6, y: 5 };
+
+        let mut striker = social_test_individual(
+            1,
+            region_id,
+            striker_position,
+            ActionKind::Strike(Direction::East),
+            1.0,
+        );
+        let mut target =
+            social_test_individual(2, region_id, target_position, ActionKind::Rest, 0.5);
+
+        advance_one_social_test_tick(&mut striker, &mut regions, 1);
+        advance_one_social_test_tick(&mut target, &mut regions, 1);
+        let target_health_before = target.biology.health();
+
+        let mut individuals = vec![striker, target];
+        apply_tick_social_interactions(&mut individuals, 1);
+
+        let expected_amount = strike_injury_amount(1.0);
+        assert!(
+            (individuals[1].biology.health() - (target_health_before - expected_amount)).abs()
+                < 1e-6,
+            "target's health must drop by exactly the real inflict_injury amount"
+        );
+        assert_eq!(individuals[0].interaction_history().len(), 1);
+        assert_eq!(individuals[1].interaction_history().len(), 1);
+        let striker_id = individuals[0].id;
+        let target_id = individuals[1].id;
+        assert_eq!(
+            individuals[0].interaction_history().records()[0],
+            social::InteractionRecord {
+                other: target_id,
+                kind: InteractionKind::Injury { amount: expected_amount },
+                tick: 1,
+            }
+        );
+        assert_eq!(
+            individuals[1].interaction_history().records()[0],
+            social::InteractionRecord {
+                other: striker_id,
+                kind: InteractionKind::Injury { amount: expected_amount },
+                tick: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn strike_with_no_living_target_on_the_adjacent_tile_is_a_legal_noop() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let striker_position = LocalPosition { x: 5, y: 5 };
+
+        let mut striker = social_test_individual(
+            1,
+            region_id,
+            striker_position,
+            ActionKind::Strike(Direction::East),
+            1.0,
+        );
+        advance_one_social_test_tick(&mut striker, &mut regions, 1);
+        let health_before = striker.biology.health();
+
+        let mut individuals = vec![striker];
+        apply_tick_social_interactions(&mut individuals, 1);
+
+        assert_eq!(individuals[0].biology.health(), health_before);
+        assert!(individuals[0].interaction_history().is_empty());
+    }
+
+    #[test]
+    fn strike_against_a_dead_target_does_not_record_or_double_kill() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let striker_position = LocalPosition { x: 5, y: 5 };
+        let target_position = LocalPosition { x: 6, y: 5 };
+
+        let mut striker = social_test_individual(
+            1,
+            region_id,
+            striker_position,
+            ActionKind::Strike(Direction::East),
+            1.0,
+        );
+        let mut target =
+            social_test_individual(2, region_id, target_position, ActionKind::Rest, 0.5);
+        target
+            .biology
+            .adjust_health(-1.0)
+            .expect("a founder starts alive, so the first adjustment always succeeds");
+        assert!(!target.biology.is_alive());
+
+        advance_one_social_test_tick(&mut striker, &mut regions, 1);
+
+        let mut individuals = vec![striker, target];
+        apply_tick_social_interactions(&mut individuals, 1);
+
+        assert!(
+            individuals[0].interaction_history().is_empty(),
+            "a dead target is not a real target"
+        );
+        assert!(individuals[1].interaction_history().is_empty());
+    }
+
+    #[test]
+    fn mutual_physical_interaction_between_adjacent_individuals_transfers_real_resources_and_records_both_histories(
+    ) {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position_a = LocalPosition { x: 5, y: 5 };
+        let position_b = LocalPosition { x: 6, y: 5 };
+
+        let mut a = social_test_individual(
+            1,
+            region_id,
+            position_a,
+            ActionKind::PhysicalInteraction,
+            0.5,
+        );
+        a.biology
+            .adjust_carried_resources(10.0)
+            .expect("adjusting a living founder's carried resources always succeeds");
+        let mut b = social_test_individual(
+            2,
+            region_id,
+            position_b,
+            ActionKind::PhysicalInteraction,
+            0.5,
+        );
+
+        advance_one_social_test_tick(&mut a, &mut regions, 1);
+        advance_one_social_test_tick(&mut b, &mut regions, 1);
+
+        let mut individuals = vec![a, b];
+        apply_tick_social_interactions(&mut individuals, 1);
+
+        assert_eq!(individuals[0].biology.carried_resources(), 5.0);
+        assert_eq!(individuals[1].biology.carried_resources(), 5.0);
+        assert_eq!(individuals[0].interaction_history().len(), 1);
+        assert_eq!(individuals[1].interaction_history().len(), 1);
+        assert_eq!(
+            individuals[0].interaction_history().records()[0].kind,
+            InteractionKind::ResourceTransfer { amount: 5.0 }
+        );
+        assert_eq!(
+            individuals[1].interaction_history().records()[0].kind,
+            InteractionKind::ResourceTransfer { amount: 5.0 }
+        );
+    }
+
+    #[test]
+    fn a_one_sided_physical_interaction_produces_no_transfer() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position_a = LocalPosition { x: 5, y: 5 };
+        let position_b = LocalPosition { x: 6, y: 5 };
+
+        let mut a = social_test_individual(
+            1,
+            region_id,
+            position_a,
+            ActionKind::PhysicalInteraction,
+            0.5,
+        );
+        a.biology
+            .adjust_carried_resources(10.0)
+            .expect("adjusting a living founder's carried resources always succeeds");
+        // `b` chooses `Rest`, not `PhysicalInteraction` — only one side
+        // asserting contact must never be enough on its own.
+        let mut b = social_test_individual(2, region_id, position_b, ActionKind::Rest, 0.5);
+
+        advance_one_social_test_tick(&mut a, &mut regions, 1);
+        advance_one_social_test_tick(&mut b, &mut regions, 1);
+
+        let mut individuals = vec![a, b];
+        apply_tick_social_interactions(&mut individuals, 1);
+
+        assert_eq!(individuals[0].biology.carried_resources(), 10.0);
+        assert_eq!(individuals[1].biology.carried_resources(), 0.0);
+        assert!(individuals[0].interaction_history().is_empty());
+        assert!(individuals[1].interaction_history().is_empty());
+    }
+
+    #[test]
+    fn mutual_physical_interaction_with_tied_carried_resources_is_a_legal_noop() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position_a = LocalPosition { x: 5, y: 5 };
+        let position_b = LocalPosition { x: 6, y: 5 };
+
+        // Both start at the founder default (`carried_resources() ==
+        // 0.0`) — the common "neither is carrying anything" tie.
+        let mut a = social_test_individual(
+            1,
+            region_id,
+            position_a,
+            ActionKind::PhysicalInteraction,
+            0.5,
+        );
+        let mut b = social_test_individual(
+            2,
+            region_id,
+            position_b,
+            ActionKind::PhysicalInteraction,
+            0.5,
+        );
+
+        advance_one_social_test_tick(&mut a, &mut regions, 1);
+        advance_one_social_test_tick(&mut b, &mut regions, 1);
+
+        let mut individuals = vec![a, b];
+        apply_tick_social_interactions(&mut individuals, 1);
+
+        assert_eq!(individuals[0].biology.carried_resources(), 0.0);
+        assert_eq!(individuals[1].biology.carried_resources(), 0.0);
+        assert!(individuals[0].interaction_history().is_empty());
+        assert!(individuals[1].interaction_history().is_empty());
+    }
+
+    #[test]
+    fn mutual_physical_interaction_requires_real_adjacency_not_just_matching_intent() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position_a = LocalPosition { x: 5, y: 5 };
+        // Far enough away to fail `are_adjacent` (Chebyshev distance > 1).
+        let position_b = LocalPosition { x: 20, y: 20 };
+
+        let mut a = social_test_individual(
+            1,
+            region_id,
+            position_a,
+            ActionKind::PhysicalInteraction,
+            0.5,
+        );
+        a.biology
+            .adjust_carried_resources(10.0)
+            .expect("adjusting a living founder's carried resources always succeeds");
+        let mut b = social_test_individual(
+            2,
+            region_id,
+            position_b,
+            ActionKind::PhysicalInteraction,
+            0.5,
+        );
+
+        advance_one_social_test_tick(&mut a, &mut regions, 1);
+        advance_one_social_test_tick(&mut b, &mut regions, 1);
+
+        let mut individuals = vec![a, b];
+        apply_tick_social_interactions(&mut individuals, 1);
+
+        assert_eq!(individuals[0].biology.carried_resources(), 10.0);
+        assert_eq!(individuals[1].biology.carried_resources(), 0.0);
+        assert!(individuals[0].interaction_history().is_empty());
+        assert!(individuals[1].interaction_history().is_empty());
+    }
+
+    // --- Real gap-closing task: `Vocalise`'s world-side consequence,
+    // end to end through `advance_individual_one_tick` +
+    // `apply_tick_communication` — same "prove the live tick loop
+    // actually calls the already-tested crate, not a hand-rolled
+    // duplicate" discipline as the `Strike`/`PhysicalInteraction` tests
+    // above. ---
+
+    #[test]
+    fn a_real_vocalise_produces_a_signal_an_adjacent_listener_perceives_and_learns_the_real_outcome_from(
+    ) {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let speaker_position = LocalPosition { x: 5, y: 5 };
+        let listener_position = LocalPosition { x: 6, y: 5 };
+
+        let mut speaker =
+            social_test_individual(1, region_id, speaker_position, ActionKind::Vocalise(3), 0.5);
+        let mut listener =
+            social_test_individual(2, region_id, listener_position, ActionKind::Rest, 0.5);
+
+        advance_one_social_test_tick(&mut speaker, &mut regions, 1);
+        advance_one_social_test_tick(&mut listener, &mut regions, 1);
+        let listener_reward = listener.last_reward;
+
+        let mut individuals = vec![speaker, listener];
+        let repertoire = communication::SignalRepertoire::default_size();
+        let propagation_config = communication::PropagationConfig::default();
+        apply_tick_communication(&mut individuals, &repertoire, &propagation_config, 1);
+
+        let signature = repertoire
+            .signature_for(communication::SignalId(3))
+            .unwrap();
+        assert_eq!(
+            individuals[1].associative_memory().predict(&signature),
+            Some(listener_reward),
+            "the listener must learn a real association between the perceived signal and its \
+             own real biological outcome this tick"
+        );
+        assert_eq!(
+            individuals[0].associative_memory().predict(&signature),
+            None,
+            "a speaker never perceives — let alone learns from — its own vocalisation"
+        );
+    }
+
+    #[test]
+    fn a_vocalise_beyond_propagation_range_teaches_the_listener_nothing() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let speaker_position = LocalPosition { x: 5, y: 5 };
+        // Chebyshev/Euclidean distance 55 tiles — well beyond
+        // `PropagationConfig::default().max_range` (20.0).
+        let listener_position = LocalPosition { x: 60, y: 5 };
+
+        let mut speaker =
+            social_test_individual(1, region_id, speaker_position, ActionKind::Vocalise(3), 0.5);
+        let mut listener =
+            social_test_individual(2, region_id, listener_position, ActionKind::Rest, 0.5);
+
+        advance_one_social_test_tick(&mut speaker, &mut regions, 1);
+        advance_one_social_test_tick(&mut listener, &mut regions, 1);
+
+        let mut individuals = vec![speaker, listener];
+        let repertoire = communication::SignalRepertoire::default_size();
+        let propagation_config = communication::PropagationConfig::default();
+        apply_tick_communication(&mut individuals, &repertoire, &propagation_config, 1);
+
+        assert!(
+            individuals[1].associative_memory().is_empty(),
+            "a signal beyond propagation range must teach the listener nothing at all"
+        );
+    }
+
+    #[test]
+    fn a_dead_listener_learns_nothing_and_a_dead_speaker_produces_no_signal() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let speaker_position = LocalPosition { x: 5, y: 5 };
+        let listener_position = LocalPosition { x: 6, y: 5 };
+
+        let mut speaker =
+            social_test_individual(1, region_id, speaker_position, ActionKind::Vocalise(3), 0.5);
+        let mut listener =
+            social_test_individual(2, region_id, listener_position, ActionKind::Rest, 0.5);
+
+        advance_one_social_test_tick(&mut speaker, &mut regions, 1);
+        advance_one_social_test_tick(&mut listener, &mut regions, 1);
+        listener
+            .biology
+            .adjust_health(-1.0)
+            .expect("a founder starts alive, so the first adjustment always succeeds");
+        assert!(!listener.biology.is_alive());
+
+        let mut individuals = vec![speaker, listener];
+        let repertoire = communication::SignalRepertoire::default_size();
+        let propagation_config = communication::PropagationConfig::default();
+        apply_tick_communication(&mut individuals, &repertoire, &propagation_config, 1);
+
+        assert!(
+            individuals[1].associative_memory().is_empty(),
+            "a dead listener cannot perceive or learn from anything"
+        );
+
+        // Mirror case: a dead speaker's `Vocalise` (chosen before it
+        // died, or simply never re-evaluated) must never produce a real
+        // signal for anyone else to perceive.
+        let living_listener_position = LocalPosition { x: 6, y: 5 };
+        let mut dead_speaker =
+            social_test_individual(3, region_id, speaker_position, ActionKind::Vocalise(3), 0.5);
+        let mut living_listener = social_test_individual(
+            4,
+            region_id,
+            living_listener_position,
+            ActionKind::Rest,
+            0.5,
+        );
+        advance_one_social_test_tick(&mut dead_speaker, &mut regions, 1);
+        advance_one_social_test_tick(&mut living_listener, &mut regions, 1);
+        dead_speaker
+            .biology
+            .adjust_health(-1.0)
+            .expect("a founder starts alive, so the first adjustment always succeeds");
+        assert!(!dead_speaker.biology.is_alive());
+
+        let mut individuals2 = vec![dead_speaker, living_listener];
+        apply_tick_communication(&mut individuals2, &repertoire, &propagation_config, 1);
+
+        assert!(
+            individuals2[1].associative_memory().is_empty(),
+            "a dead speaker's stale Vocalise must never produce a real signal"
+        );
+    }
+
+    #[test]
+    fn repeated_consistent_exposure_to_the_same_signal_and_outcome_climbs_in_strength() {
+        let region_id = RegionId::new(0);
+        let speaker_position = LocalPosition { x: 5, y: 5 };
+        let listener_position = LocalPosition { x: 6, y: 5 };
+        let repertoire = communication::SignalRepertoire::default_size();
+        let propagation_config = communication::PropagationConfig::default();
+        let signature = repertoire
+            .signature_for(communication::SignalId(3))
+            .unwrap();
+
+        let speaker =
+            social_test_individual(1, region_id, speaker_position, ActionKind::Vocalise(3), 0.5);
+        let listener =
+            social_test_individual(2, region_id, listener_position, ActionKind::Rest, 0.5);
+        let mut individuals = vec![speaker, listener];
+        let mut regions = discovery_test_regions(region_id, 11);
+
+        let mut strengths = Vec::new();
+        for tick in 1..=5u64 {
+            for individual in &mut individuals {
+                advance_one_social_test_tick(individual, &mut regions, tick);
+            }
+            apply_tick_communication(&mut individuals, &repertoire, &propagation_config, tick);
+            strengths.push(individuals[1].associative_memory().strength_for(&signature));
+        }
+
+        // Every real tick here applies the exact same passive-drift-only
+        // outcome (no `Ingest`, no `Strike`) to the listener, so the
+        // recorded reward is consistent across repetitions — strength
+        // should climb, exactly like `memory::AssociativeMemory`'s own
+        // `strength_climbs_with_repeated_consistent_reinforcement` test
+        // proves for the underlying mechanism in isolation.
+        assert!(
+            strengths.iter().all(Option::is_some),
+            "every tick perceived the same in-range signal: {strengths:?}"
+        );
+        let first = strengths.first().unwrap().unwrap();
+        let last = strengths.last().unwrap().unwrap();
+        assert!(
+            last > first,
+            "repeated consistent exposure must climb in strength: {strengths:?}"
+        );
     }
 }
