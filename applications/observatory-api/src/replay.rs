@@ -207,7 +207,7 @@ fn summarize_brain(
     })
 }
 
-fn checkpoint_path(
+pub(crate) fn checkpoint_path(
     checkpoint_dir: &std::path::Path,
     world_id: u64,
     region_id: u64,
@@ -234,7 +234,7 @@ fn checkpoint_path(
 /// until the new run's tick count numerically exceeds it, which can
 /// take a long time, even though real "latest" data has been sitting
 /// right there the whole time.
-fn latest_snapshot_tick(
+pub(crate) fn latest_snapshot_tick(
     checkpoint_dir: &std::path::Path,
     world_id: u64,
     region_id: u64,
@@ -268,6 +268,52 @@ fn latest_snapshot_tick(
         // ties genuine mtime ordering couldn't).
         .max_by_key(|(modified, tick)| (*modified, *tick))
         .map(|(_, tick)| tick)
+}
+
+/// Loads and decodes a region's most-recent checkpoint into its
+/// [`persistence::RegionalPayload`] — the one shared "find latest tick,
+/// build its path, load it, decode its population+chronicle payload"
+/// sequence every handler in this file that only cares about "the
+/// current state of this region" already needed (see
+/// `get_world_map`/`get_replay_snapshot`/`get_individual_detail`/
+/// `get_cognitive_summary`, all of which inline some or all of this
+/// same sequence). `chronicle.rs`'s endpoints (Task D6.2) need exactly
+/// this same sequence — load the latest checkpoint for a region, no
+/// specific tick requested — so this is `pub(crate)` specifically so
+/// that module can call it instead of duplicating
+/// `checkpoint_path`/`latest_snapshot_tick`/`load_checkpoint_readonly`/
+/// `decode_population` a second time.
+///
+/// Unlike `get_world_map`'s per-region loop (which silently skips a
+/// region whose latest checkpoint fails to load/decode, so one bad
+/// region never blanks the whole map), a single-region endpoint has no
+/// "other regions" to fall back to, so every failure here is a real
+/// `ApiError::NotFound` the caller propagates — "no snapshot yet" and
+/// "latest snapshot isn't a population checkpoint" are both treated as
+/// the same honest 404, not a 500, since both are routine states (a
+/// region that hasn't started, or an infra-only checkpoint) rather than
+/// a server malfunction.
+pub(crate) fn load_latest_regional_payload(
+    checkpoint_dir: &std::path::Path,
+    world_id: u64,
+    region_id: u64,
+) -> Result<(u64, persistence::RegionalPayload), ApiError> {
+    let tick = latest_snapshot_tick(checkpoint_dir, world_id, region_id).ok_or(
+        ApiError::NotFound {
+            resource: "checkpoint",
+        },
+    )?;
+    let path = checkpoint_path(checkpoint_dir, world_id, region_id, tick);
+    let checkpoint =
+        persistence::load_checkpoint_readonly(&path).map_err(|_| ApiError::NotFound {
+            resource: "checkpoint",
+        })?;
+    let payload = checkpoint
+        .decode_population()
+        .map_err(|_| ApiError::NotFound {
+            resource: "checkpoint",
+        })?;
+    Ok((tick, payload))
 }
 
 #[derive(Debug, Serialize)]
@@ -779,6 +825,7 @@ mod tests {
             brain: brain_tabular::TabularBrain::new(0, Default::default()).snapshot(),
             associative_memory: memory::AssociativeMemory::new(Default::default()),
             spatial_memory: memory::SpatialMemory::new(Default::default()),
+            held_object: None,
         }
     }
 

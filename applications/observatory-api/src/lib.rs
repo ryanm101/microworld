@@ -12,6 +12,7 @@
 //! asserted here.
 
 pub mod admin;
+pub mod chronicle;
 pub mod config;
 pub mod error;
 pub mod mqtt_relay;
@@ -24,8 +25,12 @@ use axum::Router;
 use tower_http::cors::{Any, CorsLayer};
 
 /// Builds the full app router: observation routes, read-only
-/// historical replay, and the separately-authenticated admin router
-/// shell, all merged together.
+/// historical replay, read-only chronicle (events/era/digest, Task
+/// D6.2), and the separately-authenticated admin router shell, all
+/// merged together. `chronicle::router` takes the same
+/// `replay::ReplayState` the replay router does — see `chronicle.rs`'s
+/// module doc for why that module deliberately does not define its own,
+/// field-for-field-identical state type.
 ///
 /// A permissive CORS layer (any origin, GET only) is applied across all
 /// routes so a browser-based frontend (W4) served from a different
@@ -46,7 +51,8 @@ pub fn build_app(
         .allow_headers(Any);
 
     observation::router(observation_state)
-        .merge(replay::router(replay_state))
+        .merge(replay::router(replay_state.clone()))
+        .merge(chronicle::router(replay_state))
         .merge(admin::router(admin_state))
         .layer(cors)
 }

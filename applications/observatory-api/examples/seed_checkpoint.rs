@@ -56,6 +56,7 @@ fn main() {
             brain: brain_tabular::TabularBrain::new(0, Default::default()).snapshot(),
             associative_memory: memory::AssociativeMemory::new(Default::default()),
             spatial_memory: memory::SpatialMemory::new(Default::default()),
+            held_object: None,
         };
 
         let mut descendant = persistence::IndividualRecord {
@@ -73,6 +74,7 @@ fn main() {
             brain: brain_linear::LinearBrain::new(0, Default::default()).snapshot(),
             associative_memory: memory::AssociativeMemory::new(Default::default()),
             spatial_memory: memory::SpatialMemory::new(Default::default()),
+            held_object: None,
         };
         descendant.genealogy = Some(reproduction::Genealogy {
             individual: IndividualId::new(2),

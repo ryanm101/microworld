@@ -7,6 +7,7 @@ version.workspace = true
 telemetry = { path = "../../crates/telemetry" }
 persistence = { path = "../../crates/persistence" }
 biology = { path = "../../crates/biology" }
+chronicle = { path = "../../crates/chronicle" }
 brain-api = { path = "../../crates/brain/api" }
 brain-tabular = { path = "../../crates/brain/tabular" }
 brain-linear = { path = "../../crates/brain/linear" }

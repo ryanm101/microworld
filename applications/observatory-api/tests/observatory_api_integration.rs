@@ -417,6 +417,7 @@ async fn replay_reconstructs_a_real_checkpoint_without_mutating_it_on_disk() {
         brain: brain_tabular::TabularBrain::new(0, Default::default()).snapshot(),
         associative_memory: memory::AssociativeMemory::new(Default::default()),
         spatial_memory: memory::SpatialMemory::new(Default::default()),
+        held_object: None,
     };
     let checkpoint = persistence::Checkpoint::new_with_population(
         CheckpointId::new(42),
@@ -501,6 +502,7 @@ async fn individual_detail_returns_real_data_and_404s_for_an_unknown_individual_
         brain: brain_tabular::TabularBrain::new(0, Default::default()).snapshot(),
         associative_memory: memory::AssociativeMemory::new(Default::default()),
         spatial_memory: memory::SpatialMemory::new(Default::default()),
+        held_object: None,
     };
     with_genealogy.genealogy = Some(reproduction::Genealogy {
         individual: IndividualId::new(42),
@@ -607,6 +609,7 @@ async fn cognitive_summary_reports_real_learned_state_from_a_genuinely_trained_b
         brain: brain.snapshot(),
         associative_memory: memory::AssociativeMemory::new(Default::default()),
         spatial_memory: memory::SpatialMemory::new(Default::default()),
+        held_object: None,
     };
     let checkpoint = persistence::Checkpoint::new_with_population(
         CheckpointId::new(44),
