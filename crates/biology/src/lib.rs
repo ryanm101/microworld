@@ -10,7 +10,11 @@
 //! [`metabolism::apply_metabolic_consequences`] is the explicit
 //! translation of sustained starvation/exhaustion into health damage,
 //! which does. Callers running a tick loop should call it once per
-//! tick per individual; see `docs/mechanics/biology.md`.
+//! tick per individual; see `docs/mechanics/biology.md`. `temperature`
+//! reaching an extreme is architecturally identical:
+//! [`thermal::apply_thermal_consequences`] is the same translation for
+//! sustained hypothermia/hyperthermia, mirroring `metabolism`'s exact
+//! curve shape (see that module's doc comment).
 
 mod appearance;
 mod cognitive_cost;
@@ -18,6 +22,7 @@ mod founders;
 mod metabolism;
 mod processing;
 mod reward;
+mod thermal;
 mod traits;
 
 pub use appearance::{derive_appearance_signature, AppearanceSignature, APPEARANCE_SIGNATURE_DIM};
@@ -25,9 +30,10 @@ pub use cognitive_cost::{
     apply_cognitive_energy_cost, cognitive_energy_cost, CognitiveEnergyCostConfig,
 };
 pub use founders::{generate_founders, generate_founders_with, Founder};
-pub use metabolism::{apply_metabolic_consequences, MetabolicConfig};
+pub use metabolism::{apply_metabolic_consequences, DeficitCurve, MetabolicConfig};
 pub use processing::apply_processing_cost;
 pub use reward::{calculate_reward, BiologicalDelta, RewardWeights, REWARD_MODEL_VERSION};
+pub use thermal::{apply_thermal_consequences, ThermalConfig};
 pub use traits::{LifespanRange, Traits};
 
 /// An individual's biological sex.

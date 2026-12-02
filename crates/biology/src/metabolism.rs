@@ -38,7 +38,10 @@ pub struct DeficitCurve {
 }
 
 impl DeficitCurve {
-    fn damage_for(&self, deficit_depth: f32) -> f32 {
+    /// `pub(crate)` rather than private: `thermal::apply_thermal_consequences`
+    /// reuses this exact curve type and formula (see that module's doc
+    /// comment for why it's the same shape rather than a parallel type).
+    pub(crate) fn damage_for(&self, deficit_depth: f32) -> f32 {
         if deficit_depth <= 0.0 {
             return 0.0;
         }
