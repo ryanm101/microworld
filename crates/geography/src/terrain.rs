@@ -24,6 +24,63 @@ impl TerrainType {
     pub fn is_passable(self) -> bool {
         !matches!(self, TerrainType::DeepOcean | TerrainType::Mountain)
     }
+
+    /// A per-terrain multiplier on the rate at which an individual's body
+    /// temperature drifts toward their current tile's ambient value (see
+    /// `SPEC-thermal-and-shelter.md` Task T1.2) — **lower means more
+    /// buffered/sheltering** (slower drift toward a harsh ambient),
+    /// higher means more exposed. A pure function of the existing enum:
+    /// no new `Tile` field, no new variant, same shape as
+    /// [`TerrainType::is_passable`].
+    ///
+    /// **Placeholder values, not calibrated** against any measured
+    /// model — same status as every other uncalibrated constant this
+    /// project has introduced so far (see `chronicle::era`'s
+    /// `ERA_WINDOW_CAPACITY` for the same discipline). Exhaustive match,
+    /// no wildcard arm, matching `chronicle::Era`'s classifier pattern —
+    /// a future new variant fails to compile here until given a real
+    /// value.
+    ///
+    /// Reasoning per terrain, lowest (most buffered) to highest (most
+    /// exposed):
+    /// - [`TerrainType::Forest`] (`0.15`): dense canopy cover is this
+    ///   project's canonical example of natural shelter (see the spec's
+    ///   Objective §2) — lowest value, by design.
+    /// - [`TerrainType::Wetland`] (`0.4`): dense ground vegetation and
+    ///   standing moisture give some buffering, short of a forest
+    ///   canopy's overhead cover.
+    /// - [`TerrainType::Highland`] (`0.5`): scrubbier cover than
+    ///   lowland terrain, offset by greater wind exposure at elevation —
+    ///   a middling value.
+    /// - [`TerrainType::Coast`] (`0.55`): open, but adjacent large water
+    ///   bodies moderate temperature swings somewhat versus fully open
+    ///   inland terrain.
+    /// - [`TerrainType::ShallowWater`] (`0.65`): open and directly
+    ///   exposed, no ground cover at all.
+    /// - [`TerrainType::Grassland`] (`0.7`): the spec's own "open
+    ///   terrain" baseline — little to no cover.
+    /// - [`TerrainType::Desert`] (`0.85`): open plus the most extreme
+    ///   real ambient swings this project generates — maximally exposed
+    ///   terrain that is still passable.
+    /// - [`TerrainType::Mountain`], [`TerrainType::Ice`],
+    ///   [`TerrainType::DeepOcean`] (`0.9`): all three are impassable
+    ///   per [`TerrainType::is_passable`], so no individual is ever
+    ///   actually standing "on" them in the habitable sense — grouped
+    ///   with the single highest (most exposed) value, per the task's
+    ///   own suggested treatment, rather than invented separately for
+    ///   terrain nothing can occupy.
+    pub fn thermal_buffer_coefficient(self) -> f32 {
+        match self {
+            TerrainType::Forest => 0.15,
+            TerrainType::Wetland => 0.4,
+            TerrainType::Highland => 0.5,
+            TerrainType::Coast => 0.55,
+            TerrainType::ShallowWater => 0.65,
+            TerrainType::Grassland => 0.7,
+            TerrainType::Desert => 0.85,
+            TerrainType::Mountain | TerrainType::Ice | TerrainType::DeepOcean => 0.9,
+        }
+    }
 }
 
 /// Every threshold `classify_with` uses to turn the three normalized
@@ -151,6 +208,55 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // --- Task T1.2: thermal_buffer_coefficient ---
+
+    #[test]
+    fn forest_is_more_thermally_buffered_than_open_grassland() {
+        // Dense canopy cover dampens drift toward ambient far better
+        // than open grassland — the spec's own headline example.
+        assert!(
+            TerrainType::Forest.thermal_buffer_coefficient()
+                < TerrainType::Grassland.thermal_buffer_coefficient()
+        );
+    }
+
+    #[test]
+    fn forest_is_more_thermally_buffered_than_desert_and_ice() {
+        assert!(
+            TerrainType::Forest.thermal_buffer_coefficient()
+                < TerrainType::Desert.thermal_buffer_coefficient()
+        );
+        assert!(
+            TerrainType::Forest.thermal_buffer_coefficient()
+                < TerrainType::Ice.thermal_buffer_coefficient()
+        );
+    }
+
+    #[test]
+    fn every_terrain_type_has_a_coefficient_within_the_unit_interval() {
+        // Exhaustiveness is enforced by the compiler (no wildcard arm in
+        // thermal_buffer_coefficient's match); this test additionally
+        // confirms every produced value is a sane multiplier.
+        for terrain in [
+            TerrainType::Grassland,
+            TerrainType::Forest,
+            TerrainType::Highland,
+            TerrainType::Mountain,
+            TerrainType::Desert,
+            TerrainType::Wetland,
+            TerrainType::Coast,
+            TerrainType::ShallowWater,
+            TerrainType::DeepOcean,
+            TerrainType::Ice,
+        ] {
+            let coefficient = terrain.thermal_buffer_coefficient();
+            assert!(
+                (0.0..=1.0).contains(&coefficient),
+                "{terrain:?} produced an out-of-range thermal buffer coefficient: {coefficient}"
+            );
         }
     }
 
