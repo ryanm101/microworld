@@ -1,12 +1,21 @@
 import type {
   ActionValueStats,
   ApiResult,
+  ChronicleEraResponse,
+  ChronicleEvent,
+  ChronicleEventsResponse,
   ClockHistoryEntry,
   ClockHistoryResponse,
   CognitiveSummary,
+  DeathCause,
+  Digest,
+  DigestPeriodQuery,
+  Era,
   IndividualDetail,
   IndividualSummary,
+  Narration,
   Position,
+  PopulationLabel,
   RegionMapSummary,
   ReplaySnapshot,
   TerrainGrid,
@@ -204,6 +213,131 @@ function isCognitiveSummary(value: unknown): value is CognitiveSummary {
   );
 }
 
+const ERAS: readonly Era[] = ['NoToolUse', 'OpportunisticToolUse', 'RegularToolUse'];
+
+function isEra(value: unknown): value is Era {
+  return typeof value === 'string' && (ERAS as readonly string[]).includes(value);
+}
+
+const DEATH_CAUSES: readonly DeathCause[] = [
+  'Starvation',
+  'Exhaustion',
+  'Injury',
+  'OldAge',
+  'Unknown',
+];
+
+function isDeathCause(value: unknown): value is DeathCause {
+  return typeof value === 'string' && (DEATH_CAUSES as readonly string[]).includes(value);
+}
+
+function isChronicleEvent(value: unknown): value is ChronicleEvent {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  const keys = Object.keys(v);
+  if (keys.length !== 1) {
+    return false;
+  }
+  const [kind] = keys;
+  const payload = v[kind] as Record<string, unknown>;
+  if (typeof payload !== 'object' || payload === null) {
+    return false;
+  }
+  switch (kind) {
+    case 'ToolAssistedHuntSucceeded':
+    case 'ScavengedCarrion':
+    case 'CraftedObject':
+    case 'SignalOutcomeAssociationLearned':
+    case 'SustainableHarvestObserved':
+      return typeof payload.individual === 'number' && typeof payload.tick === 'number';
+    case 'IndividualDied':
+      return (
+        typeof payload.individual === 'number' &&
+        typeof payload.tick === 'number' &&
+        isDeathCause(payload.cause)
+      );
+    case 'EraTransitioned':
+    case 'PopulationNamed':
+      return typeof payload.tick === 'number';
+    default:
+      return false;
+  }
+}
+
+function isPopulationLabel(value: unknown): value is PopulationLabel {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  const keys = Object.keys(v);
+  if (keys.length !== 1) {
+    return false;
+  }
+  if (keys[0] === 'Default') {
+    return typeof v.Default === 'number';
+  }
+  if (keys[0] === 'SelfChosen') {
+    return typeof v.SelfChosen === 'string';
+  }
+  return false;
+}
+
+function isNarration(value: unknown): value is Narration {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.era_sentence === 'string' &&
+    typeof v.dynamics_sentence === 'string' &&
+    typeof v.events_sentence === 'string'
+  );
+}
+
+function isDigest(value: unknown): value is Digest {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.period === 'string' &&
+    isEra(v.era) &&
+    isPopulationLabel(v.population_label) &&
+    isNarration(v.narration) &&
+    Array.isArray(v.highlighted_events) &&
+    v.highlighted_events.every(isChronicleEvent)
+  );
+}
+
+function isChronicleEventsResponse(value: unknown): value is ChronicleEventsResponse {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.world_id === 'number' &&
+    typeof v.region_id === 'number' &&
+    typeof v.captured_tick === 'number' &&
+    Array.isArray(v.events) &&
+    v.events.every(isChronicleEvent)
+  );
+}
+
+function isChronicleEraResponse(value: unknown): value is ChronicleEraResponse {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.world_id === 'number' &&
+    typeof v.region_id === 'number' &&
+    typeof v.captured_tick === 'number' &&
+    isEra(v.era)
+  );
+}
+
 async function fetchJson<T>(
   url: string,
   isValid: (value: unknown) => value is T,
@@ -324,5 +458,39 @@ export function fetchCognitiveSummary(
   return fetchJson(
     `${apiBase}/worlds/${encodeURIComponent(worldId)}/replay/${encodeURIComponent(regionId)}/${encodeURIComponent(tick)}/individuals/${encodeURIComponent(individualId)}/cognitive`,
     isCognitiveSummary,
+  );
+}
+
+export function fetchChronicleEvents(
+  apiBase: string,
+  worldId: string,
+  regionId: string,
+): Promise<ApiResult<ChronicleEventsResponse>> {
+  return fetchJson(
+    `${apiBase}/worlds/${encodeURIComponent(worldId)}/regions/${encodeURIComponent(regionId)}/chronicle/events`,
+    isChronicleEventsResponse,
+  );
+}
+
+export function fetchChronicleEra(
+  apiBase: string,
+  worldId: string,
+  regionId: string,
+): Promise<ApiResult<ChronicleEraResponse>> {
+  return fetchJson(
+    `${apiBase}/worlds/${encodeURIComponent(worldId)}/regions/${encodeURIComponent(regionId)}/chronicle/era`,
+    isChronicleEraResponse,
+  );
+}
+
+export function fetchChronicleDigest(
+  apiBase: string,
+  worldId: string,
+  regionId: string,
+  period: DigestPeriodQuery,
+): Promise<ApiResult<Digest>> {
+  return fetchJson(
+    `${apiBase}/worlds/${encodeURIComponent(worldId)}/regions/${encodeURIComponent(regionId)}/chronicle/digest?period=${encodeURIComponent(period)}`,
+    isDigest,
   );
 }

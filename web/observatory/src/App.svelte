@@ -9,6 +9,7 @@
   import CognitiveView from './components/CognitiveView.svelte';
   import TerrainView from './components/TerrainView.svelte';
   import WorldMapView from './components/WorldMapView.svelte';
+  import NewsPanel from './components/NewsPanel.svelte';
 
   // Config, not hardcoded: set via .env / VITE_* at build time.
   const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080';
@@ -23,7 +24,7 @@
   // from Postgres. Only the active view's components are mounted, so
   // switching to Historic stops the Live polling loop instead of letting
   // it run unseen in the background.
-  type Tab = 'live' | 'historic';
+  type Tab = 'live' | 'historic' | 'news';
   let activeTab = $state<Tab>('live');
 
   let statusResult = $state<ApiResult<WorldStatus>>({ status: 'loading' });
@@ -34,6 +35,7 @@
   let replayRegionId = $state<string | null>(null);
   let replayTick = $state<string | null>(null);
   let selectedIndividualId = $state<number | null>(null);
+  let newsRegionId = $state<string | null>(null);
 
   async function refresh() {
     statusResult = { status: 'loading' };
@@ -96,6 +98,15 @@
         >
           Historic
         </button>
+        <button
+          type="button"
+          class="tab"
+          class:active={activeTab === 'news'}
+          aria-current={activeTab === 'news'}
+          onclick={() => (activeTab = 'news')}
+        >
+          News
+        </button>
       </nav>
     </div>
     <form onsubmit={viewWorld}>
@@ -117,7 +128,7 @@
       <WorldCanvas {lifecycle} />
       <ClockHistoryPanel result={clockResult} />
     </div>
-  {:else}
+  {:else if activeTab === 'historic'}
     <div class="panels">
       <ReplayPanel
         {apiBase}
@@ -141,6 +152,10 @@
         tick={replayTick}
         individualId={selectedIndividualId}
       />
+    </div>
+  {:else}
+    <div class="panels">
+      <NewsPanel {apiBase} worldId={activeWorldId} bind:activeRegionId={newsRegionId} />
     </div>
   {/if}
 </main>
