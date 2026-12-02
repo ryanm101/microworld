@@ -410,6 +410,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronicle"
+version = "0.1.0"
+dependencies = [
+ "biology",
+ "identifiers",
+ "serde",
+ "social",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -696,6 +706,7 @@ version = "0.1.0"
 dependencies = [
  "geography",
  "identifiers",
+ "materials",
  "serde",
 ]
 
@@ -1640,6 +1651,7 @@ dependencies = [
  "brain-linear",
  "brain-recurrent",
  "brain-tabular",
+ "chronicle",
  "futures-util",
  "geography",
  "identifiers",
@@ -1790,9 +1802,11 @@ dependencies = [
  "biology",
  "brain-api",
  "brain-tabular",
+ "chronicle",
  "genome",
  "geography",
  "identifiers",
+ "materials",
  "memory",
  "motor",
  "postcard",
@@ -2092,11 +2106,16 @@ name = "region-node"
 version = "0.1.0"
 dependencies = [
  "biology",
+ "brain-api",
  "brain-tabular",
+ "chronicle",
+ "communication",
  "consensus",
+ "ecology",
  "genome",
  "geography",
  "identifiers",
+ "materials",
  "memory",
  "migration",
  "motor",
@@ -2106,8 +2125,10 @@ dependencies = [
  "platforms-linux",
  "postcard",
  "reproduction",
+ "senses",
  "serde",
  "simulation-core",
+ "social",
  "telemetry",
  "tempfile",
  "tokio",
@@ -2503,13 +2524,16 @@ dependencies = [
  "biology",
  "brain-api",
  "brain-tabular",
+ "communication",
  "ecology",
  "geography",
  "identifiers",
+ "materials",
  "memory",
  "migration",
  "motor",
  "senses",
+ "social",
 ]
 
 [[package]]
