@@ -63,14 +63,34 @@ pub enum TransferError {
 /// adjust_health` directly for anything else). Reuses `biology`'s own
 /// bounds checking: health is clamped at zero, and death is handled by
 /// `BiologicalState` itself, not duplicated here.
+///
+/// Also raises `pain`, proportional to `amount` — the one real trigger
+/// `Strike`/predator attacks/border-skirmishes all funnel through (see
+/// this module's own doc comment), so wiring it here once covers every
+/// real injury mechanism this project has, with no new injury
+/// mechanism of its own. [`PAIN_PER_INJURY_AMOUNT`]'s `1.0` placeholder
+/// means pain rises by exactly the same magnitude as the health loss
+/// itself — the simplest honest default until a real reason to decouple
+/// the two scales emerges. A no-op, not an error, if this exact call
+/// just killed the victim: `adjust_pain`'s own dead-individual guard
+/// rejects it, and a corpse has no further behavioral use for pain.
 pub fn inflict_injury(victim: &mut BiologicalState, amount: f32) -> Result<(), InjuryError> {
     if amount < 0.0 {
         return Err(InjuryError::NegativeAmount);
     }
     victim
         .adjust_health(-amount)
-        .map_err(|DeadIndividualError| InjuryError::VictimAlreadyDead)
+        .map_err(|DeadIndividualError| InjuryError::VictimAlreadyDead)?;
+    let _ = victim.adjust_pain(amount * PAIN_PER_INJURY_AMOUNT);
+    Ok(())
 }
+
+/// See [`inflict_injury`]'s doc comment for why this is `1.0` (pain and
+/// health-loss share the same `0.0..=1.0` scale, so a direct 1:1
+/// mapping is the simplest honest placeholder) — uncalibrated, same
+/// documented status as every other placeholder constant this project
+/// has introduced (e.g. `simulation_core::BASE_STRIKE_INJURY_AMOUNT`).
+pub const PAIN_PER_INJURY_AMOUNT: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InjuryError {
@@ -171,6 +191,31 @@ mod tests {
         let mut victim = BiologicalState::founder(Sex::Female);
         inflict_injury(&mut victim, 0.3).unwrap();
         assert!((victim.health() - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inflicting_injury_also_raises_pain_proportionally() {
+        let mut victim = BiologicalState::founder(Sex::Female);
+        inflict_injury(&mut victim, 0.3).unwrap();
+        assert!(
+            (victim.pain() - 0.3 * PAIN_PER_INJURY_AMOUNT).abs() < 1e-6,
+            "expected pain to rise by exactly amount * PAIN_PER_INJURY_AMOUNT, got {}",
+            victim.pain()
+        );
+    }
+
+    #[test]
+    fn an_injury_that_kills_the_victim_still_succeeds_even_though_pain_cannot_be_applied() {
+        let mut victim = BiologicalState::founder(Sex::Female);
+        let result = inflict_injury(&mut victim, 100.0);
+        assert!(result.is_ok(), "the health reduction itself must still succeed");
+        assert!(!victim.is_alive());
+        assert_eq!(
+            victim.pain(),
+            0.0,
+            "a corpse's adjust_pain call is rejected by BiologicalState's own guard, so pain \
+             stays at whatever it was before this fatal call"
+        );
     }
 
     #[test]
