@@ -129,7 +129,7 @@
 //! revisit) unless that pair's count is reset by a real depleting visit
 //! and later earns it again from a fresh run.
 
-use biology::{BiologicalState, MetabolicConfig};
+use biology::BiologicalState;
 use identifiers::IndividualId;
 use std::collections::{HashMap, HashSet};
 
@@ -219,55 +219,62 @@ pub struct IndividualSnapshot {
 /// support, not a richer taxonomy this project doesn't have the
 /// mechanics (or the per-tick history) to back up.
 ///
-/// **`OldAge` is fully determined, not inferred.** Every other death
-/// mechanism in this codebase (`biology::metabolism::apply_metabolic_consequences`'s
-/// starvation/exhaustion damage, `social::inflict_injury`) works by
-/// driving `health` to exactly `0.0`, which is what actually flips
-/// `BiologicalState::is_alive()` to `false`.
-/// `BiologicalState::advance_age` is the *only* mechanism that can flip
-/// it while `health` remains above `0.0` (age crossing
-/// `lifespan_ticks`, independent of health). Since
+/// **SPEC-energy-and-nutrition.md made this function unambiguous**:
+/// before that spec, hunger and energy each drove `health` down via
+/// their own independent curve, so a death with both onsets crossed at
+/// once couldn't honestly be attributed to one over the other —
+/// `Unknown` existed specifically for that case. Under the new model,
+/// sustained hunger drains `BiologicalState::energy_capacity` instead of
+/// `health`, and that ceiling reaching exactly `0.0` is itself the one
+/// and only starvation-related fatal event (`BiologicalState::
+/// adjust_energy_capacity`'s own direct death trigger) — there is no
+/// longer a second, independently-damaging curve to disambiguate
+/// against. The old "exhaustion" mechanism (energy deficit draining
+/// health) is retired outright, not replaced (see
+/// `biology::metabolism`'s own doc comment): `energy` alone can never
+/// be fatal anymore, so it contributes nothing to this function at all.
+///
+/// **`OldAge` is fully determined, not inferred.** The two mechanisms
+/// that can flip `BiologicalState::is_alive()` to `false` without
+/// touching `health` at all — `BiologicalState::advance_age` (age
+/// crossing `lifespan_ticks`) and `BiologicalState::
+/// adjust_energy_capacity` (capacity crossing `0.0`) — are both checked
+/// explicitly below, in that order, rather than inferred by exclusion.
 /// `simulation_core::apply_tick_biology` only calls `advance_age` after
-/// `apply_metabolic_consequences`, and `advance_age` immediately errors
-/// out on an individual metabolic consequences already killed this
-/// same tick (`BiologicalState`'s dead-individual guard), `health() >
-/// 0.0` at the exact tick death was first noticed is a deterministic
-/// proof the cause was age, not a guess — and `health() <= 0.0` is
-/// equally deterministic proof it was *not* age this tick, even if the
-/// individual also happened to be old enough.
+/// `apply_metabolic_consequences` (the capacity-depletion step), and
+/// `advance_age` immediately errors out on an individual that
+/// mechanism already killed this same tick (`BiologicalState`'s
+/// dead-individual guard) — so `age_ticks() >= lifespan_ticks` at the
+/// exact tick death was first noticed is a deterministic proof the
+/// cause was age, not a guess, and the same determinism means a
+/// capacity-collapse death this tick cannot also show `age_ticks()`
+/// having just crossed `lifespan_ticks` via this tick's own
+/// (never-run) `advance_age` call.
 ///
-/// **`Starvation`/`Exhaustion` are inferred from the same onset
-/// thresholds `apply_metabolic_consequences` itself uses**
-/// (`MetabolicConfig::default()`), checked against the final snapshot.
-/// When only one of hunger/energy has crossed its onset, the
-/// attribution is unambiguous (the other mechanism's damage is
-/// `0.0` by that function's own `deficit_depth <= 0.0` guard). When
-/// *both* have crossed onset simultaneously, this function returns
-/// `DeathCause::Unknown` rather than guessing between them: a single
-/// post-death snapshot cannot tell whether starvation's damage alone
-/// already crossed zero on the fatal tick (in which case exhaustion's
-/// branch never even ran — see that function's `if biology.is_alive()`
-/// guard between the two checks) or whether both contributed across
-/// this and earlier ticks. Resolving this precisely would need
-/// per-tick delta/cause-tagged health-damage instrumentation that
-/// doesn't exist yet — a named follow-up, not something this function
-/// should fabricate an answer for.
+/// **`Starvation` is now a direct check, not an inference**:
+/// `energy_capacity() <= 0.0` with `health() > 0.0` and age not yet
+/// crossed is, by construction (nothing else can zero capacity or flip
+/// `is_alive()` without zeroing health), proof the capacity ceiling
+/// itself was the fatal event.
 ///
-/// `Unknown` is also returned if `health() <= 0.0` but neither onset
-/// condition holds and no recent injury is known — a safety net for a
-/// health-zeroing mechanism this project doesn't have today, not a
-/// case real `region-node` state can currently reach.
+/// `Unknown` is returned if `health() > 0.0` but neither age nor
+/// capacity explain it (a safety net for a death mechanism this project
+/// doesn't have today, not a reachable case), and if `health() <= 0.0`
+/// but no recent injury/predator attack is known either (the identical
+/// safety net one level down, for a health-zeroing mechanism this
+/// project doesn't have — `Starvation`/`Exhaustion` can no longer reach
+/// zero health at all, so this branch is honestly narrower than it used
+/// to be).
 ///
 /// **`Predation` takes priority over `Injury`**, checked first, for the
-/// same reason `Injury` itself takes priority over the indirect
-/// metabolic inference below it: `recently_attacked_by_predator` is a
-/// real, direct fact tagged at the moment of attack (Task N2.3,
+/// same reason direct signals always win over an indirect inference:
+/// `recently_attacked_by_predator` is a real, direct fact tagged at the
+/// moment of attack (Task N2.3,
 /// `simulation_core::apply_tick_predators`'s own returned victim list),
-/// never an inference — the single most specific, most direct signal
-/// available always wins over a less direct one. A fatal predator
-/// attack can never also be tagged `Injury`: `recently_attacked_by_predator`
-/// and `recently_injured` are set from two structurally distinct real
-/// facts (a `PredatorGrid` hit vs. a `social::InteractionKind::Injury`
+/// never an inference. A fatal predator attack can never also be
+/// tagged `Injury`: `recently_attacked_by_predator` and
+/// `recently_injured` are set from two structurally distinct real facts
+/// (a `PredatorGrid` hit vs. a `social::InteractionKind::Injury`
 /// `interaction_history` record — see both fields' own doc comments), so
 /// there is no ambiguity to resolve between them beyond this priority
 /// order, which only matters for the (today unreachable, since nothing
@@ -281,19 +288,22 @@ pub fn infer_death_cause(
 ) -> DeathCause {
     if biology.health() > 0.0 {
         // `health() > 0.0` already proves the cause wasn't a health-
-        // zeroing mechanism (starvation/exhaustion/injury) — see this
-        // function's doc comment. Still check the age condition
-        // explicitly rather than returning `OldAge` by pure exclusion:
-        // today `advance_age` is the *only* other mechanism that can
-        // flip `is_alive()`, but asserting that forever by exclusion
-        // alone would silently start lying the day a future biology
-        // change adds a third one. If age hasn't actually crossed
-        // `lifespan_ticks`, this is a real "don't know" (unreachable
-        // through any mutator this codebase has today, but the honest
-        // answer if it ever became reachable), not a confident guess.
-        return if biology.age_ticks() >= lifespan_ticks {
-            DeathCause::OldAge
+        // zeroing mechanism (`Injury`/`Predation` — starvation and
+        // exhaustion can no longer zero health at all under this
+        // model) — see this function's doc comment. Age and capacity
+        // are both checked explicitly rather than inferred by
+        // exclusion: asserting "these are the only two possibilities"
+        // forever, without checking, would silently start lying the
+        // day a future biology change adds a third one.
+        if biology.age_ticks() >= lifespan_ticks {
+            return DeathCause::OldAge;
+        }
+        return if biology.energy_capacity() <= 0.0 {
+            DeathCause::Starvation
         } else {
+            // A real "don't know" — unreachable through any mutator
+            // this codebase has today, but the honest answer if it
+            // ever became reachable, not a confident guess.
             DeathCause::Unknown
         };
     }
@@ -303,14 +313,7 @@ pub fn infer_death_cause(
     if recently_injured {
         return DeathCause::Injury;
     }
-    let config = MetabolicConfig::default();
-    let starved = biology.hunger() > config.starvation_onset_hunger;
-    let exhausted = biology.energy() < config.exhaustion_onset_energy;
-    match (starved, exhausted) {
-        (true, false) => DeathCause::Starvation,
-        (false, true) => DeathCause::Exhaustion,
-        _ => DeathCause::Unknown,
-    }
+    DeathCause::Unknown
 }
 
 /// Detects every milestone that's true *this tick*, from real,
@@ -484,11 +487,14 @@ impl SustainableHarvestTracker {
 /// Why an individual died. Deliberately scoped to the death mechanisms
 /// that are *already real* in this codebase today (confirmed by
 /// inspection, not invented): `biology::metabolism::
-/// apply_metabolic_consequences` drains health from sustained hunger
-/// (`Starvation`) or sustained energy deficit (`Exhaustion`);
-/// `social::interaction::inflict_injury` drains health directly, called
-/// either from a `Strike` (`Injury`) or from a real
-/// `ecology::PredatorGrid` attack (`Predation` — Task N2.3,
+/// apply_metabolic_consequences` drains `BiologicalState::
+/// energy_capacity` from sustained hunger, which reaching exactly `0.0`
+/// is the fatal event (`Starvation` — SPEC-energy-and-nutrition.md;
+/// `Exhaustion` is kept as an enum variant but is no longer reachable,
+/// see that variant's own doc comment); `social::interaction::
+/// inflict_injury` drains health directly, called either from a
+/// `Strike` (`Injury`) or from a real `ecology::PredatorGrid` attack
+/// (`Predation` — Task N2.3,
 /// `SPEC-nature-predators-and-nightfall.md`; see
 /// [`IndividualSnapshot::recently_attacked_by_predator`]'s doc comment
 /// for how this is tagged from the real attack fact itself, not
@@ -504,21 +510,50 @@ impl SustainableHarvestTracker {
 /// project doesn't have the mechanics to support.
 ///
 /// `Unknown` is Task D2.2's own addition, added deliberately rather
-/// than silently guessing in two real cases
-/// [`infer_death_cause`](crate::events::infer_death_cause) can
-/// actually reach: (1) hunger and energy have *both* crossed their
-/// starvation/exhaustion onset thresholds at the moment of death, so a
-/// single snapshot cannot tell which curve's damage actually crossed
-/// zero on the fatal tick (see that function's doc comment for the
-/// exact reasoning); (2) health reached zero with neither onset
-/// crossed and no recent injury known — a safety net for a
-/// health-zeroing mechanism this project doesn't have today. Per this
-/// project's stated zero tolerance for asserting a classification that
-/// isn't earned by the data, both cases get an honestly-named "don't
-/// know" variant instead of a fabricated best guess.
+/// than silently guessing in the real cases
+/// [`infer_death_cause`](crate::events::infer_death_cause) can actually
+/// reach: `health() > 0.0` with neither age nor `energy_capacity`
+/// explaining it, or `health() <= 0.0` with no recent injury/predator
+/// attack known — both safety nets for a death mechanism this project
+/// doesn't have today, not cases real `region-node` state can currently
+/// reach. Per this project's stated zero tolerance for asserting a
+/// classification that isn't earned by the data, both cases get an
+/// honestly-named "don't know" variant instead of a fabricated best
+/// guess.
+///
+/// **Historical note on `Starvation`/`Exhaustion`'s original
+/// ambiguity**: before SPEC-energy-and-nutrition.md, hunger and energy
+/// each drove `health` down via their own independent curve, so a death
+/// with both onsets crossed at once genuinely could not be attributed
+/// to one over the other — that was `Unknown`'s original motivating
+/// case. That ambiguity is now structurally impossible: sustained
+/// hunger drains `BiologicalState::energy_capacity` instead of
+/// `health`, and the old energy-deficit "exhaustion" health-damage
+/// branch was retired outright (see `biology::metabolism`'s doc
+/// comment) rather than retargeted, so there is only one food-related
+/// threshold left to cross, not two independently-damaging ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DeathCause {
+    /// `BiologicalState::energy_capacity` reached exactly `0.0` — the
+    /// single unambiguous food-related death under
+    /// SPEC-energy-and-nutrition.md's model (see
+    /// [`infer_death_cause`]'s doc comment).
     Starvation,
+    /// **Retired as a reachable death cause by SPEC-energy-and-
+    /// nutrition.md.** Before that spec, sustained low `energy` drove
+    /// `health` to zero independently of hunger. Under the new model,
+    /// `Rest` always eventually restores `energy` back up to whatever
+    /// `energy_capacity` currently allows (see
+    /// `simulation_core::apply_tick_biology`'s Rest-restoration step),
+    /// so momentary low `energy` can no longer kill on its own —
+    /// [`infer_death_cause`] has no code path that still returns this
+    /// variant. Kept, not deleted: removing an enum variant would break
+    /// `Deserialize` on any already-persisted `Event::IndividualDied`
+    /// data (checkpoints/chronicles written before this spec) and the
+    /// observatory frontend's existing `DeathCause` union/narration
+    /// (`web/observatory/src/lib/types.ts`,
+    /// `web/observatory/src/components/NewsPanel.svelte`) still has a
+    /// real historical case to render.
     Exhaustion,
     Injury,
     /// A fatal real `ecology::PredatorGrid` attack — Task N2.3
@@ -771,7 +806,7 @@ mod tests {
 
     // --- Task D2.2: real event detection ---
 
-    use biology::{apply_metabolic_consequences, Sex};
+    use biology::{apply_metabolic_consequences, MetabolicConfig, Sex};
 
     /// A healthy, fully-quiet founder snapshot: alive, nothing notable
     /// happened this tick. Every dedicated test below starts from this
@@ -1004,7 +1039,12 @@ mod tests {
             ticks += 1;
         }
         assert!(!bio.is_alive(), "sustained max hunger must eventually kill");
-        assert!(bio.energy() >= config.exhaustion_onset_energy, "energy must stay clear of its own onset in this fixture");
+        assert_eq!(
+            bio.energy_capacity(),
+            0.0,
+            "the fatal event under this model is energy_capacity reaching zero"
+        );
+        assert_eq!(bio.health(), 1.0, "starvation must never touch health directly");
         assert_eq!(
             infer_death_cause(&bio, 1_000_000.0, false, false),
             DeathCause::Starvation
@@ -1012,25 +1052,34 @@ mod tests {
     }
 
     #[test]
-    fn infer_death_cause_exhaustion_from_a_real_sustained_energy_deficit_death() {
+    fn infer_death_cause_never_returns_exhaustion_sustained_zero_energy_no_longer_kills() {
+        // SPEC-energy-and-nutrition.md retired `Exhaustion` as a
+        // reachable death cause entirely (see that variant's own doc
+        // comment): sustained zero energy, with hunger untouched, must
+        // never flip `is_alive()` at all, so `infer_death_cause` is
+        // never even reached for this individual — there is no live
+        // code path left that can produce `DeathCause::Exhaustion`.
         let mut bio = BiologicalState::founder(Sex::Male);
         let config = MetabolicConfig::default();
         bio.adjust_energy(-1.0).unwrap();
-        let mut ticks = 0;
-        while bio.is_alive() && ticks < 5_000 {
+        for _ in 0..5_000 {
             apply_metabolic_consequences(&mut bio, &config);
-            ticks += 1;
         }
-        assert!(!bio.is_alive(), "sustained zero energy must eventually kill");
-        assert!(bio.hunger() <= config.starvation_onset_hunger, "hunger must stay clear of its own onset in this fixture");
-        assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, false, false),
-            DeathCause::Exhaustion
+        assert!(
+            bio.is_alive(),
+            "sustained zero energy alone must never be fatal under this model"
         );
+        assert_eq!(bio.energy_capacity(), 1.0);
     }
 
     #[test]
-    fn infer_death_cause_is_unknown_when_both_onset_conditions_are_crossed_at_once() {
+    fn infer_death_cause_is_starvation_even_with_hunger_and_zero_energy_both_present() {
+        // The original motivation for `Unknown` — hunger and energy
+        // both crossing their onsets at once — is now structurally
+        // impossible to leave ambiguous: energy no longer has any
+        // independent killing power, so even with energy forced to
+        // zero alongside sustained max hunger, death is still
+        // unambiguously `Starvation` once energy_capacity reaches zero.
         let mut bio = BiologicalState::founder(Sex::Female);
         let config = MetabolicConfig::default();
         bio.adjust_hunger(1.0).unwrap();
@@ -1041,12 +1090,11 @@ mod tests {
             ticks += 1;
         }
         assert!(!bio.is_alive());
-        assert!(bio.hunger() > config.starvation_onset_hunger);
-        assert!(bio.energy() < config.exhaustion_onset_energy);
+        assert_eq!(bio.energy_capacity(), 0.0);
         assert_eq!(
             infer_death_cause(&bio, 1_000_000.0, false, false),
-            DeathCause::Unknown,
-            "a single snapshot cannot disambiguate two simultaneously-active deficits"
+            DeathCause::Starvation,
+            "no longer ambiguous: there is only one food-related threshold left to cross"
         );
     }
 

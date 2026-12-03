@@ -101,17 +101,17 @@ Decide exactly how `DeathCause::Exhaustion` is kept meaningful (if at
 all) per the Plan phase's resolution of this — do not silently delete
 the enum variant without checking every narration/frontend call site.
 **Acceptance criteria:**
-- [ ] A real individual whose `energy_capacity` reaches `0.0` dies with
+- [x] A real individual whose `energy_capacity` reaches `0.0` dies with
       `DeathCause::Starvation`, deterministically, no `Unknown` fallback
       reachable through this pathway
-- [ ] Every existing `infer_death_cause`/`detect_events` test updated or
+- [x] Every existing `infer_death_cause`/`detect_events` test updated or
       confirmed still meaningful under the new model
 **Verification:** `cargo test -p chronicle -p simulation-core -p region-node`
 **Dependencies:** E1.2, E2.1
 **Estimated scope:** M
 
 ### Checkpoint E3
-- [ ] Success Criterion 4 demonstrated
+- [x] Success Criterion 4 demonstrated
 - [ ] Review with human before proceeding to E4
 
 ---
