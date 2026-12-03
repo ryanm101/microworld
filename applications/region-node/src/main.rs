@@ -780,6 +780,15 @@ struct RegionPopulation {
     /// with it (see `social::election`'s module doc for why). Same
     /// not-persisted-across-a-restart acceptance as `leadership_window`.
     election: social::ElectionState,
+    /// SPEC-migration-trade-and-contact.md's population-mood tally
+    /// (Decision 2) — a wholly separate instance from
+    /// `chronicle`'s own `SocialDynamics::aggression_rate`, fed from
+    /// the identical real `Strike`/`PhysicalInteraction` consequences
+    /// `chronicle_snapshot`'s `InteractionCounts` already derives from,
+    /// but never through `chronicle` itself (see `social::contact`'s
+    /// module doc for the full reasoning). Same not-persisted-across-a-
+    /// restart acceptance as `election`/`leadership_window`.
+    mood: social::PopulationMoodTally,
 }
 
 /// See `RegionPopulation::milestones_recorded`'s doc comment.
@@ -844,6 +853,7 @@ impl RegionPopulation {
             milestones_recorded: MilestoneFlags::default(),
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
             election: social::ElectionState::new(),
+            mood: social::PopulationMoodTally::new(),
         }
     }
 
@@ -948,6 +958,31 @@ impl RegionPopulation {
         // late, and `recently_injured` reflects this tick's real
         // interaction history, not a stale one).
         simulation_core::apply_tick_social_interactions(&mut self.individuals, tick);
+        // SPEC-migration-trade-and-contact.md's population-mood tally
+        // (Decision 2): fed directly from this tick's own real
+        // `social::InteractionKind::Injury`/`ResourceTransfer` records
+        // — the exact same raw per-tick facts `chronicle_snapshot`'s
+        // own `InteractionCounts` derives from (see that method's doc
+        // comment for the identical "honest double-counting" caveat:
+        // each real pairwise interaction is recorded from both
+        // participants' own history, so it's counted here twice too),
+        // but read independently, never through `chronicle` — see
+        // `social::contact`'s module doc for why this must stay a
+        // second, separate tally from chronicle's own aggregate,
+        // mirroring `self.election`/`self.leadership_window` above.
+        for individual in self.individuals.iter().filter(|i| i.biology.is_alive()) {
+            for record in individual.interaction_history().records() {
+                if record.tick != tick {
+                    continue;
+                }
+                match record.kind {
+                    social::InteractionKind::Injury { .. } => self.mood.record_hostile_event(),
+                    social::InteractionKind::ResourceTransfer { .. } => {
+                        self.mood.record_friendly_event();
+                    }
+                }
+            }
+        }
         // Third: resolve this tick's real `Vocalise` production/
         // perception — SPEC-communication-social.md's gap-closing task,
         // the identical kind of gap `apply_tick_social_interactions`
@@ -1220,7 +1255,13 @@ impl RegionPopulation {
                 // destination path, the same "caller resolved it,
                 // chronicle only records it" shape `LeadershipChanged`
                 // already established above.
-                | chronicle::Event::IndividualMigrated { .. } => false,
+                | chronicle::Event::IndividualMigrated { .. }
+                // Same reasoning again: `detect_events` never produces
+                // this either — a real `ContactResolved` is recorded
+                // directly from `accept_migrant`'s own contact-
+                // resolution step, the identical "caller resolved it,
+                // chronicle only records it" shape.
+                | chronicle::Event::ContactResolved { .. } => false,
             };
             if !already_recorded_once {
                 self.event_log.record(event);
@@ -1656,6 +1697,7 @@ impl RegionPopulation {
             milestones_recorded: MilestoneFlags::default(),
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
             election: social::ElectionState::new(),
+            mood: social::PopulationMoodTally::new(),
         })
     }
 }
@@ -2192,6 +2234,41 @@ async fn drive_migrations(
     }
 }
 
+/// Fraction of the *giver's* real carried-resources surplus moved in
+/// one real friendly-contact trade exchange (Decision 3,
+/// SPEC-migration-trade-and-contact.md) — the same placeholder shape
+/// as `simulation_core::PHYSICAL_INTERACTION_TRANSFER_FRACTION`'s own
+/// "some fraction of the giver's surplus, not all of it" judgment
+/// call, just a separate constant since this is a distinct real-world
+/// cause (a border trade, not a mutual `PhysicalInteraction`), not a
+/// shared tunable. Applied once per nearby resident found, not divided
+/// among them — `social::transfer_resources` never fabricates past
+/// what the giver actually has, so a migrant adjacent to several
+/// residents simply has less left to give the next one, not a
+/// double-spend. Placeholder, not yet calibrated.
+const MIGRANT_TRADE_TRANSFER_FRACTION: f32 = 0.2;
+
+/// Real injury inflicted on a migrant whose arrival resolved
+/// adversarial (Decision 4). Fixed, unlike a `Strike`'s
+/// `strike_injury_amount(striker.traits.strength)` — there is no
+/// single attacking individual on the other side of this consequence,
+/// the destination's leader-and-population contact decision itself is
+/// the real cause, so a fixed placeholder magnitude is the honest
+/// choice rather than inventing a stand-in "attacker" to derive one
+/// from. Placeholder, not yet calibrated.
+const ADVERSARIAL_CONTACT_INJURY_AMOUNT: f32 = 0.25;
+
+/// Mirrors `simulation_core::are_adjacent`'s exact dx<=1/dy<=1 rule —
+/// that function is private to `simulation-core`, so this duplicates
+/// its shape rather than inventing a new proximity rule for "nearby
+/// destination individuals" (SPEC-migration-trade-and-contact.md's own
+/// Open Question answer).
+fn are_nearby(a: motor::LocalPosition, b: motor::LocalPosition) -> bool {
+    let dx = (a.x as i64 - b.x as i64).abs();
+    let dy = (a.y as i64 - b.y as i64).abs();
+    dx <= 1 && dy <= 1
+}
+
 /// Decodes a real migration payload and, if it decodes cleanly, admits
 /// it into `population` — split out of `drive_migrations` so this,
 /// the one effectful step Success Criteria 2/3/5 actually care about,
@@ -2203,6 +2280,29 @@ async fn drive_migrations(
 /// no-op rather than a panic regardless — the transport layer's own
 /// "corrupt/foreign bytes: drop" convention, see `consensus::network::
 /// NetworkShared::pump_once`).
+///
+/// SPEC-migration-trade-and-contact.md's leader-mediated contact
+/// decision is resolved here, against the destination's own *current*
+/// (pre-arrival) sitting leader and population-mood tally — never
+/// chronicle data (see `social::contact`'s module doc).
+///
+/// **Documented deviation from Decision 4's literal wording.** By the
+/// time this function runs, `drive_destination`'s
+/// `PrepareMigrationDestination` -> `CommitMigration` ->
+/// `ActivateMigrationDestination` steps have already replicated
+/// through Raft (see `drive_migrations`'s own doc comment) — the
+/// migration transaction is not "abortable" here without extending
+/// `consensus::ManagementCommand`/`ManagementState` with a real new
+/// rejection path, a materially larger change than this spec's own
+/// Boundaries anticipated. The choice made instead: an adversarial
+/// decision never reverses the already-committed transaction — the
+/// migrant is still admitted — but the migrant "fights their way in
+/// and pays for it," taking a real `social::inflict_injury` as the
+/// leader-driven consequence. A friendly decision admits the migrant
+/// unharmed, plus a real `social::transfer_resources` exchange against
+/// adjacent residents. This keeps every consequence inside this
+/// function's existing hook, touches zero FSM/consensus code, and
+/// still gives the leader's own traits a real, measurable effect.
 fn accept_migrant(
     population: &mut RegionPopulation,
     payload: &[u8],
@@ -2213,9 +2313,25 @@ fn accept_migrant(
     let Ok(record) = postcard::from_bytes::<persistence::IndividualRecord>(payload) else {
         return false;
     };
-    let Some(individual) = record_to_individual(&record, tabular_config) else {
+    let Some(mut individual) = record_to_individual(&record, tabular_config) else {
         return false;
     };
+
+    // The destination's real sitting leader, looked up by identity
+    // against this destination's own live population — not the
+    // migrant's own traits, and not any chronicle-derived data. A
+    // leader id the election tally names but who is no longer actually
+    // present/alive in `population.individuals` is treated identically
+    // to "no leader yet" (Success Criterion 5's documented fallback),
+    // never an `.unwrap()`/panic.
+    let leader_traits = population
+        .election
+        .leader()
+        .and_then(|leader_id| population.individuals.iter().find(|resident| resident.id == leader_id))
+        .map(|leader| leader.traits);
+    let decision = social::resolve_contact_for_destination(leader_traits.as_ref(), &population.mood);
+    let friendly = matches!(decision, social::ContactDecision::Friendly);
+
     // Decision 1 (SPEC-colonization-and-migration.md): deliberately no
     // `carrying_capacity` check here — migration arrivals are never
     // gated by it, unlike births (`handle_conception`/`handle_births`).
@@ -2225,6 +2341,52 @@ fn accept_migrant(
     population.event_log.record(chronicle::Event::IndividualMigrated {
         individual: individual.id,
         source_region,
+        tick,
+    });
+
+    if friendly {
+        // Decision 3: a real resource exchange against whichever
+        // already-resident individuals are spatially adjacent to the
+        // migrant's own arrival position — the same giver/receiver-by-
+        // comparison shape `apply_tick_social_interactions`'s own
+        // `PhysicalInteraction` handling already uses, just against a
+        // migrant instead of two residents.
+        let migrant_position = individual.position;
+        let nearby_resident_indices: Vec<usize> = population
+            .individuals
+            .iter()
+            .enumerate()
+            .filter(|(_, resident)| {
+                resident.biology.is_alive() && are_nearby(resident.position, migrant_position)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for index in nearby_resident_indices {
+            let resident = &mut population.individuals[index];
+            let (giver, receiver) = match individual
+                .biology
+                .carried_resources()
+                .partial_cmp(&resident.biology.carried_resources())
+            {
+                Some(std::cmp::Ordering::Greater) => (&mut individual.biology, &mut resident.biology),
+                Some(std::cmp::Ordering::Less) => (&mut resident.biology, &mut individual.biology),
+                // Tied (including "neither carries anything"): nothing
+                // real to give, a legal no-op.
+                _ => continue,
+            };
+            let amount = giver.carried_resources() * MIGRANT_TRADE_TRANSFER_FRACTION;
+            let _ = social::transfer_resources(giver, receiver, amount);
+        }
+    } else {
+        // Decision 4 (as deviated — see this function's own doc
+        // comment): the migrant is still admitted below, but takes a
+        // real injury as the adversarial decision's consequence.
+        let _ = social::inflict_injury(&mut individual.biology, ADVERSARIAL_CONTACT_INJURY_AMOUNT);
+    }
+
+    population.event_log.record(chronicle::Event::ContactResolved {
+        individual: individual.id,
+        friendly,
         tick,
     });
     population.individuals.push(individual);
@@ -3219,6 +3381,7 @@ mod tests {
                 milestones_recorded: MilestoneFlags::default(),
                 leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
                 election: social::ElectionState::new(),
+            mood: social::PopulationMoodTally::new(),
             };
 
             for tick in 1..=TICKS {
@@ -4300,6 +4463,7 @@ mod tests {
             milestones_recorded: MilestoneFlags::default(),
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
             election: social::ElectionState::new(),
+            mood: social::PopulationMoodTally::new(),
         }
     }
 
@@ -4504,6 +4668,238 @@ mod tests {
                     && *recorded_source == source_region
             )),
             "a real completed migration must produce a real Event::IndividualMigrated, got {events:?}"
+        );
+    }
+
+    /// Like [`sample_migrating_individual`], but with caller-chosen
+    /// traits/position — needed so a test can place a real destination
+    /// resident exactly where SPEC-migration-trade-and-contact.md's
+    /// contact-resolution/trade wiring actually looks (as the sitting
+    /// leader, as a nearby trade partner, or both).
+    fn sample_resident(
+        id: u64,
+        region: identifiers::RegionId,
+        position: motor::LocalPosition,
+        traits: biology::Traits,
+    ) -> simulation_core::SimIndividual {
+        simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(id),
+            region,
+            position,
+            traits,
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(brain_tabular::TabularBrain::new(
+                id,
+                PopulationConfig::default().tabular_config(),
+            )),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        )
+    }
+
+    /// Forces a real sitting leader into `population.election` the
+    /// same way a real tick loop would (feed the tally, then advance)
+    /// — not a test-only backdoor setter, since `ElectionState` has no
+    /// such thing (see `social::election`'s own module doc on why).
+    fn force_leader(population: &mut RegionPopulation, leader_id: identifiers::IndividualId) {
+        population.election.record_imitation(leader_id);
+        assert_eq!(
+            population.election.advance(0, |_| true),
+            social::ElectionOutcome::FirstElection(leader_id),
+            "test setup must actually produce the intended leader"
+        );
+        assert_eq!(population.election.leader(), Some(leader_id));
+    }
+
+    /// Success Criteria 1/2/3 (SPEC-migration-trade-and-contact.md),
+    /// proven end-to-end through the real `accept_migrant` hook: a
+    /// destination whose real sitting leader has low `aggression`/high
+    /// `risk_tolerance` resolves the contact friendly, and a real
+    /// nonzero `social::transfer_resources` exchange actually occurs
+    /// between the admitted migrant (who has real surplus) and the
+    /// adjacent resident leader.
+    #[test]
+    fn a_low_aggression_leader_resolves_contact_friendly_and_a_real_trade_occurs() {
+        let destination_region = identifiers::RegionId::new(1);
+        let leader_traits =
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.1, 0.5, 0.9, 0.5, 100_000.0, 0.5);
+        // Adjacent to the migrant's own decoded arrival position (3, 4)
+        // — see `sample_migrating_individual`'s hardcoded position.
+        let leader = sample_resident(
+            1,
+            destination_region,
+            motor::LocalPosition { x: 3, y: 5 },
+            leader_traits,
+        );
+        let runtime = simulation_core::RegionRuntime::generate(1, destination_region);
+        let mut population = single_individual_population(destination_region, runtime, leader);
+        force_leader(&mut population, identifiers::IndividualId::new(1));
+        assert_eq!(
+            population.individuals[0].biology.carried_resources(),
+            0.0,
+            "test setup: the resident must start with nothing, so any nonzero carried_resources \
+             after the trade must have come from the migrant"
+        );
+
+        let source_region = identifiers::RegionId::new(0);
+        let mut migrant = sample_migrating_individual(2, source_region);
+        migrant
+            .biology
+            .adjust_carried_resources(5.0)
+            .expect("a freshly-constructed founder is alive");
+        let payload = sample_migration_payload(destination_region, &migrant);
+        let tabular_config = PopulationConfig::default().tabular_config();
+
+        let admitted =
+            accept_migrant(&mut population, &payload, source_region, 7, tabular_config);
+
+        assert!(admitted);
+        assert_eq!(population.individuals.len(), 2);
+        let migrant_after = population
+            .individuals
+            .iter()
+            .find(|i| i.id == identifiers::IndividualId::new(2))
+            .expect("the migrant must be admitted");
+        let resident_after = population
+            .individuals
+            .iter()
+            .find(|i| i.id == identifiers::IndividualId::new(1))
+            .expect("the resident leader must still be present");
+        assert!(
+            migrant_after.biology.carried_resources() < 5.0,
+            "a real friendly trade must actually move some of the migrant's real surplus away"
+        );
+        assert!(
+            resident_after.biology.carried_resources() > 0.0,
+            "a real friendly trade must actually deposit real resources with the adjacent \
+             resident — Success Criterion 2"
+        );
+        assert!(
+            migrant_after.biology.is_alive(),
+            "a friendly decision must never injure the migrant"
+        );
+        let events = population.event_log.events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                chronicle::Event::ContactResolved {
+                    individual,
+                    friendly: true,
+                    tick: 7,
+                } if *individual == identifiers::IndividualId::new(2)
+            )),
+            "a real friendly resolution must produce a real Event::ContactResolved {{ friendly: \
+             true, .. }}, got {events:?}"
+        );
+    }
+
+    /// Success Criteria 1/3, proven end-to-end: a destination whose
+    /// real sitting leader has high `aggression`/low `risk_tolerance`
+    /// resolves the contact adversarial, and the admitted migrant
+    /// actually takes a real `social::inflict_injury` consequence —
+    /// see `accept_migrant`'s own doc comment for the documented
+    /// deviation from Decision 4's literal "transaction aborted"
+    /// wording (the migrant is still admitted, not turned away; the
+    /// real, measurable leader-driven consequence is the injury, not a
+    /// rejection).
+    #[test]
+    fn a_high_aggression_leader_resolves_contact_adversarial_and_the_migrant_takes_a_real_injury() {
+        let destination_region = identifiers::RegionId::new(1);
+        let leader_traits =
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.9, 0.5, 0.1, 0.5, 100_000.0, 0.5);
+        let leader = sample_resident(
+            1,
+            destination_region,
+            motor::LocalPosition { x: 20, y: 20 },
+            leader_traits,
+        );
+        let runtime = simulation_core::RegionRuntime::generate(1, destination_region);
+        let mut population = single_individual_population(destination_region, runtime, leader);
+        force_leader(&mut population, identifiers::IndividualId::new(1));
+
+        let source_region = identifiers::RegionId::new(0);
+        let migrant = sample_migrating_individual(2, source_region);
+        let payload = sample_migration_payload(destination_region, &migrant);
+        let tabular_config = PopulationConfig::default().tabular_config();
+
+        let admitted =
+            accept_migrant(&mut population, &payload, source_region, 9, tabular_config);
+
+        assert!(
+            admitted,
+            "the documented Decision-4 deviation means the migrant is still admitted — see \
+             accept_migrant's own doc comment"
+        );
+        let migrant_after = population
+            .individuals
+            .iter()
+            .find(|i| i.id == identifiers::IndividualId::new(2))
+            .expect("the migrant must still be admitted, per the documented deviation");
+        assert!(
+            migrant_after.biology.health() < 1.0,
+            "a real adversarial resolution must leave the migrant with a real, measurable injury"
+        );
+        let events = population.event_log.events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                chronicle::Event::ContactResolved {
+                    individual,
+                    friendly: false,
+                    tick: 9,
+                } if *individual == identifiers::IndividualId::new(2)
+            )),
+            "a real adversarial resolution must produce a real Event::ContactResolved {{ \
+             friendly: false, .. }}, got {events:?}"
+        );
+    }
+
+    /// Success Criterion 5, proven end-to-end against real
+    /// `RegionPopulation` state: a destination with no sitting leader
+    /// yet (a fresh `ElectionState`, never advanced) still resolves a
+    /// real migration attempt — using the documented fallback, not a
+    /// panic and not silent.
+    #[test]
+    fn a_destination_with_no_sitting_leader_yet_still_resolves_the_contact_via_the_documented_fallback() {
+        let destination_region = identifiers::RegionId::new(1);
+        let resident = sample_resident(
+            1,
+            destination_region,
+            motor::LocalPosition { x: 20, y: 20 },
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+        );
+        let runtime = simulation_core::RegionRuntime::generate(1, destination_region);
+        let mut population = single_individual_population(destination_region, runtime, resident);
+        assert_eq!(
+            population.election.leader(),
+            None,
+            "test setup: this destination must not have held a real election yet"
+        );
+
+        let source_region = identifiers::RegionId::new(0);
+        let migrant = sample_migrating_individual(2, source_region);
+        let payload = sample_migration_payload(destination_region, &migrant);
+        let tabular_config = PopulationConfig::default().tabular_config();
+
+        let admitted =
+            accept_migrant(&mut population, &payload, source_region, 3, tabular_config);
+
+        assert!(admitted);
+        let events = population.event_log.events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                chronicle::Event::ContactResolved {
+                    individual,
+                    friendly: true,
+                    tick: 3,
+                } if *individual == identifiers::IndividualId::new(2)
+            )),
+            "the documented no-leader fallback (friendly) must hold through the real wiring, \
+             got {events:?}"
         );
     }
 
@@ -4797,6 +5193,7 @@ mod tests {
             milestones_recorded: MilestoneFlags::default(),
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
             election: social::ElectionState::new(),
+            mood: social::PopulationMoodTally::new(),
         }
     }
 
