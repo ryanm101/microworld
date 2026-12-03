@@ -59,6 +59,28 @@ impl RegionGridLayout {
     }
 }
 
+/// Anything `attempt_boundary_crossing` can consult for "what land-
+/// adjacent region sits across this edge" — implemented by the legacy
+/// grid math above (kept only as the equivalence baseline
+/// `migration::topology::WorldTopology::flat_six_region_grid`'s own
+/// doc comment/tests check themselves against, per
+/// SPEC-world-topology-and-seafaring.md's Deployment Scope) and by the
+/// real `WorldTopology` every live caller now uses instead
+/// (SPEC-world-topology-and-seafaring.md Decision 1). This trait is
+/// the entire mechanism by which `attempt_boundary_crossing`'s own
+/// terrain/edge legality logic below stays completely unchanged while
+/// its adjacency *source* moves from grid math to explicit data —
+/// nothing else in this function needed to know which backs it.
+pub trait LandAdjacency {
+    fn neighbor(&self, region: RegionId, direction: Direction) -> Option<RegionId>;
+}
+
+impl LandAdjacency for RegionGridLayout {
+    fn neighbor(&self, region: RegionId, direction: Direction) -> Option<RegionId> {
+        RegionGridLayout::neighbor(self, region, direction)
+    }
+}
+
 /// Which terrain types a crossing may not land on. Defaults match
 /// `motor::MotorConfig`'s default (deep ocean and mountains) — the
 /// knob to change which terrain blocks a *boundary* crossing
@@ -92,8 +114,8 @@ pub enum BoundaryError {
 /// to already have `destination_map` (the neighbouring region's
 /// generated terrain) on hand — this function only judges legality, it
 /// doesn't fetch or generate anything.
-pub fn attempt_boundary_crossing(
-    layout: &RegionGridLayout,
+pub fn attempt_boundary_crossing<L: LandAdjacency>(
+    layout: &L,
     config: &BoundaryConfig,
     source_region: RegionId,
     position: LocalPosition,

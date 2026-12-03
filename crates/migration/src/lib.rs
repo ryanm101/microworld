@@ -8,7 +8,11 @@
 mod boundary;
 mod coordinator;
 mod protocol;
+mod topology;
 
-pub use boundary::{attempt_boundary_crossing, BoundaryConfig, BoundaryError, RegionGridLayout};
+pub use boundary::{
+    attempt_boundary_crossing, BoundaryConfig, BoundaryError, LandAdjacency, RegionGridLayout,
+};
 pub use coordinator::{MigrationCoordinator, SourceOutcome};
 pub use protocol::{issue_migration_command, MigrationError};
+pub use topology::{WaterRoute, WorldTopology};
