@@ -168,7 +168,9 @@ export type ChronicleEvent =
         reason: LeadershipChangeReason;
         tick: number;
       };
-    };
+    }
+  | { IndividualMigrated: { individual: number; source_region: number; tick: number } }
+  | { ContactResolved: { individual: number; friendly: boolean; tick: number } };
 
 // `chronicle::PopulationLabel` is also externally tagged: `Default`
 // carries a `RegionId`, which is itself a single-field newtype struct —

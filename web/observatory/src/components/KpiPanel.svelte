@@ -27,6 +27,14 @@
     deathCounts: Partial<Record<DeathCause, number>>;
     currentLeader: number | null;
     electionCount: number;
+    /** Real arrivals via `chronicle::Event::IndividualMigrated` —
+     * SPEC-colonization-and-migration.md. */
+    migrationsIn: number;
+    /** Real `chronicle::Event::ContactResolved` outcomes —
+     * SPEC-migration-trade-and-contact.md — split by the leader's real
+     * decision, not just a combined total. */
+    friendlyContacts: number;
+    adversarialContacts: number;
   };
 
   let result = $state<ApiResult<RegionKpis[]>>({ status: 'loading' });
@@ -48,6 +56,9 @@
     let currentLeader: number | null = null;
     let currentLeaderTick = -1;
     let electionCount = 0;
+    let migrationsIn = 0;
+    let friendlyContacts = 0;
+    let adversarialContacts = 0;
 
     for (const event of events) {
       const [kind] = Object.keys(event) as (keyof ChronicleEvent)[];
@@ -65,6 +76,15 @@
           currentLeaderTick = tick;
           currentLeader = newLeader;
         }
+      } else if (kind === 'IndividualMigrated') {
+        migrationsIn += 1;
+      } else if (kind === 'ContactResolved') {
+        const { friendly } = (event as { ContactResolved: { friendly: boolean } }).ContactResolved;
+        if (friendly) {
+          friendlyContacts += 1;
+        } else {
+          adversarialContacts += 1;
+        }
       }
     }
 
@@ -77,6 +97,9 @@
       deathCounts,
       currentLeader,
       electionCount,
+      migrationsIn,
+      friendlyContacts,
+      adversarialContacts,
     };
   }
 
@@ -166,6 +189,8 @@
             <th scope="col">Deaths</th>
             <th scope="col">Current leader</th>
             <th scope="col">Elections held</th>
+            <th scope="col">Migrations in</th>
+            <th scope="col">Contacts (friendly/adversarial)</th>
           </tr>
         </thead>
         <tbody>
@@ -200,6 +225,10 @@
                 {/if}
               </td>
               <td class="mono" data-testid="kpi-elections-{row.regionId}">{row.electionCount}</td>
+              <td class="mono" data-testid="kpi-migrations-{row.regionId}">{row.migrationsIn}</td>
+              <td class="mono" data-testid="kpi-contacts-{row.regionId}">
+                {row.friendlyContacts} / {row.adversarialContacts}
+              </td>
             </tr>
           {/each}
         </tbody>

@@ -282,6 +282,18 @@ function isChronicleEvent(value: unknown): value is ChronicleEvent {
         isLeadershipChangeReason(payload.reason) &&
         typeof payload.tick === 'number'
       );
+    case 'IndividualMigrated':
+      return (
+        typeof payload.individual === 'number' &&
+        typeof payload.source_region === 'number' &&
+        typeof payload.tick === 'number'
+      );
+    case 'ContactResolved':
+      return (
+        typeof payload.individual === 'number' &&
+        typeof payload.friendly === 'boolean' &&
+        typeof payload.tick === 'number'
+      );
     default:
       return false;
   }

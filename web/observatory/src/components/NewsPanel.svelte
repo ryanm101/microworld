@@ -130,8 +130,18 @@
     if ('PopulationNamed' in event) {
       return `Tick ${event.PopulationNamed.tick} — the population chose a name`;
     }
-    const { reason, tick } = event.LeadershipChanged;
-    return `Tick ${tick} — ${LEADERSHIP_CHANGE_LABEL[reason] ?? reason}`;
+    if ('LeadershipChanged' in event) {
+      const { reason, tick } = event.LeadershipChanged;
+      return `Tick ${tick} — ${LEADERSHIP_CHANGE_LABEL[reason] ?? reason}`;
+    }
+    if ('IndividualMigrated' in event) {
+      const { individual, tick } = event.IndividualMigrated;
+      return `Tick ${tick} — individual ${individual} migrated into the region from a neighbour`;
+    }
+    const { friendly, tick } = event.ContactResolved;
+    return friendly
+      ? `Tick ${tick} — a border meeting resolved peacefully and resources were traded`
+      : `Tick ${tick} — a border meeting turned into a skirmish`;
   }
 
   onMount(() => {
