@@ -706,6 +706,12 @@ struct RegionPopulation {
     /// `era_window`/`naming_window` above (a restart's rolling window
     /// restarts empty; narrower, not incorrect).
     leadership_window: chronicle::LeadershipWindow,
+    /// Formal, gameplay-affecting leadership — a wholly separate tally
+    /// from `leadership_window` above, fed from the same real
+    /// `simulation_core::apply_tick_imitation` events but never shared
+    /// with it (see `social::election`'s module doc for why). Same
+    /// not-persisted-across-a-restart acceptance as `leadership_window`.
+    election: social::ElectionState,
 }
 
 /// See `RegionPopulation::milestones_recorded`'s doc comment.
@@ -767,6 +773,7 @@ impl RegionPopulation {
             naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
             milestones_recorded: MilestoneFlags::default(),
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
+            election: social::ElectionState::new(),
         }
     }
 
@@ -875,15 +882,64 @@ impl RegionPopulation {
         // kind of gap the two passes above already closed, now closed
         // for observational learning. Must run after every individual's
         // own tick (needs final positions/`last_action`/`last_reward`),
-        // same as the two passes above. Every real imitation event this
-        // call reports is fed into `leadership_window` as a real
-        // `chronicle::ImitationFact` — the only data that window is ever
-        // allowed to see (see `chronicle::leadership`'s module doc,
-        // "Read-only, measurement-only": this never feeds back into
-        // `calculate_reward`, action legality, or anything else).
-        for demonstrator in simulation_core::apply_tick_imitation(&mut self.individuals, tick) {
+        // same as the two passes above. The sitting formal leader (if
+        // any) is passed in so their demonstrations carry real extra
+        // imitation weight (`social::LEADER_IMITATION_BONUS` — see
+        // `apply_tick_imitation`'s own doc comment). Every real
+        // imitation event this call reports is fed into *two*
+        // deliberately separate tallies: `leadership_window`, a real
+        // `chronicle::ImitationFact` (the only data that window is ever
+        // allowed to see — "Read-only, measurement-only") and
+        // `self.election`, the real gameplay-affecting tally (see
+        // `social::election`'s module doc for why these must never be
+        // merged).
+        let imitated_this_tick =
+            simulation_core::apply_tick_imitation(&mut self.individuals, tick, self.election.leader());
+        for demonstrator in imitated_this_tick {
             self.leadership_window
                 .record(chronicle::ImitationFact { demonstrator });
+            self.election.record_imitation(demonstrator);
+        }
+        let leader_is_alive = |id: identifiers::IndividualId| {
+            self.individuals
+                .iter()
+                .any(|individual| individual.id == id && individual.biology.is_alive())
+        };
+        let previous_leader = self.election.leader();
+        match self.election.advance(tick, leader_is_alive) {
+            social::ElectionOutcome::NoChange => {}
+            social::ElectionOutcome::FirstElection(new_leader) => {
+                self.event_log.record(chronicle::Event::LeadershipChanged {
+                    previous: previous_leader,
+                    new: Some(new_leader),
+                    reason: chronicle::LeadershipChangeReason::FirstElection,
+                    tick,
+                });
+            }
+            social::ElectionOutcome::Succession { deceased, incoming } => {
+                self.event_log.record(chronicle::Event::LeadershipChanged {
+                    previous: Some(deceased),
+                    new: incoming,
+                    reason: chronicle::LeadershipChangeReason::Succession,
+                    tick,
+                });
+            }
+            social::ElectionOutcome::Rebellion { deposed, incoming } => {
+                self.event_log.record(chronicle::Event::LeadershipChanged {
+                    previous: Some(deposed),
+                    new: Some(incoming),
+                    reason: chronicle::LeadershipChangeReason::Rebellion,
+                    tick,
+                });
+            }
+            social::ElectionOutcome::TermCompleted { outgoing, incoming } => {
+                self.event_log.record(chronicle::Event::LeadershipChanged {
+                    previous: Some(outgoing),
+                    new: Some(incoming),
+                    reason: chronicle::LeadershipChangeReason::TermCompleted,
+                    tick,
+                });
+            }
         }
         // Fourth-and-a-half: real predator movement + attack resolution
         // — SPEC-nature-predators-and-nightfall.md Task N2.1, the same
@@ -1054,7 +1110,18 @@ impl RegionPopulation {
                 chronicle::Event::IndividualDied { .. }
                 | chronicle::Event::SustainableHarvestObserved { .. }
                 | chronicle::Event::EraTransitioned { .. }
-                | chronicle::Event::PopulationNamed { .. } => false,
+                | chronicle::Event::PopulationNamed { .. }
+                // `chronicle::detect_events` (this function's only real
+                // caller) never actually produces this variant — real
+                // `LeadershipChanged` events are recorded directly from
+                // `social::ElectionState::advance`'s outcome, in
+                // `advance_one_tick`'s imitation-pass block. This arm
+                // exists only because `Event` is one shared enum; kept
+                // in the "recorded every time" group since, were
+                // `detect_events` ever extended to produce one, it would
+                // be a real per-occurrence fact, not a one-time
+                // milestone.
+                | chronicle::Event::LeadershipChanged { .. } => false,
             };
             if !already_recorded_once {
                 self.event_log.record(event);
@@ -1478,6 +1545,7 @@ impl RegionPopulation {
             naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
             milestones_recorded: MilestoneFlags::default(),
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
+            election: social::ElectionState::new(),
         })
     }
 }
@@ -2120,6 +2188,25 @@ async fn main() {
                     state.authorized_tick,
                     population.living_count()
                 );
+                // Temporary observability addition: leadership_window has
+                // no persisted/API-exposed path yet (coordinator note,
+                // 2026-12-03) - log it directly once per simulated day
+                // (DAILY_TICKS=144) so real imitation/influence data is
+                // actually visible for this verification pass, not just
+                // asserted. Safe to remove once a real API endpoint exists.
+                if state.authorized_tick.is_multiple_of(144) {
+                    let leaders = population.leadership_window.most_imitated();
+                    println!(
+                        "region-node {}: most-imitated individuals at tick {}: {:?}",
+                        args.node_id, state.authorized_tick, leaders
+                    );
+                    println!(
+                        "region-node {}: formal elected leader at tick {}: {:?}",
+                        args.node_id,
+                        state.authorized_tick,
+                        population.election.leader()
+                    );
+                }
                 if let Some(dir) = &args.replay_snapshot_dir {
                     if state
                         .authorized_tick
@@ -3432,6 +3519,7 @@ mod tests {
             naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
             milestones_recorded: MilestoneFlags::default(),
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
+            election: social::ElectionState::new(),
         }
     }
 
@@ -3463,6 +3551,7 @@ mod tests {
             naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
             milestones_recorded: MilestoneFlags::default(),
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
+            election: social::ElectionState::new(),
         }
     }
 
@@ -3607,6 +3696,126 @@ mod tests {
             snapshot.current_dynamics.cooperation_rate, 1.0,
             "a real resource transfer with zero real injuries must show up as pure \
              cooperation, not a silent zero"
+        );
+    }
+
+    /// Same real-patch scan `simulation_core`'s own `apply_tick_
+    /// imitation` tests use internally (not reachable from this crate,
+    /// since it's private to that crate's test module) — reimplemented
+    /// here against the same public `RegionRuntime`/`ForagingGrid`
+    /// surface, for the identical reason: a real guaranteed food patch
+    /// to `Ingest` from, not a synthetic reward.
+    fn region_runtime_with_a_guaranteed_patch(
+        region_id: identifiers::RegionId,
+        starting_seed: u64,
+        kind: ecology::ResourceKind,
+    ) -> (simulation_core::RegionRuntime, motor::LocalPosition) {
+        for seed in starting_seed..starting_seed + 500 {
+            let mut probe = simulation_core::RegionRuntime::generate(seed, region_id);
+            for y in 0..32 {
+                for x in 0..32 {
+                    let (_, found) = probe.food.consume_at_with_kind(x, y, 0.0);
+                    if found == Some(kind) {
+                        let runtime = simulation_core::RegionRuntime::generate(seed, region_id);
+                        return (runtime, motor::LocalPosition { x, y });
+                    }
+                }
+            }
+        }
+        panic!("no seed in range placed a {kind:?} patch in a real RegionRuntime");
+    }
+
+    /// End-to-end proof of the formal election wiring: a real,
+    /// hunger-deficient individual `Ingest`-ing at a real guaranteed
+    /// food patch through a real `advance_one_tick` call produces a
+    /// real positive reward, a real nearby observer genuinely imitates
+    /// it (`simulation_core::apply_tick_imitation`, already proven in
+    /// isolation), and that real imitation event is fed into
+    /// `population.election` and produces a real `social::
+    /// ElectionOutcome::FirstElection` — which must land as a real
+    /// `chronicle::Event::LeadershipChanged` in `population.event_log`,
+    /// not merely update `population.election`'s own private state.
+    #[test]
+    fn a_real_first_imitation_event_through_a_real_tick_produces_a_real_election_and_event_log_entry(
+    ) {
+        let region_id = identifiers::RegionId::new(1);
+        let (runtime, patch_position) = region_runtime_with_a_guaranteed_patch(
+            region_id,
+            1,
+            ecology::ResourceKind::Vegetation,
+        );
+        let observer_position = if patch_position.x > 0 {
+            motor::LocalPosition {
+                x: patch_position.x - 1,
+                y: patch_position.y,
+            }
+        } else {
+            motor::LocalPosition {
+                x: patch_position.x + 1,
+                y: patch_position.y,
+            }
+        };
+
+        let mut demonstrator = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            patch_position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Ingest)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        // A fresh founder starts already satiated, leaving `Ingest`
+        // nothing real to restore (clamped, zero delta, zero reward) —
+        // same deficit the existing `apply_tick_imitation` tests in
+        // `simulation-core` already set up for the identical reason.
+        demonstrator
+            .biology
+            .adjust_hunger(0.5)
+            .expect("a founder starts alive, so the first adjustment always succeeds");
+        let observer = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(2),
+            region_id,
+            observer_position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Male),
+            Box::new(AlwaysAct(motor::ActionKind::Rest)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population =
+            multi_individual_population(region_id, runtime, vec![demonstrator, observer]);
+        assert_eq!(
+            population.election.leader(),
+            None,
+            "a fresh population must start with no formally elected leader"
+        );
+
+        population.advance_one_tick(1);
+
+        assert!(
+            population.election.leader().is_some(),
+            "a real adjacent, rewarded demonstration with a real nearby observer must \
+             produce a real first election, not leave population.election untouched"
+        );
+        assert!(
+            population.event_log.events().iter().any(|event| matches!(
+                event,
+                chronicle::Event::LeadershipChanged {
+                    reason: chronicle::LeadershipChangeReason::FirstElection,
+                    ..
+                }
+            )),
+            "the real FirstElection outcome must land in population.event_log, not only \
+             update population.election's own private state: {:?}",
+            population.event_log.events()
         );
     }
 
