@@ -76,6 +76,60 @@ is `true` — regardless of what `next_action`/`next_observation` happen
 to be set to (SPEC-survival-learning.md §21.2's terminal-state rule).
 Unvisited `(state, action)` pairs default to `0.0`.
 
+**SARSA(λ) eligibility traces.** Multi-step mechanics where every
+intermediate step pays zero biological reward and only the final step
+pays off (tool-assisted hunting, vocalisation/communication,
+fire-starting — each a 3-4 step setup chain) can't propagate that
+terminal reward back through the earlier steps under plain one-step
+SARSA above: doing so requires revisiting the *exact* same discretized
+state sequence many times under flat epsilon-greedy exploration, which
+is close to never happening in practice. `TabularConfig.lambda`
+controls a second, parallel table of eligibility traces (one `f32` per
+`(state, action)` pair, same key shape as the Q-table, bounded and
+evicted the same deterministic least-recently-written way via its own
+`max_trace_entries` cap — see `TabularBrain`'s `traces`/
+`trace_last_written_at`/`trace_write_order` fields). Each `learn()`
+call:
+1. Sets the current `(state, action)` pair's trace to exactly `1.0`
+   (a *replacing*, not accumulating, trace — see `set_trace`'s doc
+   comment for why).
+2. Computes the TD error exactly as the one-step formula above.
+3. Applies that *one* TD error to every `(state, action)` pair with a
+   nonzero trace, not just the current pair —
+   `Q(s,a) += α · td_error · trace(s,a)` for each.
+4. Decays every trace by `γ · λ`, pruning any that reach exactly `0.0`.
+
+Traces are wiped entirely (not just decayed) at every terminal
+transition — episode boundaries sever credit assignment, so nothing
+learned in the next episode inherits eligibility from this one.
+
+`lambda` defaults to `0.0`, which makes every trace vanish within the
+same `learn()` call it was set in (`γ · 0.0 == 0.0`), collapsing this
+whole mechanism back to exactly the one-step formula above — see
+`lambda_zero_reproduces_one_step_sarsa_bit_for_bit` for the
+bit-for-bit backward-compatibility proof every existing
+`docs/experiments/` report was calibrated against. `region-node`'s live
+population uses a real, nonzero `lambda` (see its `TABULAR_LAMBDA`
+constant); `experiment-runner`'s own `TabularConfig` constructions are
+deliberately left at the `0.0` default, since their experiments were
+calibrated against one-step SARSA and haven't been re-run against
+SARSA(λ).
+
+Two other approaches to this same credit-assignment gap were discussed
+and deliberately *not* implemented here, and are recorded rather than
+silently dropped: an intrinsic curiosity/novelty reward bonus would be
+a genuine departure from this project's own stated principle that
+reward is only ever a biological consequence (`biology::calculate_reward`
+stays untouched by this feature for exactly that reason) and would need
+its own explicit sign-off before ever being built; potential-based
+reward shaping would require hand-defining a potential function, which
+risks re-encoding exactly the kind of "this specific chain leads to
+fire" domain knowledge `SPEC-discovery-and-chronicle.md` and
+`SPEC-materials-exploration.md` both deliberately avoid everywhere else
+("never guarantee discovery, never grant knowledge"). SARSA(λ) was
+chosen instead because it changes only *how credit is assigned* to
+reward already received, never *what counts as* reward.
+
 **Bounded capacity.** Every `learn()` call records a monotonically
 increasing "last written" tick for the `(state, action)` pair it just
 touched (`decide()`'s reads never touch this). Once the table holds more
@@ -108,7 +162,9 @@ specific to that feature.
 | `discount_factor` (γ) | `0.9` | How much future value counts. `0.0` makes the brain purely reward-chasing with no planning horizon. |
 | `exploration_rate` (ε) | `0.1` | Probability of a random action instead of the greedy one. `0.0` is pure exploitation (deterministic given the table); `1.0` ignores learned values entirely. |
 | `buckets_per_dimension` | `5` | State-space granularity. Higher = finer-grained states (slower generalization, more distinct states to learn); lower = coarser (faster generalization, more aliasing between genuinely different situations). |
-| `max_q_table_entries` | `50_000` | Hard cap on table size. Lower trades memory for forgetting older states sooner under eviction. |
+| `max_q_table_entries` | `500` | Hard cap on table size. Lower trades memory for forgetting older states sooner under eviction. |
+| `lambda` (λ) | `0.0` | SARSA(λ) eligibility-trace decay. `0.0` is exactly today's one-step SARSA (every trace vanishes the instant it's used); higher values let a later step's TD error reach further back into earlier steps of the same episode in a single `learn()` call. `region-node` overrides this to a real, nonzero value; `experiment-runner` deliberately does not. |
+| `max_trace_entries` | `50` | Hard cap on the eligibility-trace table, independent of `max_q_table_entries` — traces only need to live for one episode's credit-assignment chain, not the Q-table's whole lifetime. |
 
 `RandomBrain::new(seed: u64)` — the only "configuration" is its PRNG
 seed, since it has no learned behavior to tune.

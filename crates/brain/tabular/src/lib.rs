@@ -49,6 +49,49 @@ pub struct TabularConfig {
     /// for the test that pins this bound — raise this only after
     /// re-running that math, not by feel.
     pub max_q_table_entries: usize,
+    /// SARSA(λ)'s lambda — how far a single `learn()` call's TD error
+    /// reaches *backward* into earlier, already-decaying eligibility
+    /// traces versus staying confined to the one `(state, action)` pair
+    /// that was just acted on.
+    ///
+    /// `0.0` (the default) makes every trace vanish at the end of the
+    /// same `learn()` call it was set in (`discount_factor * 0.0 ==
+    /// 0.0`), which collapses this entire mechanism back to exactly
+    /// today's plain one-step SARSA — see
+    /// `lambda_zero_reproduces_one_step_sarsa_bit_for_bit` for the
+    /// backward-compatibility proof every existing `docs/experiments/`
+    /// report was calibrated against. `1.0` is the other extreme
+    /// (Monte-Carlo-style full backward credit assignment within an
+    /// episode, no decay at all). See `docs/mechanics/brain.md` for why
+    /// a nonzero value matters for multi-step, zero-intermediate-reward
+    /// action chains (tool-assisted hunting, vocalisation, fire-starting)
+    /// and which crates actually use a nonzero value.
+    pub lambda: f32,
+    /// Once the eligibility-trace table holds this many `(state,
+    /// action)` entries, setting a new one evicts whichever trace entry
+    /// was least recently written — the exact same deterministic
+    /// least-recently-written discipline as `max_q_table_entries`
+    /// above, applied to a second, independent table (see
+    /// `TabularBrain`'s `traces`/`trace_last_written_at`/
+    /// `trace_write_order` fields).
+    ///
+    /// Deliberately *not* the same numeric value as
+    /// `max_q_table_entries`: a trace only needs to stay alive for the
+    /// length of the credit-assignment chain within one episode (traces
+    /// are cleared entirely at every terminal transition, and decay
+    /// geometrically by `discount_factor * lambda` every single
+    /// `learn()` call even before that) — nowhere near the Q-table's
+    /// whole-lifetime capacity. The motivating multi-step mechanics this
+    /// was built for (tool-assisted hunting, vocalisation/communication,
+    /// fire-starting) are 3-4 step setup chains; 50 is already generous
+    /// headroom for overlapping/retried attempts within a single
+    /// episode, not a tight fit. Mirroring the Q-table's full
+    /// `max_q_table_entries` cap here would double this crate's
+    /// documented ESP32-S3 PSRAM footprint for no real benefit — see
+    /// `founder_population_worst_case_fits_the_esp32_s3_psram_budget_with_headroom`
+    /// for the test that checks the combined (Q-table + trace-table)
+    /// total still fits with real headroom to spare.
+    pub max_trace_entries: usize,
 }
 
 impl Default for TabularConfig {
@@ -59,6 +102,8 @@ impl Default for TabularConfig {
             exploration_rate: 0.1,
             buckets_per_dimension: 5,
             max_q_table_entries: 500,
+            lambda: 0.0,
+            max_trace_entries: 50,
         }
     }
 }
@@ -107,6 +152,22 @@ pub struct TabularBrain {
     /// individual's life, not just once.
     write_order: BTreeSet<(u64, QKey)>,
     clock: u64,
+    /// SARSA(λ) eligibility traces, keyed the same way as `q_values`.
+    /// Not persisted by `snapshot()`/`from_snapshot()`: a trace is a
+    /// live, in-episode credit-assignment signal, not learned long-term
+    /// knowledge, and it's already guaranteed to be empty at every
+    /// terminal transition (see `learn()`) — restoring mid-episode
+    /// trace state across a process restart wouldn't be meaningful
+    /// even if it were captured, since the exploration RNG that
+    /// produced it isn't restored either (see `from_snapshot`'s doc
+    /// comment for that same, pre-existing scope limit).
+    traces: HashMap<QKey, f32>,
+    /// Same role as `last_written_at`, for `traces` — see
+    /// `max_trace_entries`'s doc comment for why this table has its
+    /// own, independent bound instead of sharing `max_q_table_entries`.
+    trace_last_written_at: HashMap<QKey, u64>,
+    /// Same role as `write_order`, for `traces`.
+    trace_write_order: BTreeSet<(u64, QKey)>,
 }
 
 impl TabularBrain {
@@ -118,6 +179,9 @@ impl TabularBrain {
             last_written_at: HashMap::new(),
             write_order: BTreeSet::new(),
             clock: 0,
+            traces: HashMap::new(),
+            trace_last_written_at: HashMap::new(),
+            trace_write_order: BTreeSet::new(),
         }
     }
 
@@ -247,6 +311,13 @@ impl TabularBrain {
         self.q_values.len()
     }
 
+    /// Current eligibility-trace entry count — mirrors `q_table_len`,
+    /// for the trace table's own, independent bound
+    /// (`max_trace_entries`).
+    pub fn trace_table_len(&self) -> usize {
+        self.traces.len()
+    }
+
     /// The learned value for `(observation, action)`, or `0.0` if never
     /// visited — the same default `learn`/`decide` use internally.
     /// Exposed for inspection/testing; not required for normal operation.
@@ -271,6 +342,87 @@ impl TabularBrain {
             self.last_written_at.remove(&lru_key);
             self.write_order.remove(&(clock, lru_key));
         }
+    }
+
+    /// Mirrors `record_write`, for the trace table.
+    fn record_trace_write(&mut self, key: QKey, clock: u64) {
+        if let Some(&old_clock) = self.trace_last_written_at.get(&key) {
+            self.trace_write_order.remove(&(old_clock, key));
+        }
+        self.trace_last_written_at.insert(key, clock);
+        self.trace_write_order.insert((clock, key));
+    }
+
+    /// Mirrors `evict_least_recently_written_if_over_capacity`, for the
+    /// trace table, bounded by `max_trace_entries` rather than
+    /// `max_q_table_entries` — see that field's doc comment for why
+    /// they're deliberately different numbers.
+    fn evict_least_recently_written_trace_if_over_capacity(&mut self) {
+        while self.traces.len() > self.config.max_trace_entries {
+            let Some(&(clock, lru_key)) = self.trace_write_order.iter().next() else {
+                break;
+            };
+            self.traces.remove(&lru_key);
+            self.trace_last_written_at.remove(&lru_key);
+            self.trace_write_order.remove(&(clock, lru_key));
+        }
+    }
+
+    /// Sets `key`'s eligibility trace to exactly `value` — a
+    /// *replacing* trace, not an accumulating one: revisiting the same
+    /// `(state, action)` pair resets its eligibility rather than adding
+    /// to it. Under this crate's coarse discretisation the same bucket
+    /// is often revisited many times in quick succession (an
+    /// individual sitting still, or oscillating between two adjacent
+    /// buckets); an accumulating trace would let those revisits
+    /// compound a single bucket's eligibility past 1.0, amplifying its
+    /// share of a later TD error far beyond any other step in the
+    /// chain for no principled reason. Replacing keeps every live trace
+    /// capped at exactly 1.0 regardless of revisit count. See
+    /// `docs/mechanics/brain.md`.
+    fn set_trace(&mut self, key: QKey, value: f32) {
+        self.traces.insert(key, value);
+        self.clock += 1;
+        let clock = self.clock;
+        self.record_trace_write(key, clock);
+        self.evict_least_recently_written_trace_if_over_capacity();
+    }
+
+    /// Decays every live trace by `discount_factor * lambda`, pruning
+    /// any that reach exactly `0.0` so the trace table doesn't carry
+    /// dead weight around forever (relevant at `lambda == 0.0`
+    /// specifically: every trace is set then immediately zeroed within
+    /// the same `learn()` call, so without this the table would never
+    /// shrink back down on its own).
+    fn decay_traces(&mut self) {
+        let decay = self.config.discount_factor * self.config.lambda;
+        let zeroed: Vec<QKey> = self
+            .traces
+            .iter_mut()
+            .filter_map(|(&key, value)| {
+                *value *= decay;
+                if *value == 0.0 {
+                    Some(key)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in zeroed {
+            self.traces.remove(&key);
+            if let Some(clock) = self.trace_last_written_at.remove(&key) {
+                self.trace_write_order.remove(&(clock, key));
+            }
+        }
+    }
+
+    /// Wipes every live trace — called on every terminal transition
+    /// (episode boundary), since nothing learned in the *next* episode
+    /// should inherit eligibility carried over from this one.
+    fn clear_traces(&mut self) {
+        self.traces.clear();
+        self.trace_last_written_at.clear();
+        self.trace_write_order.clear();
     }
 }
 
@@ -321,15 +473,57 @@ impl brain_api::Brain for TabularBrain {
             }
         };
 
-        let updated_q = current_q
-            + self.config.learning_rate
-                * (experience.reward + self.config.discount_factor * next_value - current_q);
+        // SARSA(λ): visiting (s,a) sets its eligibility trace, then the
+        // TD error computed from *this* transition alone (identical to
+        // today's one-step formula) is broadcast to every (state,
+        // action) pair with a nonzero trace, not just `key` — see
+        // `set_trace`'s doc comment for why this is a replacing, not
+        // accumulating, trace, and `docs/mechanics/brain.md` for why
+        // this is what lets a terminal step's reward strengthen earlier
+        // steps of a multi-step chain in a single `learn()` call.
+        self.set_trace(key, 1.0);
 
-        self.q_values.insert(key, updated_q);
-        self.clock += 1;
-        let clock = self.clock;
-        self.record_write(key, clock);
-        self.evict_least_recently_written_if_over_capacity();
+        let td_error =
+            experience.reward + self.config.discount_factor * next_value - current_q;
+
+        // Sorted application order keeps this deterministic regardless
+        // of `traces`' HashMap iteration order — mirrors `snapshot()`'s
+        // own sort-before-serializing discipline. Each entry's update
+        // depends only on its own prior Q-value and the shared scalar
+        // `td_error`, never on another entry's update, so this ordering
+        // doesn't change the *result* for any individual key, only
+        // makes which key gets evicted first (under capacity pressure,
+        // within this one call) deterministic too.
+        let mut traced_keys: Vec<QKey> = self.traces.keys().copied().collect();
+        traced_keys.sort();
+        for traced_key in traced_keys {
+            let trace_value = *self.traces.get(&traced_key).unwrap_or(&0.0);
+            if trace_value == 0.0 {
+                continue;
+            }
+            let updated_q =
+                self.q_value_at(traced_key) + self.config.learning_rate * td_error * trace_value;
+            self.q_values.insert(traced_key, updated_q);
+            self.clock += 1;
+            let clock = self.clock;
+            self.record_write(traced_key, clock);
+            self.evict_least_recently_written_if_over_capacity();
+        }
+
+        // Vanish every trace by discount_factor * lambda. At
+        // lambda=0.0 this zeroes (and `decay_traces` then prunes) every
+        // trace immediately after this one use, which is exactly what
+        // makes the whole mechanism collapse back to today's plain
+        // one-step SARSA — see
+        // `lambda_zero_reproduces_one_step_sarsa_bit_for_bit`.
+        self.decay_traces();
+
+        // An episode boundary severs credit assignment: nothing
+        // learned in the *next* episode should inherit eligibility
+        // carried over from this one.
+        if experience.terminal {
+            self.clear_traces();
+        }
     }
 
     fn snapshot(&self) -> brain_api::BrainSnapshot {
@@ -383,6 +577,22 @@ pub fn worst_case_q_table_bytes(entries: usize, usize_bytes: usize) -> usize {
     entries * (q_values_entry + last_written_entry + write_order_entry)
 }
 
+/// Worst-case byte footprint of one individual's eligibility-trace
+/// table (`traces`/`trace_last_written_at`/`trace_write_order`) at
+/// `entries` capacity. Traces store an `f32` per `(state, action)` key
+/// exactly like `q_values` does, and are backed by the same
+/// three-structures-per-entry shape (a value, a last-written tick, and
+/// a write-order entry) — so the byte formula is identical to
+/// `worst_case_q_table_bytes`; kept as its own named function so a
+/// memory-budget caller summing the *combined* per-individual total
+/// (Q-table + trace table, see
+/// `founder_population_worst_case_fits_the_esp32_s3_psram_budget_with_headroom`)
+/// doesn't have to know that detail to call it correctly with
+/// `TabularConfig::max_trace_entries` instead of `max_q_table_entries`.
+pub fn worst_case_trace_table_bytes(entries: usize, usize_bytes: usize) -> usize {
+    worst_case_q_table_bytes(entries, usize_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +620,7 @@ mod tests {
                 exploration_rate: 0.0,
                 buckets_per_dimension: 5,
                 max_q_table_entries: 100,
+                ..TabularConfig::default()
             },
         );
         let obs1 = observation_with_internal_0(0.4);
@@ -439,6 +650,7 @@ mod tests {
                 exploration_rate: 0.0,
                 buckets_per_dimension: 5,
                 max_q_table_entries: 100,
+                ..TabularConfig::default()
             },
         );
         let obs1 = observation_with_internal_0(0.4);
@@ -480,6 +692,7 @@ mod tests {
                 exploration_rate: 0.0,
                 buckets_per_dimension: 5,
                 max_q_table_entries: 100,
+                ..TabularConfig::default()
             },
         );
         let obs1 = observation_with_internal_0(0.4);
@@ -618,20 +831,28 @@ mod tests {
 
     #[test]
     fn default_max_q_table_entries_worst_case_fits_an_embedded_ram_budget() {
+        // The real per-individual worst case is the Q-table *and* the
+        // trace table together — both are allocated by every
+        // `TabularBrain`, not just the Q-table alone.
         let worst_case_bytes = worst_case_q_table_bytes(
             TabularConfig::default().max_q_table_entries,
             std::mem::size_of::<usize>(),
+        ) + worst_case_trace_table_bytes(
+            TabularConfig::default().max_trace_entries,
+            std::mem::size_of::<usize>(),
         );
 
-        // One individual's Q-table alone must stay well under 1 MiB, to
-        // leave real headroom for everything else sharing the ESP32-S3's
-        // 8 MiB of PSRAM (geography/ecology/other individuals/network
-        // buffers/consensus log) — not just "doesn't crash on a desktop".
+        // One individual's Q-table and trace table combined must stay
+        // well under 1 MiB, to leave real headroom for everything else
+        // sharing the ESP32-S3's 8 MiB of PSRAM (geography/ecology/
+        // other individuals/network buffers/consensus log) — not just
+        // "doesn't crash on a desktop".
         assert!(
             worst_case_bytes < 1024 * 1024,
-            "default max_q_table_entries={} has a worst-case footprint of {} bytes (>1 MiB) \
-             for a single individual's Q-table alone",
+            "default max_q_table_entries={}/max_trace_entries={} has a combined worst-case \
+             footprint of {} bytes (>1 MiB) for a single individual",
             TabularConfig::default().max_q_table_entries,
+            TabularConfig::default().max_trace_entries,
             worst_case_bytes
         );
     }
@@ -649,10 +870,13 @@ mod tests {
     ///
     /// Resolved by lowering `max_q_table_entries` to 500 (see its doc
     /// comment). This asserts real headroom, not just "technically
-    /// fits": the whole founder population's Q-tables must stay under
-    /// half of PSRAM, leaving the other half for everything else
-    /// sharing it and for future population growth. See
-    /// `docs/hardware/flash-and-memory-budget.md`.
+    /// fits": the whole founder population's Q-tables (now, also
+    /// including each individual's trace table — see
+    /// `TabularConfig::max_trace_entries`'s doc comment for why it's a
+    /// much smaller, independent cap rather than doubling this budget
+    /// outright) must stay under half of PSRAM, leaving the other half
+    /// for everything else sharing it and for future population
+    /// growth. See `docs/hardware/flash-and-memory-budget.md`.
     #[test]
     fn founder_population_worst_case_fits_the_esp32_s3_psram_budget_with_headroom() {
         const FOUNDERS_PER_REGION: usize = 20; // region-node's own constant; kept in sync manually, there's no shared crate to import it from here
@@ -663,18 +887,22 @@ mod tests {
         let per_individual = worst_case_q_table_bytes(
             TabularConfig::default().max_q_table_entries,
             USIZE_BYTES_ON_ESP32,
+        ) + worst_case_trace_table_bytes(
+            TabularConfig::default().max_trace_entries,
+            USIZE_BYTES_ON_ESP32,
         );
         let population_total = per_individual * FOUNDERS_PER_REGION;
 
         assert!(
             population_total < HEADROOM_BUDGET_BYTES,
-            "{FOUNDERS_PER_REGION} founders x {} Q-table entries each = {:.2} MiB of \
-             worst-case Q-table memory -- must stay under {:.0} MiB (half of the \
+            "{FOUNDERS_PER_REGION} founders x ({} Q-table entries + {} trace entries) each = \
+             {:.2} MiB of worst-case memory -- must stay under {:.0} MiB (half of the \
              ESP32-S3's {} MiB PSRAM) to leave real headroom for geography/consensus \
              log/network buffers/population growth, not just barely avoid an \
-             immediate crash -- lower max_q_table_entries, lower founder/population \
-             count, or both",
+             immediate crash -- lower max_q_table_entries/max_trace_entries, lower \
+             founder/population count, or both",
             TabularConfig::default().max_q_table_entries,
+            TabularConfig::default().max_trace_entries,
             population_total as f64 / (1024.0 * 1024.0),
             HEADROOM_BUDGET_BYTES as f64 / (1024.0 * 1024.0),
             ESP32_S3_PSRAM_BYTES / (1024 * 1024),
@@ -999,6 +1227,340 @@ mod tests {
             forward.snapshot().payload,
             reversed.snapshot().payload,
             "snapshot bytes must not depend on the order entries were learned in"
+        );
+    }
+
+    /// The backward-compatibility proof `lambda`'s `0.0` default needs:
+    /// every existing `docs/experiments/` report was calibrated against
+    /// plain one-step SARSA, so `lambda = 0.0` must reproduce it
+    /// exactly, not approximately. This builds a from-scratch reference
+    /// implementation of *only* the pre-SARSA(λ) formula (a plain
+    /// `HashMap`, no eligibility traces, no eviction) and replays the
+    /// identical sequence of `learn()` calls through both it and a real
+    /// `TabularBrain` at the default `lambda = 0.0` — including a
+    /// revisit of an already-learned `(state, action)` pair, a terminal
+    /// transition, and a fresh key learned *after* that terminal
+    /// transition (to prove trace-clearing at episode boundaries has no
+    /// observable effect on Q-values when lambda is 0.0). Every single
+    /// visited key must match bit-for-bit (`assert_eq!` on `f32`, not
+    /// an epsilon comparison), and the two tables must hold the exact
+    /// same number of entries.
+    #[test]
+    fn lambda_zero_reproduces_one_step_sarsa_bit_for_bit() {
+        let config = TabularConfig {
+            learning_rate: 0.3,
+            discount_factor: 0.8,
+            exploration_rate: 0.0,
+            buckets_per_dimension: 5,
+            max_q_table_entries: 100,
+            ..TabularConfig::default() // lambda: 0.0, the field under test
+        };
+        assert_eq!(config.lambda, 0.0, "this test only proves anything at lambda=0.0");
+        let mut brain = TabularBrain::new(1, config.clone());
+
+        // A from-scratch oracle for *only* the pre-existing formula:
+        // Q(s,a) <- Q(s,a) + alpha * (reward + gamma*Q(s',a') - Q(s,a)),
+        // with Q(s',a') forced to 0.0 when terminal. No traces, no
+        // eviction -- deliberately not sharing any code path with
+        // `TabularBrain::learn` beyond `discretize`/`action_index`
+        // (the discretisation scheme itself is unchanged by this
+        // feature and is not what's under test here).
+        let mut reference: HashMap<QKey, f32> = HashMap::new();
+        // Mirrors `Experience`'s own shape (6 fields) plus the 2 extra
+        // threading parameters a bare oracle function needs instead of
+        // a method on `self` -- a struct wrapper would add noise for a
+        // single-test helper.
+        #[allow(clippy::too_many_arguments)]
+        fn reference_step(
+            reference: &mut HashMap<QKey, f32>,
+            config: &TabularConfig,
+            obs: Observation,
+            action: motor::ActionKind,
+            reward: f32,
+            next_obs: Observation,
+            next_action: Option<motor::ActionKind>,
+            terminal: bool,
+        ) {
+            let key = (discretize(&obs, config.buckets_per_dimension), action_index(action));
+            let current = *reference.get(&key).unwrap_or(&0.0);
+            let next_value = if terminal {
+                0.0
+            } else {
+                match next_action {
+                    Some(na) => {
+                        let nk = (
+                            discretize(&next_obs, config.buckets_per_dimension),
+                            action_index(na),
+                        );
+                        *reference.get(&nk).unwrap_or(&0.0)
+                    }
+                    None => 0.0,
+                }
+            };
+            let updated = current
+                + config.learning_rate * (reward + config.discount_factor * next_value - current);
+            reference.insert(key, updated);
+        }
+
+        let obs_a = observation_with_internal_0(-0.8);
+        let obs_b = observation_with_internal_0(-0.4);
+        let obs_c = observation_with_internal_0(0.0);
+        let obs_d = observation_with_internal_0(0.4);
+        let a0 = ALL_ACTIONS[0];
+        let a1 = ALL_ACTIONS[1];
+        let a2 = ALL_ACTIONS[2];
+
+        let steps: [(Observation, motor::ActionKind, f32, Observation, Option<motor::ActionKind>, bool); 5] = [
+            (obs_a, a0, 5.0, obs_b, Some(a1), false),
+            (obs_b, a1, 0.0, obs_c, Some(a2), false),
+            (obs_a, a0, 3.0, obs_d, Some(a0), false), // revisit (obs_a, a0)
+            (obs_c, a2, 10.0, obs_c, None, true),      // terminal
+            (obs_d, a0, 1.0, obs_d, None, false),      // learned after the terminal boundary
+        ];
+
+        for (obs, action, reward, next_obs, next_action, terminal) in steps {
+            brain.learn(&Experience {
+                observation: obs,
+                action: ActionIntent { kind: action },
+                reward,
+                next_observation: next_obs,
+                next_action: next_action.map(|kind| ActionIntent { kind }),
+                terminal,
+            });
+            reference_step(&mut reference, &config, obs, action, reward, next_obs, next_action, terminal);
+        }
+
+        assert_eq!(
+            brain.q_table_len(),
+            reference.len(),
+            "lambda=0.0 must not learn any (state, action) pair the pre-SARSA(lambda) \
+             formula wouldn't also have learned"
+        );
+        for (&key, &expected) in &reference {
+            let (StateKey(state_arr), action_idx) = key;
+            // Reconstruct an Observation that discretises back to this
+            // exact key by exploiting that every probe observation this
+            // test used only ever varies internal[0] -- read the stored
+            // bucket back into that same slot, scaled back from bucket
+            // units, which `discretize` will re-round to the same i8.
+            // (Every other channel was always all-zero in this test, so
+            // `observation_with_internal_0` alone reproduces the full
+            // observation -- no need to touch `Observation`'s other,
+            // private fields.)
+            let value = state_arr[0] as f32 / config.buckets_per_dimension as f32;
+            let observation = observation_with_internal_0(value);
+            assert_eq!(
+                brain.q_value(&observation, ALL_ACTIONS[action_idx]),
+                expected,
+                "lambda=0.0 must match the plain one-step SARSA oracle bit-for-bit for key {key:?}"
+            );
+        }
+    }
+
+    /// The contrast this feature exists for: a 3-step chain of
+    /// zero-reward transitions followed by one terminal, real-reward
+    /// step. At `lambda = 0.0` (today's behavior) that terminal reward
+    /// can only ever update the terminal step's own `(state, action)`
+    /// pair in this one `learn()` call -- the three earlier steps stay
+    /// at exactly `0.0`. At `lambda > 0.0`, the exact same single
+    /// `learn()` call also measurably strengthens all three earlier
+    /// steps, because their eligibility traces (set then only
+    /// partially decayed across the three zero-reward calls) are still
+    /// nonzero when the terminal step's TD error is computed and
+    /// broadcast.
+    #[test]
+    fn lambda_greater_than_zero_strengthens_earlier_steps_of_a_chain_in_one_learning_pass() {
+        let run_chain = |lambda: f32| -> TabularBrain {
+            let mut brain = TabularBrain::new(
+                1,
+                TabularConfig {
+                    learning_rate: 0.5,
+                    discount_factor: 0.9,
+                    exploration_rate: 0.0,
+                    buckets_per_dimension: 5,
+                    max_q_table_entries: 100,
+                    lambda,
+                    max_trace_entries: 50,
+                },
+            );
+            let action = ALL_ACTIONS[0];
+            let obs1 = observation_with_internal_0(-0.8);
+            let obs2 = observation_with_internal_0(-0.4);
+            let obs3 = observation_with_internal_0(0.0);
+            let obs4 = observation_with_internal_0(0.4);
+
+            brain.learn(&Experience {
+                observation: obs1,
+                action: ActionIntent { kind: action },
+                reward: 0.0,
+                next_observation: obs2,
+                next_action: Some(ActionIntent { kind: action }),
+                terminal: false,
+            });
+            brain.learn(&Experience {
+                observation: obs2,
+                action: ActionIntent { kind: action },
+                reward: 0.0,
+                next_observation: obs3,
+                next_action: Some(ActionIntent { kind: action }),
+                terminal: false,
+            });
+            brain.learn(&Experience {
+                observation: obs3,
+                action: ActionIntent { kind: action },
+                reward: 0.0,
+                next_observation: obs4,
+                next_action: Some(ActionIntent { kind: action }),
+                terminal: false,
+            });
+            brain.learn(&Experience {
+                observation: obs4,
+                action: ActionIntent { kind: action },
+                reward: 100.0,
+                next_observation: obs4,
+                next_action: None,
+                terminal: true,
+            });
+            brain
+        };
+
+        let action = ALL_ACTIONS[0];
+        let obs1 = observation_with_internal_0(-0.8);
+        let obs2 = observation_with_internal_0(-0.4);
+        let obs3 = observation_with_internal_0(0.0);
+        let obs4 = observation_with_internal_0(0.4);
+
+        // Contrast case: lambda=0.0, today's behavior. The chain's
+        // earlier steps never move off their default -- one-step SARSA
+        // cannot reach back into them within a single learning pass.
+        let flat = run_chain(0.0);
+        assert_eq!(flat.q_value(&obs1, action), 0.0);
+        assert_eq!(flat.q_value(&obs2, action), 0.0);
+        assert_eq!(flat.q_value(&obs3, action), 0.0);
+        assert_eq!(flat.q_value(&obs4, action), 50.0); // 0.0 + 0.5*(100.0 + 0.9*0.0 - 0.0)
+
+        // SARSA(lambda) case: the exact same chain, lambda=0.8. Every
+        // earlier step is measurably strengthened by the one terminal
+        // reward, in this one learning pass -- and the strength decays
+        // with distance from the terminal step, as expected of a
+        // geometrically-decaying eligibility trace.
+        let traced = run_chain(0.8);
+        let q1 = traced.q_value(&obs1, action);
+        let q2 = traced.q_value(&obs2, action);
+        let q3 = traced.q_value(&obs3, action);
+        let q4 = traced.q_value(&obs4, action);
+        assert!(q1 > 0.0, "earliest step must be measurably strengthened, got {q1}");
+        assert!(q2 > 0.0, "second step must be measurably strengthened, got {q2}");
+        assert!(q3 > 0.0, "third step must be measurably strengthened, got {q3}");
+        assert!(
+            q1 < q2 && q2 < q3 && q3 < q4,
+            "credit should decay with distance from the terminal step: {q1}, {q2}, {q3}, {q4}"
+        );
+        // decay = gamma*lambda = 0.9*0.8 = 0.72; each earlier step's
+        // trace has decayed one extra time relative to the step after
+        // it by the time the terminal TD error (100.0) is broadcast.
+        let decay = 0.9_f32 * 0.8;
+        let expected_q4 = 0.5 * 100.0;
+        let expected_q3 = 0.5 * 100.0 * decay;
+        let expected_q2 = 0.5 * 100.0 * decay * decay;
+        let expected_q1 = 0.5 * 100.0 * decay * decay * decay;
+        let epsilon = 1e-3;
+        assert!((q4 - expected_q4).abs() < epsilon, "q4={q4}, expected {expected_q4}");
+        assert!((q3 - expected_q3).abs() < epsilon, "q3={q3}, expected {expected_q3}");
+        assert!((q2 - expected_q2).abs() < epsilon, "q2={q2}, expected {expected_q2}");
+        assert!((q1 - expected_q1).abs() < epsilon, "q1={q1}, expected {expected_q1}");
+    }
+
+    #[test]
+    fn trace_table_never_exceeds_its_configured_capacity_under_sustained_chain_growth() {
+        let mut brain = TabularBrain::new(
+            1,
+            TabularConfig {
+                lambda: 0.99, // close to 1 so traces barely decay, maximizing pressure on the cap
+                discount_factor: 0.99,
+                max_trace_entries: 10,
+                max_q_table_entries: 1000,
+                ..TabularConfig::default()
+            },
+        );
+        for i in 0..500 {
+            // Never terminal, so the cap -- not episode-boundary
+            // clearing -- is what has to bound this table's growth.
+            let obs = observation_with_internal_0((i as f32 / 10.0) % 1.0 - 0.5);
+            brain.learn(&Experience {
+                observation: obs,
+                action: ActionIntent { kind: ALL_ACTIONS[0] },
+                reward: 0.0,
+                next_observation: obs,
+                next_action: Some(ActionIntent { kind: ALL_ACTIONS[0] }),
+                terminal: false,
+            });
+            assert!(
+                brain.trace_table_len() <= 10,
+                "trace table grew to {} entries, exceeding max_trace_entries=10",
+                brain.trace_table_len()
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_transition_clears_eligibility_traces_so_the_next_episode_starts_clean() {
+        let mut brain = TabularBrain::new(
+            1,
+            TabularConfig {
+                lambda: 0.9,
+                learning_rate: 0.5,
+                discount_factor: 0.9,
+                exploration_rate: 0.0,
+                ..TabularConfig::default()
+            },
+        );
+        let obs1 = observation_with_internal_0(-0.8);
+        let obs2 = observation_with_internal_0(-0.4);
+        let action = ALL_ACTIONS[0];
+
+        // Step 1 of an episode that ends (terminal) before any reward
+        // teaches obs1 anything.
+        brain.learn(&Experience {
+            observation: obs1,
+            action: ActionIntent { kind: action },
+            reward: 0.0,
+            next_observation: obs2,
+            next_action: Some(ActionIntent { kind: action }),
+            terminal: false,
+        });
+        assert_eq!(brain.trace_table_len(), 1);
+
+        brain.learn(&Experience {
+            observation: obs2,
+            action: ActionIntent { kind: action },
+            reward: 0.0,
+            next_observation: obs2,
+            next_action: None,
+            terminal: true,
+        });
+        assert_eq!(
+            brain.trace_table_len(),
+            0,
+            "a terminal transition must wipe every live trace"
+        );
+
+        // A brand new episode's first big reward must not reach back
+        // into obs1's Q-value -- that trace belonged to the episode
+        // that just ended.
+        brain.learn(&Experience {
+            observation: obs2,
+            action: ActionIntent { kind: action },
+            reward: 100.0,
+            next_observation: obs2,
+            next_action: None,
+            terminal: true,
+        });
+        assert_eq!(
+            brain.q_value(&obs1, action),
+            0.0,
+            "a trace from a finished episode must not let a new episode's reward bleed \
+             backward into it"
         );
     }
 }
