@@ -29,7 +29,10 @@ use motor::{
     LocalPosition, MotorConfig,
 };
 use senses::Observation;
-use social::{imitate, InteractionHistory, InteractionHistoryConfig, InteractionKind};
+use social::{
+    imitate, InteractionHistory, InteractionHistoryConfig, InteractionKind,
+    LEADER_IMITATION_BONUS,
+};
 use std::collections::HashMap;
 
 /// Task N1.1 (`SPEC-nature-predators-and-nightfall.md`): the length of
@@ -2263,7 +2266,28 @@ pub const MINIMUM_SALIENT_IMITATION_REWARD: f32 = 0.01;
 /// original causes.
 pub const IMITATION_COOLDOWN_TICKS: u64 = 15;
 
-pub fn apply_tick_imitation(individuals: &mut [SimIndividual], tick: u64) -> Vec<IndividualId> {
+/// The reward [`apply_tick_imitation`] actually treats a demonstration
+/// as carrying, once `social::election::ElectionState`'s formal leader
+/// status is accounted for. `raw_reward * social::LEADER_IMITATION_
+/// BONUS` when `is_leader`, `raw_reward` unchanged otherwise — a plain,
+/// independently-testable function so the exact arithmetic
+/// `apply_tick_imitation`'s salience comparison and `imitate()` call
+/// both actually use can be proven without constructing a full tick/
+/// patch scenario for every case (see this function's own tests for
+/// the threshold-crossing case the bonus exists to produce).
+fn leader_boosted_reward(raw_reward: f32, is_leader: bool) -> f32 {
+    if is_leader {
+        raw_reward * LEADER_IMITATION_BONUS
+    } else {
+        raw_reward
+    }
+}
+
+pub fn apply_tick_imitation(
+    individuals: &mut [SimIndividual],
+    tick: u64,
+    current_leader: Option<IndividualId>,
+) -> Vec<IndividualId> {
     struct Demonstrator {
         index: usize,
         id: IndividualId,
@@ -2341,7 +2365,16 @@ pub fn apply_tick_imitation(individuals: &mut [SimIndividual], tick: u64) -> Vec
         // ascending demonstrator index, the same lowest-index-wins
         // convention [`apply_tick_social_interactions`]'s own `Strike`
         // target lookup already uses.
+        // A sitting elected leader's demonstrated actions carry extra
+        // real weight here — see [`leader_boosted_reward`]'s own doc
+        // comment for the formula and why this is the one place
+        // `social::election`'s formal leader status feeds back into
+        // gameplay (`chronicle::LeadershipWindow`'s informal tally
+        // never does).
+        let effective_reward =
+            |d: &Demonstrator| -> f32 { leader_boosted_reward(d.reward, current_leader == Some(d.id)) };
         let mut most_salient: Option<&Demonstrator> = None;
+        let mut most_salient_reward = 0.0_f32;
         for demonstrator in &demonstrators {
             if demonstrator.index == observer_index
                 || demonstrator.region != observer_region
@@ -2349,17 +2382,18 @@ pub fn apply_tick_imitation(individuals: &mut [SimIndividual], tick: u64) -> Vec
             {
                 continue;
             }
+            let candidate_reward = effective_reward(demonstrator);
             let is_more_salient = match most_salient {
                 None => true,
-                Some(current) => demonstrator.reward.abs() > current.reward.abs(),
+                Some(_) => candidate_reward.abs() > most_salient_reward.abs(),
             };
             if is_more_salient {
                 most_salient = Some(demonstrator);
+                most_salient_reward = candidate_reward;
             }
         }
-        if let Some(demonstrator) =
-            most_salient.filter(|d| d.reward.abs() >= MINIMUM_SALIENT_IMITATION_REWARD)
-        {
+        if most_salient_reward.abs() >= MINIMUM_SALIENT_IMITATION_REWARD {
+            let demonstrator = most_salient.expect("reward computed from a real most_salient");
             let observed_action = ActionIntent {
                 kind: demonstrator.action,
             };
@@ -2367,7 +2401,7 @@ pub fn apply_tick_imitation(individuals: &mut [SimIndividual], tick: u64) -> Vec
                 &mut *individuals[observer_index].brain,
                 context,
                 observed_action,
-                demonstrator.reward,
+                most_salient_reward,
             );
             individuals[observer_index].last_imitation_tick = Some(tick);
             imitated.push(demonstrator.id);
@@ -5414,6 +5448,41 @@ mod tests {
         );
     }
 
+    // --- leader_boosted_reward ---
+
+    #[test]
+    fn leader_boosted_reward_leaves_a_non_leaders_reward_unchanged() {
+        assert_eq!(leader_boosted_reward(0.02, false), 0.02);
+        assert_eq!(leader_boosted_reward(-0.02, false), -0.02);
+    }
+
+    #[test]
+    fn leader_boosted_reward_scales_a_leaders_reward_by_the_documented_bonus() {
+        assert_eq!(leader_boosted_reward(0.02, true), 0.02 * LEADER_IMITATION_BONUS);
+    }
+
+    #[test]
+    fn leader_boosted_reward_can_cross_the_salience_threshold_a_plain_reward_alone_would_not() {
+        // A real reward magnitude that, on its own, falls short of
+        // `MINIMUM_SALIENT_IMITATION_REWARD` — this is the exact case
+        // the leader bonus exists to change the outcome of, chosen
+        // deliberately rather than asserted as a tautology of the
+        // formula.
+        let raw_reward: f32 = 0.008;
+        assert!(
+            raw_reward.abs() < MINIMUM_SALIENT_IMITATION_REWARD,
+            "this test needs a genuinely below-threshold raw reward to mean anything"
+        );
+        assert!(
+            leader_boosted_reward(raw_reward, false).abs() < MINIMUM_SALIENT_IMITATION_REWARD,
+            "without leader status, this reward must still fall short"
+        );
+        assert!(
+            leader_boosted_reward(raw_reward, true).abs() >= MINIMUM_SALIENT_IMITATION_REWARD,
+            "with leader status, the real bonus must push this exact reward over the threshold"
+        );
+    }
+
     // --- apply_tick_imitation ---
 
     /// Adjacent-tile offset from `patch_position`, computed so the
@@ -5512,7 +5581,7 @@ mod tests {
         assert_eq!(before_q, 0.0, "an untrained Q-table starts at exactly zero");
 
         let mut individuals = vec![demonstrator, observer];
-        let imitated = apply_tick_imitation(&mut individuals, 1);
+        let imitated = apply_tick_imitation(&mut individuals, 1, None);
 
         // This pass is symmetric across the whole population — every
         // living individual with a real `last_action` is simultaneously
@@ -5557,7 +5626,7 @@ mod tests {
         let snapshot_before = individual.brain.snapshot();
 
         let mut individuals = vec![individual];
-        let imitated = apply_tick_imitation(&mut individuals, 1);
+        let imitated = apply_tick_imitation(&mut individuals, 1, None);
 
         assert!(
             imitated.is_empty(),
@@ -5596,7 +5665,7 @@ mod tests {
         let snapshot_before = observer.brain.snapshot();
 
         let mut individuals = vec![demonstrator, observer];
-        let imitated = apply_tick_imitation(&mut individuals, 1);
+        let imitated = apply_tick_imitation(&mut individuals, 1, None);
 
         assert!(
             imitated.is_empty(),
@@ -5638,7 +5707,7 @@ mod tests {
         assert!(!demonstrator.biology.is_alive());
 
         let mut individuals = vec![demonstrator, observer];
-        let imitated = apply_tick_imitation(&mut individuals, 1);
+        let imitated = apply_tick_imitation(&mut individuals, 1, None);
 
         assert!(
             imitated.is_empty(),
@@ -5671,7 +5740,7 @@ mod tests {
         );
 
         let mut individuals = vec![demonstrator, observer];
-        let imitated = apply_tick_imitation(&mut individuals, 1);
+        let imitated = apply_tick_imitation(&mut individuals, 1, None);
 
         assert!(
             imitated.is_empty(),
@@ -5714,7 +5783,7 @@ mod tests {
         let mut individuals = vec![demonstrator, observer];
         let demonstrator_id = IndividualId::new(1);
 
-        let first = apply_tick_imitation(&mut individuals, 1);
+        let first = apply_tick_imitation(&mut individuals, 1, None);
         assert_eq!(
             first,
             vec![demonstrator_id],
@@ -5722,14 +5791,14 @@ mod tests {
         );
 
         let still_cooling_down =
-            apply_tick_imitation(&mut individuals, 1 + IMITATION_COOLDOWN_TICKS - 1);
+            apply_tick_imitation(&mut individuals, 1 + IMITATION_COOLDOWN_TICKS - 1, None);
         assert!(
             still_cooling_down.is_empty(),
             "an observer still within its own cooldown window must not imitate again, even \
              though the same salient demonstrator is still real, adjacent, and acting"
         );
 
-        let after_cooldown = apply_tick_imitation(&mut individuals, 1 + IMITATION_COOLDOWN_TICKS);
+        let after_cooldown = apply_tick_imitation(&mut individuals, 1 + IMITATION_COOLDOWN_TICKS, None);
         assert_eq!(
             after_cooldown,
             vec![demonstrator_id],
