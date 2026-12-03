@@ -55,6 +55,7 @@ async fn start_test_server() -> (String, ApiConfig, u64, tempfile::TempDir) {
     };
     let replay_state = ReplayState {
         checkpoint_dir: checkpoint_dir.path().to_path_buf(),
+        topology: config.topology.clone(),
     };
     tokio::spawn(observatory_api::mqtt_relay::run(
         config.mqtt_host.clone(),

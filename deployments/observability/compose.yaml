@@ -66,6 +66,12 @@ services:
       GENESIS_MQTT_HOST: "mosquitto"
       GENESIS_MQTT_PORT: "1883"
       GENESIS_CHECKPOINT_DIR: "/replay-snapshots"
+      # Must match whichever region-node compose project is actually
+      # running (deployments/containers/compose.yaml's flat6 default,
+      # or compose.diagram.yaml's --topology=diagram) — this stack has
+      # no automatic way to detect that from a separate compose
+      # project. Update by hand when switching deployments.
+      GENESIS_TOPOLOGY: "diagram"
     volumes:
       - ../../data/replay-snapshots:/replay-snapshots:ro,z
     depends_on:

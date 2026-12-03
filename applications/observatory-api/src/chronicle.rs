@@ -285,6 +285,7 @@ mod tests {
     fn test_state(dir: &std::path::Path) -> ReplayState {
         ReplayState {
             checkpoint_dir: dir.to_path_buf(),
+            topology: "flat6".to_string(),
         }
     }
 

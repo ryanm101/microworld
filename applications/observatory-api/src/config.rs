@@ -19,6 +19,19 @@ pub struct ApiConfig {
     /// anywhere centrally) — this points at wherever an operator has
     /// made them available, e.g. a mounted volume or a manual copy.
     pub checkpoint_dir: String,
+    /// Which `migration::WorldTopology` the real region-node cluster
+    /// this API observes is running — `"flat6"` (default) or
+    /// `"diagram"`, same two names and same meaning as region-node's
+    /// own `--topology=` flag (`applications/region-node/src/main.rs`'s
+    /// `topology_from_name`). Required so `replay::get_world_map`'s
+    /// region origin computation agrees with whichever origin function
+    /// region-node itself used to compute the individual positions
+    /// stored in the checkpoints this API reads — the two silently
+    /// drifting apart is exactly the bug that motivated adding this
+    /// field (a live `--topology=diagram` deployment rendered its real
+    /// ten-region continent/island world tiled into the old flat
+    /// grid's shape).
+    pub topology: String,
 }
 
 impl ApiConfig {
@@ -38,6 +51,7 @@ impl ApiConfig {
                 .unwrap_or_else(|_| "genesis-dev-admin-token".to_string()),
             checkpoint_dir: std::env::var("GENESIS_CHECKPOINT_DIR")
                 .unwrap_or_else(|_| "./checkpoints".to_string()),
+            topology: std::env::var("GENESIS_TOPOLOGY").unwrap_or_else(|_| "flat6".to_string()),
         }
     }
 }

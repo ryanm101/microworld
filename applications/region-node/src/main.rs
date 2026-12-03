@@ -42,6 +42,7 @@ use openraft::{BasicNode, Config, Raft};
 use platforms_linux::{FilesystemStorage, UdpTransport};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use transport::{ReliableChannel, ReliableChannelConfig};
@@ -1901,11 +1902,36 @@ fn feed_naming_window(
 /// forward — it corrupts real stored data for the rest of that
 /// lineage's post-restart life, not just how one individual displays
 /// once in the replay UI.
+/// Set once, in `main`, from the real `--topology=` this process was
+/// started with — read by [`resolved_region_origin`] so that every
+/// stored `GlobalPosition` (individual positions, round-tripped
+/// through [`individual_to_record`]/[`record_to_individual`]) agrees
+/// with whichever origin function `observatory-api`'s own `/map`
+/// endpoint uses to lay the map out, instead of the two silently
+/// drifting apart the way they did before this fix (confirmed: a live
+/// `--topology=diagram` deployment rendered all ten regions tiled
+/// into the old flat grid's shape, with real water gaps nowhere to be
+/// seen). Defaults to `false` (the original `geography::region_origin`
+/// grid) so every existing test — none of which ever calls `main` —
+/// keeps its exact original behavior with zero changes.
+static USE_DIAGRAM_ORIGIN: AtomicBool = AtomicBool::new(false);
+
+/// The real origin function this process should use for `region` —
+/// see [`USE_DIAGRAM_ORIGIN`]'s own doc comment for why this must stay
+/// in lockstep with `observatory-api`'s own origin choice.
+fn resolved_region_origin(region: identifiers::RegionId) -> geography::GlobalPosition {
+    if USE_DIAGRAM_ORIGIN.load(Ordering::Relaxed) {
+        geography::diagram_region_origin(region)
+    } else {
+        geography::region_origin(region)
+    }
+}
+
 fn individual_to_record(
     region: identifiers::RegionId,
     ind: &simulation_core::SimIndividual,
 ) -> persistence::IndividualRecord {
-    let origin = geography::region_origin(region);
+    let origin = resolved_region_origin(region);
     persistence::IndividualRecord {
         id: ind.id,
         region,
@@ -1947,7 +1973,7 @@ fn record_to_individual(
     record: &persistence::IndividualRecord,
     tabular_config: brain_tabular::TabularConfig,
 ) -> Option<simulation_core::SimIndividual> {
-    let origin = geography::region_origin(record.region);
+    let origin = resolved_region_origin(record.region);
     let local_x = u32::try_from(record.position.x - origin.x).ok()?;
     let local_y = u32::try_from(record.position.y - origin.y).ok()?;
     let brain =
@@ -2703,6 +2729,11 @@ async fn main() {
     let node_id = NodeId::new(args.node_id);
 
     verify_local_checkpoint_or_die(args.node_id, &args.checkpoint_path, &args.manifest_path);
+
+    // Must happen before any real `RegionPopulation` construction/
+    // restore below — both read `USE_DIAGRAM_ORIGIN` via
+    // `resolved_region_origin` (individual position encode/decode).
+    USE_DIAGRAM_ORIGIN.store(args.topology == "diagram", Ordering::Relaxed);
 
     let population_config = PopulationConfig {
         founders_per_region: args.founders_per_region,

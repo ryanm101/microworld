@@ -40,6 +40,7 @@ async fn main() {
     };
     let replay_state = ReplayState {
         checkpoint_dir: std::path::PathBuf::from(&config.checkpoint_dir),
+        topology: config.topology.clone(),
     };
 
     tokio::spawn(observatory_api::mqtt_relay::run(

@@ -28,6 +28,21 @@ use crate::error::{parse_u64, ApiError};
 #[derive(Debug, Clone)]
 pub struct ReplayState {
     pub checkpoint_dir: PathBuf,
+    /// Mirrors `ApiConfig::topology` — see that field's own doc
+    /// comment for why `get_world_map`'s region-origin computation
+    /// must agree with it.
+    pub topology: String,
+}
+
+/// Resolves `topology` ("flat6"/"diagram") into the real origin
+/// function to use — the same two names and same panic-on-unknown
+/// discipline `region-node`'s own `topology_from_name` already uses.
+fn resolved_region_origin(topology: &str, region: identifiers::RegionId) -> geography::GlobalPosition {
+    match topology {
+        "flat6" => geography::region_origin(region),
+        "diagram" => geography::diagram_region_origin(region),
+        other => panic!("GENESIS_TOPOLOGY must be 'flat6' or 'diagram', got '{other}'"),
+    }
 }
 
 /// A tile position in the shared global coordinate space (see
@@ -402,7 +417,9 @@ async fn get_world_map(
             let individuals = individual_summaries(&payload.population);
             let living_count = individuals.iter().filter(|i| i.alive).count();
             let total_count = individuals.len();
-            let origin = geography::region_origin(identifiers::RegionId::new(region_id)).into();
+            let origin =
+                resolved_region_origin(&state.topology, identifiers::RegionId::new(region_id))
+                    .into();
             Some(RegionMapSummary {
                 region_id,
                 origin,

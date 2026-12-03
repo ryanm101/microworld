@@ -72,6 +72,60 @@ pub fn region_origin(region: RegionId) -> GlobalPosition {
     }
 }
 
+/// Half a region's width — the real visual gap this function leaves
+/// between landmasses, standing in for open water. Arbitrary but
+/// large enough to read clearly as "not adjacent" against
+/// `REGION_SIZE`-wide regions, same "placeholder, not calibrated"
+/// status every other visual/gameplay constant in this project
+/// carries.
+const DIAGRAM_WATER_GAP: i64 = REGION_SIZE as i64 / 2;
+
+/// Where a region's local (0,0) tile sits for `migration::WorldTopology::
+/// diagram_reference()`'s continent/island world — the sibling of
+/// [`region_origin`] for that topology instead of the flat six-region
+/// grid. Regions `0..=9` only (`A..=J`); panics on anything else, the
+/// same "fail loud, don't guess" discipline `region-node`'s own
+/// `--topology` flag already uses for an unrecognized name.
+///
+/// Hand-placed, not computed from `WorldTopology`'s own edge data —
+/// `WorldTopology` only knows *adjacency* (who's next to whom), not
+/// *position* (where things sit relative to each other on a 2D map),
+/// and deriving one from the other is a real graph-layout problem this
+/// function deliberately doesn't attempt to solve generally. These
+/// coordinates are a direct, readable encoding of the diagram's own
+/// rough layout: the founding continent (A-B-C) top-left, the second
+/// island (D-E) top-right with a real gap after C, the remote island
+/// (F) below and between them, the G-H-I group below that, and J
+/// further right again — matching
+/// `migration::WorldTopology::diagram_reference`'s own land/water edge
+/// comments region-for-region. Within a landmass, regions are placed
+/// with zero gap (directly tile-adjacent, matching their real land
+/// edge); between landmasses, [`DIAGRAM_WATER_GAP`] separates them.
+pub fn diagram_region_origin(region: RegionId) -> GlobalPosition {
+    let size = REGION_SIZE as i64;
+    let gap = DIAGRAM_WATER_GAP;
+    // Explicit (x, y) in tile units, not derived from a uniform
+    // column/row formula — adjacent-within-landmass regions are
+    // exactly `size` tiles apart (zero gap, a real shared land edge);
+    // regions in different landmasses are `size + gap` apart (a real
+    // visual water gap). No formula captures both spacings uniformly,
+    // so each region's position is spelled out directly instead.
+    let (x, y) = match region.value() {
+        0 => (0, 0),                   // A
+        1 => (size, 0),                // B
+        2 => (2 * size, 0),            // C
+        3 => (3 * size + gap, 0),      // D (gap after C)
+        4 => (4 * size + gap, 0),      // E
+        5 => (2 * size, size + gap),   // F (below the continent, gap row)
+        6 => (0, 2 * size + 2 * gap),  // G (below F, gap row)
+        7 => (size, 2 * size + 2 * gap),       // H
+        8 => (2 * size, 2 * size + 2 * gap),   // I
+        9 => (3 * size + gap, 2 * size + 2 * gap), // J (gap after I)
+        other => panic!("diagram_region_origin: unknown region {other} (expected 0..=9)"),
+    };
+    GlobalPosition { x, y }
+}
+
 /// A fully generated region: `REGION_SIZE * REGION_SIZE` tiles, row-major
 /// by local (x, y).
 #[derive(Debug, Clone, PartialEq)]
@@ -260,5 +314,33 @@ mod tests {
                 y: REGION_SIZE as i64
             }
         );
+    }
+
+    #[test]
+    fn diagram_region_origin_places_within_landmass_regions_exactly_region_size_apart() {
+        let a = diagram_region_origin(RegionId::new(0));
+        let b = diagram_region_origin(RegionId::new(1));
+        let c = diagram_region_origin(RegionId::new(2));
+        assert_eq!(b.x - a.x, REGION_SIZE as i64);
+        assert_eq!(c.x - b.x, REGION_SIZE as i64);
+        assert_eq!(a.y, b.y);
+        assert_eq!(b.y, c.y);
+    }
+
+    #[test]
+    fn diagram_region_origin_leaves_a_real_gap_between_landmasses() {
+        let c = diagram_region_origin(RegionId::new(2));
+        let d = diagram_region_origin(RegionId::new(3));
+        assert!(
+            d.x - (c.x + REGION_SIZE as i64) > 0,
+            "C and D are in different landmasses (a real water route) \
+             and must not be tile-adjacent on the map"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown region")]
+    fn diagram_region_origin_panics_on_a_region_outside_the_diagram() {
+        diagram_region_origin(RegionId::new(10));
     }
 }
