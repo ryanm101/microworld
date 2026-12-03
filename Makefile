@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down reset demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution experiment-scarcity experiment-culture experiment-cooperation experiment-technology observability-up observability-down observability-integration-test
+.PHONY: build build-linux build-esp32 test lint fmt cluster-up cluster-down reset cluster-up-diagram cluster-down-diagram reset-diagram demo demo-containers experiment-compare experiment-communication experiment-communication-influence experiment-cognitive-evolution experiment-scarcity experiment-culture experiment-cooperation experiment-technology observability-up observability-down observability-integration-test
 
 build: build-linux build-esp32
 
@@ -61,6 +61,22 @@ reset:
 	# before `up -d` is what reliably forces a genuine fresh one.
 	# Harmless/no-op if the observability stack isn't up; it's optional
 	# and never required for the simulation itself to run.
+	-podman rm -f observability_observatory-api_1
+	-podman-compose -f deployments/observability/compose.yaml up -d observatory-api
+
+cluster-up-diagram:
+	podman-compose -f deployments/containers/compose.diagram.yaml up -d --build
+
+cluster-down-diagram:
+	podman-compose -f deployments/containers/compose.diagram.yaml down
+
+# The ten-region continent/island world (SPEC-world-topology-and-
+# seafaring.md's WorldTopology::diagram_reference()) — a separate
+# compose project from `reset`'s flat six-region grid, see
+# deployments/containers/compose.diagram.yaml's own header comment.
+reset-diagram:
+	podman-compose -f deployments/containers/compose.diagram.yaml down -v
+	podman-compose -f deployments/containers/compose.diagram.yaml up -d --build
 	-podman rm -f observability_observatory-api_1
 	-podman-compose -f deployments/observability/compose.yaml up -d observatory-api
 

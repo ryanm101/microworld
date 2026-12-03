@@ -131,6 +131,28 @@ struct Args {
     /// are a paired trade-off, not two independent knobs.
     founders_per_region: u32,
     max_q_table_entries: usize,
+    /// Which `migration::WorldTopology` this node runs against —
+    /// `"flat6"` (default, `WorldTopology::flat_six_region_grid()`,
+    /// the live deployment's original shape) or `"diagram"`
+    /// (`WorldTopology::diagram_reference()`, the user's continent/
+    /// island world — SPEC-world-topology-and-seafaring.md). A plain
+    /// string, not an enum, so a future named topology never needs a
+    /// new `Args` field, only a new match arm in
+    /// [`topology_from_name`].
+    topology: String,
+}
+
+/// Resolves `--topology=`'s value into a real `migration::
+/// WorldTopology`. Panics on an unrecognized name — the same "fail
+/// loud at startup, not silently fall back" discipline every other
+/// required-shape flag in this file already uses (`--peer`,
+/// `--voters`).
+fn topology_from_name(name: &str) -> migration::WorldTopology {
+    match name {
+        "flat6" => migration::WorldTopology::flat_six_region_grid(),
+        "diagram" => migration::WorldTopology::diagram_reference(),
+        other => panic!("--topology must be 'flat6' or 'diagram', got '{other}'"),
+    }
 }
 
 fn parse_args() -> Args {
@@ -154,6 +176,7 @@ fn parse_args() -> Args {
     let mut replay_snapshot_keep = 50usize;
     let mut founders_per_region = None;
     let mut max_q_table_entries = None;
+    let mut topology = "flat6".to_string();
 
     for arg in std::env::args().skip(1) {
         if arg == "--bootstrap" {
@@ -186,6 +209,8 @@ fn parse_args() -> Args {
             founders_per_region = Some(v.parse().expect("--founders-per-region must be a u32"));
         } else if let Some(v) = arg.strip_prefix("--max-q-table-entries=") {
             max_q_table_entries = Some(v.parse().expect("--max-q-table-entries must be a usize"));
+        } else if let Some(v) = arg.strip_prefix("--topology=") {
+            topology = v.to_string();
         } else if let Some(v) = arg.strip_prefix("--peer=") {
             let (id, addr) = v.split_once('=').expect("--peer must be ID=HOST:PORT");
             peers.push((id.parse().expect("peer id must be a u64"), addr.to_string()));
@@ -244,6 +269,7 @@ fn parse_args() -> Args {
                     .map(|v| v.parse().expect("GENESIS_MAX_Q_TABLE_ENTRIES must be a usize"))
             })
             .unwrap_or(PopulationConfig::default().max_q_table_entries),
+        topology,
     }
 }
 
@@ -593,37 +619,42 @@ fn should_ack_region(
 /// `RegionRuntime` for every direct land-adjacent neighbour of
 /// `home_region`, per `migration::WorldTopology`'s land-adjacency rule
 /// (SPEC-world-topology-and-seafaring.md Decision 1 — this used to be
-/// `migration::RegionGridLayout`'s grid-math adjacency rule; the live
-/// deployment still runs `WorldTopology::flat_six_region_grid()`, which
-/// answers every region/direction identically, so this function's real
-/// behavior is unchanged) — a true edge in a given direction simply has
-/// no neighbour and is skipped, the same "nothing to cross into" case
-/// `migration::boundary`'s own doc comment describes. `or_insert_with`
-/// is a defensive no-op guard, not load-bearing: `home_region` is never
-/// adjacent to itself, and `regions` starts with only `home_region`
-/// already in it, so every neighbour insert here is always fresh in
-/// practice — but cheap to make robust against double-calling this
-/// function regardless.
+/// `migration::RegionGridLayout`'s grid-math adjacency rule). A true
+/// edge in a given direction simply has no neighbour and is skipped,
+/// the same "nothing to cross into" case `migration::boundary`'s own
+/// doc comment describes. `or_insert_with` is a defensive no-op guard,
+/// not load-bearing: `home_region` is never adjacent to itself, and
+/// `regions` starts with only `home_region` already in it, so every
+/// neighbour insert here is always fresh in practice — but cheap to
+/// make robust against double-calling this function regardless.
 ///
-/// Water neighbours are deliberately not populated here: the live
-/// deployment's own topology has none (see above), and this spec's own
-/// Deployment Scope is explicit that pre-seeding a maritime neighbour's
-/// terrain across a real distributed cluster is separate, out-of-scope
-/// operational work, not something this dev-convenience function needs
-/// to anticipate.
+/// Water neighbours are now also preloaded, the same way land ones
+/// always have been: `migration::attempt_maritime_crossing` needs a
+/// real destination map to judge a maritime crossing's legality,
+/// exactly as `attempt_boundary_crossing` already needs one for land —
+/// this was deliberately deferred by SPEC-world-topology-and-
+/// seafaring.md's own Deployment Scope note ("pre-seeding a maritime
+/// neighbour's terrain across a real distributed cluster is separate,
+/// out-of-scope operational work"), closed here now that a real
+/// `--topology=diagram` deployment needs it to actually work live.
 fn insert_neighbor_terrain(
     regions: &mut HashMap<identifiers::RegionId, simulation_core::RegionRuntime>,
     world_seed: u64,
     home_region: identifiers::RegionId,
+    topology: &migration::WorldTopology,
 ) {
-    let layout = migration::WorldTopology::flat_six_region_grid();
     for direction in [
         motor::Direction::North,
         motor::Direction::South,
         motor::Direction::East,
         motor::Direction::West,
     ] {
-        if let Some(neighbor) = layout.neighbor(home_region, direction) {
+        if let Some(neighbor) = topology.neighbor(home_region, direction) {
+            regions
+                .entry(neighbor)
+                .or_insert_with(|| simulation_core::RegionRuntime::generate(world_seed, neighbor));
+        }
+        if let Some((neighbor, _route)) = topology.water_neighbor(home_region, direction) {
             regions
                 .entry(neighbor)
                 .or_insert_with(|| simulation_core::RegionRuntime::generate(world_seed, neighbor));
@@ -801,6 +832,16 @@ struct RegionPopulation {
     /// module doc for the full reasoning). Same not-persisted-across-a-
     /// restart acceptance as `election`/`leadership_window`.
     mood: social::PopulationMoodTally,
+    /// Which `migration::WorldTopology` this region's own node runs
+    /// against — set once at construction from `Args::topology`
+    /// (`--topology=`), read every tick by both `insert_neighbor_
+    /// terrain`'s own callers and `advance_one_tick`'s real crossing-
+    /// attempt resolution. Defaults to `flat_six_region_grid()`
+    /// (`Default` for `WorldTopology` itself is the empty graph, not a
+    /// meaningful standalone default — every real constructor below
+    /// sets this explicitly, the same discipline `world_seed`/
+    /// `carrying_capacity` already follow).
+    topology: migration::WorldTopology,
 }
 
 /// See `RegionPopulation::milestones_recorded`'s doc comment.
@@ -846,7 +887,7 @@ impl RegionPopulation {
         );
         let mut regions = HashMap::new();
         regions.insert(region_id, runtime);
-        insert_neighbor_terrain(&mut regions, world_seed, region_id);
+        insert_neighbor_terrain(&mut regions, world_seed, region_id, &migration::WorldTopology::flat_six_region_grid());
         Self {
             regions,
             home_region: region_id,
@@ -866,16 +907,32 @@ impl RegionPopulation {
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
             election: social::ElectionState::new(),
             mood: social::PopulationMoodTally::new(),
+            topology: migration::WorldTopology::flat_six_region_grid(),
         }
     }
 
+    /// Switches this population's real topology after construction —
+    /// `bootstrap_with_config`/`try_restore_from_bytes` always start
+    /// from `WorldTopology::flat_six_region_grid()` (so the ~30 existing
+    /// tests that construct a `RegionPopulation` directly never needed
+    /// to care about topology), so a real `--topology=diagram` run
+    /// (SPEC-world-topology-and-seafaring.md) applies the real
+    /// requested topology here, once, right after construction — see
+    /// this binary's `main`. Re-runs neighbor-terrain preloading
+    /// (M1.1) against the new topology, since the flat6 default's own
+    /// preload pass (already run during construction) would otherwise
+    /// miss any water neighbours the real topology actually has.
+    fn set_topology(&mut self, topology: migration::WorldTopology) {
+        insert_neighbor_terrain(
+            &mut self.regions,
+            self.world_seed,
+            self.home_region,
+            &topology,
+        );
+        self.topology = topology;
+    }
+
     /// Advances every living individual through exactly one real tick.
-    /// Cross-region migration is intentionally not attempted here — this
-    /// node only has its own region's `RegionRuntime` on hand, so a move
-    /// that would cross a boundary is simply not completed (the same
-    /// "no neighbour entry" behaviour `simulation_core` documents),
-    /// rather than requiring the distributed migration transaction path
-    /// this pass deliberately doesn't wire up.
     fn advance_one_tick(&mut self, tick: u64) {
         // Every experiment harness in `applications/experiment-runner`
         // regenerates each region's food once per tick before
@@ -895,7 +952,7 @@ impl RegionPopulation {
             // has.
             region.fire.advance_all();
         }
-        let layout = migration::WorldTopology::flat_six_region_grid();
+        let layout = self.topology.clone();
         let boundary_config = migration::BoundaryConfig::default();
         let metabolic_config = biology::MetabolicConfig::default();
         // SPEC-communication-social.md's gap-closing task: real `Vocalise`
@@ -1687,7 +1744,7 @@ impl RegionPopulation {
         }
         let mut regions = HashMap::new();
         regions.insert(region_id, runtime);
-        insert_neighbor_terrain(&mut regions, world_seed, region_id);
+        insert_neighbor_terrain(&mut regions, world_seed, region_id, &migration::WorldTopology::flat_six_region_grid());
         let newborn_base = region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64;
         // A restored checkpoint may already contain newborns from
         // before the restart — start past whichever is higher so a
@@ -1716,6 +1773,7 @@ impl RegionPopulation {
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
             election: social::ElectionState::new(),
             mood: social::PopulationMoodTally::new(),
+            topology: migration::WorldTopology::flat_six_region_grid(),
         })
     }
 }
@@ -2633,6 +2691,11 @@ async fn main() {
         args.population_checkpoint_out.as_deref(),
         population_config,
     );
+    population.set_topology(topology_from_name(&args.topology));
+    println!(
+        "region-node {}: topology={}",
+        args.node_id, args.topology
+    );
     println!(
         "region-node {}: population ready: {} individuals ({} alive)",
         args.node_id,
@@ -3400,6 +3463,7 @@ mod tests {
                 leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
                 election: social::ElectionState::new(),
             mood: social::PopulationMoodTally::new(),
+            topology: migration::WorldTopology::flat_six_region_grid(),
             };
 
             for tick in 1..=TICKS {
@@ -4483,6 +4547,7 @@ mod tests {
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
             election: social::ElectionState::new(),
             mood: social::PopulationMoodTally::new(),
+            topology: migration::WorldTopology::flat_six_region_grid(),
         }
     }
 
@@ -4536,7 +4601,12 @@ mod tests {
             memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
         );
         let mut population = single_individual_population(home_region, runtime, walker);
-        super::insert_neighbor_terrain(&mut population.regions, world_seed, home_region);
+        super::insert_neighbor_terrain(
+            &mut population.regions,
+            world_seed,
+            home_region,
+            &migration::WorldTopology::flat_six_region_grid(),
+        );
 
         population.advance_one_tick(1);
         assert_eq!(
@@ -5213,6 +5283,7 @@ mod tests {
             leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
             election: social::ElectionState::new(),
             mood: social::PopulationMoodTally::new(),
+            topology: migration::WorldTopology::flat_six_region_grid(),
         }
     }
 

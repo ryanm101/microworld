@@ -1,0 +1,409 @@
+version: "3.8"
+
+# Ten regional nodes, matching SPEC-world-topology-and-seafaring.md's
+# diagram_reference() topology: node-id N == migration::RegionId::new(N),
+# letters A-J map directly to node-ids 0-9 in that exact order (A=0 .. J=9).
+# --topology=diagram selects WorldTopology::diagram_reference() instead of
+# the default flat_six_region_grid(). Node 0 bootstraps the cluster.
+#
+# Raft membership: 5 voters (0-4) + 5 non-voting learners (5-9) — same
+# proven 5-voter count the original 6-node deployment used, just with more
+# learners behind it; voter choice is arbitrary since Raft here coordinates
+# the shared world clock/migration transactions, not per-region state.
+#
+# --peer/--migration-peer list every other node (full connectivity) for
+# both channels, even though real migration only ever needs a node's actual
+# land/water neighbours per the diagram's topology graph — full connectivity
+# avoids any risk of a transaction targeting a node whose address was never
+# registered on the migration channel.
+#
+# This is a separate compose project from deployments/containers/
+# compose.yaml (the original 6-node, flat-grid deployment, unchanged) —
+# see that file for the full set of comments on --migration-bind/
+# --mqtt-host/replay-snapshot-dir/etc., not repeated here. Both can't run
+# at once against the same observatory stack meaningfully (same world id,
+# same replay-snapshot directory) — use `make reset-diagram` only after
+# `make cluster-down` on the flat-grid deployment, or vice versa.
+x-region-node: &region-node
+  build:
+    context: ../..
+    dockerfile: deployments/containers/Containerfile
+  networks: [genesis-net-diagram]
+
+services:
+  region-0:
+    <<: *region-node
+    hostname: region-0
+    volumes: ["region-0-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
+    command:
+      - --node-id=0
+      - --bind=0.0.0.0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --peer=7=region-7:9001
+      - --peer=8=region-8:9001
+      - --peer=9=region-9:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
+      - --migration-peer=7=region-7:9002
+      - --migration-peer=8=region-8:9002
+      - --migration-peer=9=region-9:9002
+      - --topology=diagram
+      - --voters=0,1,2,3,4
+      - --learners=5,6,7,8,9
+      - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
+      - --bootstrap
+
+  region-1:
+    <<: *region-node
+    hostname: region-1
+    volumes: ["region-1-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
+    command:
+      - --node-id=1
+      - --bind=0.0.0.0:9001
+      - --peer=0=region-0:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --peer=7=region-7:9001
+      - --peer=8=region-8:9001
+      - --peer=9=region-9:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=0=region-0:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
+      - --migration-peer=7=region-7:9002
+      - --migration-peer=8=region-8:9002
+      - --migration-peer=9=region-9:9002
+      - --topology=diagram
+      - --voters=0,1,2,3,4
+      - --learners=5,6,7,8,9
+      - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
+
+  region-2:
+    <<: *region-node
+    hostname: region-2
+    volumes: ["region-2-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
+    command:
+      - --node-id=2
+      - --bind=0.0.0.0:9001
+      - --peer=0=region-0:9001
+      - --peer=1=region-1:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --peer=7=region-7:9001
+      - --peer=8=region-8:9001
+      - --peer=9=region-9:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=0=region-0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
+      - --migration-peer=7=region-7:9002
+      - --migration-peer=8=region-8:9002
+      - --migration-peer=9=region-9:9002
+      - --topology=diagram
+      - --voters=0,1,2,3,4
+      - --learners=5,6,7,8,9
+      - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
+
+  region-3:
+    <<: *region-node
+    hostname: region-3
+    volumes: ["region-3-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
+    command:
+      - --node-id=3
+      - --bind=0.0.0.0:9001
+      - --peer=0=region-0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --peer=7=region-7:9001
+      - --peer=8=region-8:9001
+      - --peer=9=region-9:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=0=region-0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
+      - --migration-peer=7=region-7:9002
+      - --migration-peer=8=region-8:9002
+      - --migration-peer=9=region-9:9002
+      - --topology=diagram
+      - --voters=0,1,2,3,4
+      - --learners=5,6,7,8,9
+      - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
+
+  region-4:
+    <<: *region-node
+    hostname: region-4
+    volumes: ["region-4-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
+    command:
+      - --node-id=4
+      - --bind=0.0.0.0:9001
+      - --peer=0=region-0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --peer=7=region-7:9001
+      - --peer=8=region-8:9001
+      - --peer=9=region-9:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=0=region-0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
+      - --migration-peer=7=region-7:9002
+      - --migration-peer=8=region-8:9002
+      - --migration-peer=9=region-9:9002
+      - --topology=diagram
+      - --voters=0,1,2,3,4
+      - --learners=5,6,7,8,9
+      - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
+
+  region-5:
+    <<: *region-node
+    hostname: region-5
+    volumes: ["region-5-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
+    command:
+      - --node-id=5
+      - --bind=0.0.0.0:9001
+      - --peer=0=region-0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=6=region-6:9001
+      - --peer=7=region-7:9001
+      - --peer=8=region-8:9001
+      - --peer=9=region-9:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=0=region-0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=6=region-6:9002
+      - --migration-peer=7=region-7:9002
+      - --migration-peer=8=region-8:9002
+      - --migration-peer=9=region-9:9002
+      - --topology=diagram
+      - --voters=0,1,2,3,4
+      - --learners=5,6,7,8,9
+      - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
+
+  region-6:
+    <<: *region-node
+    hostname: region-6
+    volumes: ["region-6-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
+    command:
+      - --node-id=6
+      - --bind=0.0.0.0:9001
+      - --peer=0=region-0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=7=region-7:9001
+      - --peer=8=region-8:9001
+      - --peer=9=region-9:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=0=region-0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=7=region-7:9002
+      - --migration-peer=8=region-8:9002
+      - --migration-peer=9=region-9:9002
+      - --topology=diagram
+      - --voters=0,1,2,3,4
+      - --learners=5,6,7,8,9
+      - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
+
+  region-7:
+    <<: *region-node
+    hostname: region-7
+    volumes: ["region-7-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
+    command:
+      - --node-id=7
+      - --bind=0.0.0.0:9001
+      - --peer=0=region-0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --peer=8=region-8:9001
+      - --peer=9=region-9:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=0=region-0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
+      - --migration-peer=8=region-8:9002
+      - --migration-peer=9=region-9:9002
+      - --topology=diagram
+      - --voters=0,1,2,3,4
+      - --learners=5,6,7,8,9
+      - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
+
+  region-8:
+    <<: *region-node
+    hostname: region-8
+    volumes: ["region-8-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
+    command:
+      - --node-id=8
+      - --bind=0.0.0.0:9001
+      - --peer=0=region-0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --peer=7=region-7:9001
+      - --peer=9=region-9:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=0=region-0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
+      - --migration-peer=7=region-7:9002
+      - --migration-peer=9=region-9:9002
+      - --topology=diagram
+      - --voters=0,1,2,3,4
+      - --learners=5,6,7,8,9
+      - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
+
+  region-9:
+    <<: *region-node
+    hostname: region-9
+    volumes: ["region-9-data:/data", "../../data/replay-snapshots:/replay-snapshots:z"]
+    command:
+      - --node-id=9
+      - --bind=0.0.0.0:9001
+      - --peer=0=region-0:9001
+      - --peer=1=region-1:9001
+      - --peer=2=region-2:9001
+      - --peer=3=region-3:9001
+      - --peer=4=region-4:9001
+      - --peer=5=region-5:9001
+      - --peer=6=region-6:9001
+      - --peer=7=region-7:9001
+      - --peer=8=region-8:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=0=region-0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
+      - --migration-peer=7=region-7:9002
+      - --migration-peer=8=region-8:9002
+      - --topology=diagram
+      - --voters=0,1,2,3,4
+      - --learners=5,6,7,8,9
+      - --storage-dir=/data
+      - --population-checkpoint-out=/data/population.checkpoint
+      - --mqtt-host=host.containers.internal
+      - --mqtt-port=1883
+      - --replay-snapshot-dir=/replay-snapshots
+      - --replay-snapshot-interval=10
+
+networks:
+  genesis-net-diagram:
+    driver: bridge
+
+volumes:
+  region-0-data: {}
+  region-1-data: {}
+  region-2-data: {}
+  region-3-data: {}
+  region-4-data: {}
+  region-5-data: {}
+  region-6-data: {}
+  region-7-data: {}
+  region-8-data: {}
+  region-9-data: {}
