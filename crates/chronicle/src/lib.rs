@@ -93,7 +93,7 @@ mod naming;
 
 pub use events::{
     detect_events, infer_death_cause, DeathCause, Event, EventLog, EventLogConfig,
-    HarvestVisit, IndividualSnapshot, PatchId, SustainableHarvestTracker,
+    HarvestVisit, IndividualSnapshot, LeadershipChangeReason, PatchId, SustainableHarvestTracker,
     SIGNAL_OUTCOME_CONFIDENCE_THRESHOLD, SUSTAINABLE_HARVEST_VISIT_THRESHOLD,
 };
 pub use era::{

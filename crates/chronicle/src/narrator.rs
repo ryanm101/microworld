@@ -106,20 +106,27 @@
 //! shape — a plain 50% majority reading of "common"/"stratified" — not
 //! because it was validated against a real run.
 //!
-//! ## Never claims an institution this simulation doesn't have
+//! ## Never claims an institution this simulation doesn't earn
 //!
-//! No sentence produced anywhere in this file names a government,
-//! election, or leadership concept (`Democracy`/`Dictatorship`/
-//! `Oligarchy`/`Leader`) — the same real constraint `character.rs`'s
-//! own `no_forbidden_political_institution_label_appears_in_this_modules_code`
-//! test enforces on its *input* measurements; this file enforces the
-//! identical constraint on the *narration* itself, since Success
-//! Criterion 6 is explicit that neither layer may claim such an
-//! institution.
+//! No sentence produced anywhere in this file names `Democracy`/
+//! `Dictatorship`/`Oligarchy` — the same real constraint `character.
+//! rs`'s own `no_forbidden_political_institution_label_appears_in_this_
+//! modules_code` test enforces on its *input* measurements; this file
+//! enforces the identical constraint on the *narration* itself.
+//!
+//! `Leader`/election/rebellion language is a deliberate exception, not
+//! an erosion of this rule: `social::election::ElectionState` gave the
+//! population a real, mechanically-effectful leadership role (not
+//! merely `chronicle::LeadershipWindow`'s earlier informal tally), so
+//! naming it plainly is now reporting an earned fact rather than
+//! inventing an unearned one — see `Event::LeadershipChanged`'s doc
+//! comment and this file's own `no_forbidden_political_institution_
+//! label_appears_in_any_narrated_sentence` test, which documents
+//! exactly this history.
 
 use crate::character::SocialDynamics;
 use crate::era::Era;
-use crate::events::{DeathCause, Event};
+use crate::events::{DeathCause, Event, LeadershipChangeReason};
 
 /// Cooperation-rate fraction at or above which [`narrate_dynamics`]
 /// describes resource sharing as "common" rather than "rare". See this
@@ -264,6 +271,20 @@ fn narrate_event_clause(event: &Event) -> String {
         },
         Event::EraTransitioned { .. } => "the population's era classification changed".to_string(),
         Event::PopulationNamed { .. } => "the population chose a name".to_string(),
+        Event::LeadershipChanged { reason, .. } => match reason {
+            LeadershipChangeReason::FirstElection => {
+                "the population elected its first leader".to_string()
+            }
+            LeadershipChangeReason::Rebellion => {
+                "a rebellion deposed the sitting leader".to_string()
+            }
+            LeadershipChangeReason::Succession => {
+                "the leader died and a successor took power".to_string()
+            }
+            LeadershipChangeReason::TermCompleted => {
+                "the leader's term ended and a new election was held".to_string()
+            }
+        },
     }
 }
 
@@ -598,6 +619,42 @@ mod tests {
             ),
             (Event::EraTransitioned { tick: 1 }, "the population's era classification changed"),
             (Event::PopulationNamed { tick: 1 }, "the population chose a name"),
+            (
+                Event::LeadershipChanged {
+                    previous: None,
+                    new: Some(individual_id),
+                    reason: LeadershipChangeReason::FirstElection,
+                    tick: 1,
+                },
+                "the population elected its first leader",
+            ),
+            (
+                Event::LeadershipChanged {
+                    previous: Some(individual(2)),
+                    new: Some(individual_id),
+                    reason: LeadershipChangeReason::Rebellion,
+                    tick: 1,
+                },
+                "a rebellion deposed the sitting leader",
+            ),
+            (
+                Event::LeadershipChanged {
+                    previous: Some(individual(2)),
+                    new: Some(individual_id),
+                    reason: LeadershipChangeReason::Succession,
+                    tick: 1,
+                },
+                "the leader died and a successor took power",
+            ),
+            (
+                Event::LeadershipChanged {
+                    previous: Some(individual(2)),
+                    new: Some(individual_id),
+                    reason: LeadershipChangeReason::TermCompleted,
+                    tick: 1,
+                },
+                "the leader's term ended and a new election was held",
+            ),
         ];
         for (event, expected_clause) in cases {
             assert_eq!(
@@ -691,6 +748,21 @@ mod tests {
     }
 
     // --- Never claims an institution this simulation doesn't have ---
+    //
+    // `"Leader"`/`"leader"` were originally on this forbidden list too,
+    // back when SPEC-discovery-and-chronicle.md's Success Criterion 6
+    // first wrote this rule — informal influence had no mechanical
+    // reality then, so naming it "leader" would have been exactly the
+    // kind of unearned institution label this test exists to catch.
+    // A later, explicit product decision (not an oversight) gave the
+    // population a real, mechanically-effectful elected leader
+    // (`social::election::ElectionState`) and asked the newspaper to
+    // say so plainly — see `Event::LeadershipChanged`'s doc comment and
+    // `narrate_event_clause`'s `LeadershipChangeReason` arm. `Democracy`/
+    // `Dictatorship`/`Oligarchy` remain forbidden: nothing in this
+    // project models a *system* of government, only a single earned
+    // leadership role, so those three institution labels are still
+    // unearned.
 
     #[test]
     fn no_forbidden_political_institution_label_appears_in_any_narrated_sentence() {
@@ -706,7 +778,7 @@ mod tests {
         .map(narrate_dynamics);
         let all_sentences: Vec<String> = era_sentences.chain(dynamics_sentences).collect();
 
-        for forbidden in ["Democracy", "Dictatorship", "Oligarchy", "Leader", "leader"] {
+        for forbidden in ["Democracy", "Dictatorship", "Oligarchy"] {
             for sentence in &all_sentences {
                 assert!(
                     !sentence.contains(forbidden),

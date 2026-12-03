@@ -131,6 +131,7 @@ fn event_tick(event: &Event) -> u64 {
         | Event::IndividualDied { tick, .. }
         | Event::EraTransitioned { tick }
         | Event::PopulationNamed { tick } => *tick,
+        Event::LeadershipChanged { tick, .. } => *tick,
     }
 }
 

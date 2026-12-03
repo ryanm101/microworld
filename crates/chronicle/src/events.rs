@@ -574,6 +574,31 @@ pub enum Event {
     /// label with a self-chosen one (Success Criterion 7). No name
     /// payload yet — see this file's module-level doc comment.
     PopulationNamed { tick: u64 },
+    /// `social::election::ElectionState`'s formal, mechanically-
+    /// effectful leader changed. A real fact this crate only records —
+    /// it never reads `social::election` itself, and the caller
+    /// (`region-node`) that reports this is the same caller that owns
+    /// the real `ElectionState`; chronicle still never feeds anything
+    /// back (see `lib.rs`'s "Architectural invariant" section and
+    /// `social::election`'s own module doc for why the two leadership
+    /// tallies are kept deliberately separate).
+    LeadershipChanged {
+        previous: Option<IndividualId>,
+        new: Option<IndividualId>,
+        reason: LeadershipChangeReason,
+        tick: u64,
+    },
+}
+
+/// Why [`Event::LeadershipChanged`] happened — mirrors
+/// `social::election::ElectionOutcome`'s variants (minus the payload
+/// each already carries on the `Event` itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LeadershipChangeReason {
+    FirstElection,
+    Rebellion,
+    Succession,
+    TermCompleted,
 }
 
 /// Configuration for one [`EventLog`].
