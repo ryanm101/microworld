@@ -225,6 +225,7 @@ const DEATH_CAUSES: readonly DeathCause[] = [
   'Exhaustion',
   'Injury',
   'Predation',
+  'Dehydration',
   'OldAge',
   'Unknown',
 ];

@@ -118,6 +118,7 @@
     'Exhaustion',
     'Injury',
     'Predation',
+    'Dehydration',
     'OldAge',
     'Unknown',
   ];

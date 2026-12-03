@@ -134,7 +134,14 @@ export type ApiResult<T> =
 // own test assertion `body["era"] == "OpportunisticToolUse"`.
 export type Era = 'NoToolUse' | 'OpportunisticToolUse' | 'RegularToolUse';
 
-export type DeathCause = 'Starvation' | 'Exhaustion' | 'Injury' | 'Predation' | 'OldAge' | 'Unknown';
+export type DeathCause =
+  | 'Starvation'
+  | 'Exhaustion'
+  | 'Injury'
+  | 'Predation'
+  | 'Dehydration'
+  | 'OldAge'
+  | 'Unknown';
 
 // `chronicle::LeadershipChangeReason` — a plain (no-field) Rust enum,
 // same bare-string serialization as `Era`/`DeathCause`.

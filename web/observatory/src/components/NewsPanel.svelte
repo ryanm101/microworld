@@ -87,6 +87,7 @@
     Exhaustion: 'exhaustion',
     Injury: 'an injury',
     Predation: 'a predator attack',
+    Dehydration: 'dehydration',
     OldAge: 'old age',
     Unknown: 'an undetermined cause',
   };
