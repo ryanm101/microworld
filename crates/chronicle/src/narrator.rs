@@ -266,6 +266,7 @@ fn narrate_event_clause(event: &Event) -> String {
             DeathCause::Exhaustion => "an individual died of exhaustion".to_string(),
             DeathCause::Injury => "an individual died from an injury".to_string(),
             DeathCause::Predation => "an individual was killed by a predator".to_string(),
+            DeathCause::Dehydration => "an individual died of dehydration".to_string(),
             DeathCause::OldAge => "an individual died of old age".to_string(),
             DeathCause::Unknown => "an individual died of an undetermined cause".to_string(),
         },
@@ -608,6 +609,14 @@ mod tests {
                     tick: 1,
                 },
                 "an individual was killed by a predator",
+            ),
+            (
+                Event::IndividualDied {
+                    individual: individual_id,
+                    cause: DeathCause::Dehydration,
+                    tick: 1,
+                },
+                "an individual died of dehydration",
             ),
             (
                 Event::IndividualDied {

@@ -211,6 +211,19 @@ pub struct IndividualSnapshot {
     /// already follows (see this file's module doc, "Detection
     /// architecture").
     pub recently_attacked_by_predator: bool,
+    /// This exact tick's `biology::apply_thirst_consequences` call was
+    /// the one that drove `health` to `0.0` — the thirst/drinking gap-
+    /// closing task's own direct, non-inferred signal for
+    /// `DeathCause::Dehydration`, mirroring
+    /// [`recently_attacked_by_predator`]'s exact "direct fact, checked
+    /// first" shape (see [`infer_death_cause`]'s doc comment for the
+    /// full priority order). Set directly from
+    /// `simulation_core::IngestOutcome::dehydration_fatal`/
+    /// `simulation_core::TickOutcome::dehydration_fatal`, never
+    /// inferred after the fact — same "a caller hands chronicle the
+    /// real fact it already computed" discipline every field on this
+    /// struct already follows.
+    pub recently_dehydrated: bool,
 }
 
 /// Infers why an individual died from only its final `BiologicalState`
@@ -280,18 +293,40 @@ pub struct IndividualSnapshot {
 /// order, which only matters for the (today unreachable, since nothing
 /// currently lets a predator-killed individual also register a `Strike`
 /// at the same tick) hypothetical case both are simultaneously true.
+///
+/// **`Dehydration` is checked first among the three health-zeroing
+/// causes**, ahead of `Predation`/`Injury` — the thirst/drinking gap-
+/// closing task's own addition. `recently_dehydrated` is, if anything,
+/// a *more* direct signal than the other two: it's set from
+/// `biology::apply_thirst_consequences`'s own return value at the exact
+/// instant its own `adjust_health` call drove health to zero (see that
+/// function's doc comment), rather than re-derived from a separate
+/// `interaction_history`/victim-list lookup the way `recently_injured`/
+/// `recently_attacked_by_predator` are. In practice none of the three
+/// can co-occur today: `simulation_core::advance_individual_one_tick`
+/// (which runs `apply_thirst_consequences` via `apply_tick_biology`)
+/// completes, for every individual, before `apply_tick_predators`/
+/// `apply_tick_social_interactions` run for that same tick, and both of
+/// those already skip an individual `BiologicalState::is_alive()`
+/// already reports dead — so a dehydration death this tick forecloses
+/// the other two for that same tick by construction, the same way
+/// `Predation`/`Injury` already foreclose each other. This ordering is
+/// therefore, like that one, only a safety net for a hypothetical
+/// simultaneous case, not a decision that changes any real outcome
+/// today.
 pub fn infer_death_cause(
     biology: &BiologicalState,
     lifespan_ticks: f32,
     recently_injured: bool,
     recently_attacked_by_predator: bool,
+    recently_dehydrated: bool,
 ) -> DeathCause {
     if biology.health() > 0.0 {
         // `health() > 0.0` already proves the cause wasn't a health-
-        // zeroing mechanism (`Injury`/`Predation` — starvation and
-        // exhaustion can no longer zero health at all under this
-        // model) — see this function's doc comment. Age and capacity
-        // are both checked explicitly rather than inferred by
+        // zeroing mechanism (`Injury`/`Predation`/`Dehydration` —
+        // starvation and exhaustion can no longer zero health at all
+        // under this model) — see this function's doc comment. Age and
+        // capacity are both checked explicitly rather than inferred by
         // exclusion: asserting "these are the only two possibilities"
         // forever, without checking, would silently start lying the
         // day a future biology change adds a third one.
@@ -306,6 +341,9 @@ pub fn infer_death_cause(
             // ever became reachable, not a confident guess.
             DeathCause::Unknown
         };
+    }
+    if recently_dehydrated {
+        return DeathCause::Dehydration;
     }
     if recently_attacked_by_predator {
         return DeathCause::Predation;
@@ -372,6 +410,7 @@ pub fn detect_events(
                 entry.lifespan_ticks,
                 entry.recently_injured,
                 entry.recently_attacked_by_predator,
+                entry.recently_dehydrated,
             );
             events.push(Event::IndividualDied {
                 individual: entry.individual,
@@ -567,6 +606,18 @@ pub enum DeathCause {
     /// fear — depending on death/location — e.g. if killed by a
     /// predator... starvation/old age should have no such effect").
     Predation,
+    /// A fatal `biology::apply_thirst_consequences` call — the thirst/
+    /// drinking gap-closing task's own addition, tagged from the real,
+    /// direct fact itself (`IndividualSnapshot::recently_dehydrated`),
+    /// never inferred after the fact — see [`infer_death_cause`]'s doc
+    /// comment for why this is a clean, unambiguous direct signal
+    /// rather than the "two deficits, one ambiguous death" shape
+    /// `energy_capacity`'s `Starvation` was built to eliminate: thirst
+    /// drains `health` directly (the old, simpler, single-vital pattern
+    /// hunger itself used before `energy_capacity` existed), but it's a
+    /// structurally distinct vital from hunger/energy, so it never
+    /// re-introduces that ambiguity.
+    Dehydration,
     OldAge,
     Unknown,
 }
@@ -851,6 +902,7 @@ mod tests {
             strongest_signal_outcome_strength: None,
             recently_injured: false,
             recently_attacked_by_predator: false,
+            recently_dehydrated: false,
         }
     }
 
@@ -1050,7 +1102,7 @@ mod tests {
             "old age must leave health untouched — that's what makes this deterministic"
         );
         assert_eq!(
-            infer_death_cause(&bio, lifespan, false, false),
+            infer_death_cause(&bio, lifespan, false, false, false),
             DeathCause::OldAge
         );
     }
@@ -1073,7 +1125,7 @@ mod tests {
         );
         assert_eq!(bio.health(), 1.0, "starvation must never touch health directly");
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, false, false),
+            infer_death_cause(&bio, 1_000_000.0, false, false, false),
             DeathCause::Starvation
         );
     }
@@ -1119,7 +1171,7 @@ mod tests {
         assert!(!bio.is_alive());
         assert_eq!(bio.energy_capacity(), 0.0);
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, false, false),
+            infer_death_cause(&bio, 1_000_000.0, false, false, false),
             DeathCause::Starvation,
             "no longer ambiguous: there is only one food-related threshold left to cross"
         );
@@ -1137,7 +1189,7 @@ mod tests {
         assert!(bio.hunger() <= config.starvation_onset_hunger);
         assert!(bio.energy() >= config.exhaustion_onset_energy);
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, false, false),
+            infer_death_cause(&bio, 1_000_000.0, false, false, false),
             DeathCause::Unknown
         );
     }
@@ -1148,7 +1200,7 @@ mod tests {
         social::inflict_injury(&mut bio, 1.0).unwrap();
         assert!(!bio.is_alive());
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, true, false),
+            infer_death_cause(&bio, 1_000_000.0, true, false, false),
             DeathCause::Injury
         );
     }
@@ -1163,7 +1215,7 @@ mod tests {
         social::inflict_injury(&mut bio, 1.0).unwrap();
         assert!(!bio.is_alive());
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, true, false),
+            infer_death_cause(&bio, 1_000_000.0, true, false, false),
             DeathCause::Injury
         );
     }
@@ -1183,7 +1235,7 @@ mod tests {
         social::inflict_injury(&mut bio, 1.0).unwrap();
         assert!(!bio.is_alive());
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, false, true),
+            infer_death_cause(&bio, 1_000_000.0, false, true, false),
             DeathCause::Predation
         );
     }
@@ -1199,7 +1251,7 @@ mod tests {
         social::inflict_injury(&mut bio, 1.0).unwrap();
         assert!(!bio.is_alive());
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, true, true),
+            infer_death_cause(&bio, 1_000_000.0, true, true, false),
             DeathCause::Predation
         );
     }
@@ -1215,7 +1267,7 @@ mod tests {
         social::inflict_injury(&mut bio, 1.0).unwrap();
         assert!(!bio.is_alive());
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, false, true),
+            infer_death_cause(&bio, 1_000_000.0, false, true, false),
             DeathCause::Predation
         );
     }
@@ -1239,6 +1291,89 @@ mod tests {
         assert_eq!(events.len(), 1);
         match events[0] {
             Event::IndividualDied { cause, .. } => assert_eq!(cause, DeathCause::Predation),
+            _ => panic!("expected IndividualDied"),
+        }
+    }
+
+    // --- Thirst/drinking gap-closing task: DeathCause::Dehydration ---
+
+    /// Acceptance criterion mirrored from `DeathCause::Predation`'s own:
+    /// a real fatal `biology::apply_thirst_consequences` call, tagged
+    /// with `recently_dehydrated: true` and the other two direct
+    /// signals `false`, must tag `Dehydration`, not `Injury`/
+    /// `Predation`/`Unknown`.
+    #[test]
+    fn infer_death_cause_dehydration_from_a_real_fatal_thirst_consequence_call() {
+        let mut bio = BiologicalState::founder(Sex::Female);
+        let config = biology::ThirstConfig::default();
+        bio.adjust_thirst(1.0).unwrap();
+        let mut fatal = false;
+        for _ in 0..20_000 {
+            fatal = biology::apply_thirst_consequences(&mut bio, &config);
+            if fatal {
+                break;
+            }
+        }
+        assert!(fatal, "sustained maximum thirst must eventually be fatal");
+        assert!(!bio.is_alive());
+        assert_eq!(
+            infer_death_cause(&bio, 1_000_000.0, false, false, true),
+            DeathCause::Dehydration
+        );
+    }
+
+    /// `Dehydration` must win over the indirect metabolic inference —
+    /// the same "direct signal beats indirect inference" discipline
+    /// already proven for `Injury`/`Predation`.
+    #[test]
+    fn infer_death_cause_prefers_dehydration_over_the_indirect_metabolic_inference() {
+        let mut bio = BiologicalState::founder(Sex::Male);
+        bio.adjust_hunger(1.0).unwrap();
+        social::inflict_injury(&mut bio, 1.0).unwrap();
+        assert!(!bio.is_alive());
+        assert_eq!(
+            infer_death_cause(&bio, 1_000_000.0, false, false, true),
+            DeathCause::Dehydration
+        );
+    }
+
+    /// `Dehydration` must win over `Predation`/`Injury` when
+    /// (hypothetically) multiple direct signals are simultaneously true
+    /// — see `infer_death_cause`'s doc comment for why this priority
+    /// order is chosen, even though real `region-node` state cannot
+    /// currently make more than one of these true on the same
+    /// individual on the same tick.
+    #[test]
+    fn infer_death_cause_prefers_dehydration_over_predation_and_injury_when_all_direct_signals_are_present(
+    ) {
+        let mut bio = BiologicalState::founder(Sex::Female);
+        social::inflict_injury(&mut bio, 1.0).unwrap();
+        assert!(!bio.is_alive());
+        assert_eq!(
+            infer_death_cause(&bio, 1_000_000.0, true, true, true),
+            DeathCause::Dehydration
+        );
+    }
+
+    /// `detect_events` end-to-end: a real `IndividualSnapshot` whose
+    /// `recently_dehydrated` is `true` at the moment of death must
+    /// produce `Event::IndividualDied { cause: DeathCause::Dehydration,
+    /// .. }` — not just `infer_death_cause` in isolation.
+    #[test]
+    fn detect_events_tags_a_fatal_dehydration_as_dehydration_not_injury_or_unknown() {
+        let id = individual(1);
+        let mut dead = alive_snapshot(id);
+        social::inflict_injury(&mut dead.biology, 1.0).unwrap();
+        assert!(!dead.biology.is_alive());
+        dead.recently_dehydrated = true;
+
+        let mut death_ticks = HashMap::new();
+        death_ticks.insert(id, 5);
+
+        let events = detect_events(&[dead], &death_ticks, 5);
+        assert_eq!(events.len(), 1);
+        match events[0] {
+            Event::IndividualDied { cause, .. } => assert_eq!(cause, DeathCause::Dehydration),
             _ => panic!("expected IndividualDied"),
         }
     }
