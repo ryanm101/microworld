@@ -25,7 +25,7 @@ use ecology::{
 };
 use geography::{generate_region, RegionMap, TerrainType, REGION_SIZE};
 use identifiers::{IndividualId, RegionId};
-use migration::{attempt_boundary_crossing, BoundaryConfig, RegionGridLayout};
+use migration::{attempt_boundary_crossing, BoundaryConfig, WaterRoute, WorldTopology};
 use motor::{
     evaluate_action, evaluate_action_with, ActionError, ActionIntent, ActionKind, Direction,
     LocalPosition, MotorConfig,
@@ -392,6 +392,78 @@ pub fn qualifies_for_hunting(props: &materials::MaterialProperties) -> bool {
     props.sharpness >= MINIMUM_HUNTING_SHARPNESS && props.hardness >= MINIMUM_HUNTING_HARDNESS
 }
 
+/// SPEC-world-topology-and-seafaring.md Decision 3's primary gate for
+/// [`qualifies_for_sailing`] — mirrors [`MINIMUM_HUNTING_SHARPNESS`]'s
+/// exact calibration shape, checked directly against
+/// `ecology::raw_materials::material_range_for`'s real sampled
+/// `buoyancy` ranges rather than assumed:
+///
+/// ```text
+/// Highland      -0.8..-0.3   Desert   -0.3..0.0   Coast   0.0..0.3
+/// ShallowWater   -0.3..0.0    Grassland -0.2..0.2   Ice     0.3..0.6
+/// Forest          0.2..0.6    Wetland   0.1..0.4
+/// ```
+///
+/// Forest has the highest ceiling of any terrain (`0.6`, tied with
+/// Ice, but Forest's floor is lower, so its range is wider and lower-
+/// centered — "wood floats" is the terrain this threshold is actually
+/// calibrated against). `0.4` sits exactly at Forest's own range
+/// midpoint, reachable only in its upper half — the identical
+/// "threshold sits in the upper half of the one terrain whose range
+/// ever reaches it" shape `MINIMUM_HUNTING_SHARPNESS`'s own doc
+/// comment documents for Highland/sharpness. Every other terrain's
+/// buoyancy range tops out below `0.4` (Wetland's `0.4` ceiling is the
+/// next-highest, and only ever reaches the threshold at its absolute
+/// top) and can **never** reliably clear it, by construction of its
+/// sampled range.
+pub const MINIMUM_SAILING_BUOYANCY: f32 = 0.4;
+
+/// See [`MINIMUM_SAILING_BUOYANCY`]'s doc comment — this floor is the
+/// secondary, mostly-non-discriminating half of
+/// [`qualifies_for_sailing`]'s precondition, mirroring
+/// [`MINIMUM_HUNTING_HARDNESS`]'s role exactly: Forest's own `volume`
+/// range (`0.3..1.2`) always clears this floor (its minimum sits
+/// exactly at the threshold), so — just as
+/// `MINIMUM_HUNTING_HARDNESS` never excludes Highland, the one terrain
+/// whose sharpness can ever pass the primary gate — this floor never
+/// excludes Forest, the one terrain whose buoyancy can ever pass
+/// [`MINIMUM_SAILING_BUOYANCY`]. It exists only to rule out something
+/// too small to plausibly carry a person (a twig, not a raft), not to
+/// add a second real constraint on top of buoyancy for the terrain
+/// that actually matters here.
+pub const MINIMUM_SAILING_VOLUME: f32 = 0.3;
+
+/// Whether a held object's physical properties qualify it as a real
+/// boat for a maritime crossing (SPEC-world-topology-and-seafaring.md
+/// Decision 3) — mirrors [`qualifies_for_hunting`] exactly in shape: a
+/// primary threshold ([`MINIMUM_SAILING_BUOYANCY`]) plus a secondary,
+/// mostly non-discriminating floor ([`MINIMUM_SAILING_VOLUME`]). See
+/// those constants' own doc comments for the exact calibration.
+///
+/// **One real, honest asymmetry with `qualifies_for_hunting`, worth
+/// stating plainly rather than silently glossing over:**
+/// `materials::interactions::combine` takes the *maximum* of its two
+/// inputs' sharpness/hardness (an extensive-feeling, "better edge
+/// wins" combination), which is exactly why two individually-
+/// disqualifying hunting materials can combine into one that
+/// qualifies. `buoyancy` is different — a real, physically-honest
+/// *intensive* property (see `combine`'s own doc comment), so a
+/// combined object's buoyancy is the volume-weighted **average** of
+/// its inputs, never higher than the better of the two. A combined
+/// boat therefore cannot rescue buoyancy the way combining rescues
+/// sharpness; what combining reliably does instead is grow `volume`
+/// (strictly additive — lashing a second piece of wood to the first
+/// always adds real volume) while *preserving* a buoyancy that was
+/// already decent in at least one of the two pieces. This is still a
+/// real, mechanical reason to combine — a single piece of driftwood
+/// buoyant enough to float but too small to carry a person becomes,
+/// once paired with a second buoyant piece, both big enough and still
+/// buoyant enough — just not an identical trick to hunting's "two
+/// zeros make a one."
+pub fn qualifies_for_sailing(props: &materials::MaterialProperties) -> bool {
+    props.buoyancy >= MINIMUM_SAILING_BUOYANCY && props.volume >= MINIMUM_SAILING_VOLUME
+}
+
 /// SPEC-thermal-and-shelter.md Task T2.3's Plan-phase ignition-trigger
 /// design decision. The spec's Open Question offered two shapes: (a)
 /// grasping Wood populates a new per-individual "carried fuel"
@@ -504,6 +576,60 @@ pub fn apply_tool_wear(
             durability,
             ..held
         })
+    }
+}
+
+/// Real `energy` cost of one real-distance-unit of a maritime
+/// crossing (SPEC-world-topology-and-seafaring.md Decision 2),
+/// before any boat discount — see [`SAILING_COST_REDUCTION_FACTOR`]
+/// for the held-boat case. **Placeholder, uncalibrated**, same
+/// documented status as every other constant in this file
+/// (`MINIMUM_HUNTING_SHARPNESS`, `TOOL_WEAR_PER_USE`), but deliberately
+/// chosen against one real, load-bearing constraint rather than
+/// picked in a vacuum: `BiologicalState::energy_capacity` never
+/// exceeds `1.0`, so at `0.05`/distance-unit, any crossing with
+/// `distance >= 20.0` costs `>= 1.0` — strictly unaffordable to *any*
+/// swimmer regardless of how full their real energy currently is, not
+/// merely unlikely. `WorldTopology::diagram_reference`'s own two test
+/// distances (`5.0` short, `40.0` long) were chosen specifically to
+/// land on opposite sides of this real line: `5.0` costs `0.25`
+/// (trivially affordable), `40.0` costs `2.0` (impossible unassisted,
+/// twice over) — Decision 2's "short distances are swimmable, long
+/// ones aren't because of real energy limits, not an arbitrary
+/// threshold" is a direct, checkable consequence of this one number,
+/// not an independent assertion.
+pub const WATER_CROSSING_ENERGY_COST_PER_DISTANCE_UNIT: f32 = 0.05;
+
+/// How much of [`WATER_CROSSING_ENERGY_COST_PER_DISTANCE_UNIT`]'s real
+/// cost a qualifying boat (Decision 3, [`qualifies_for_sailing`]) still
+/// has to pay — Decision 3 is explicit that a boat "reduces the cost,
+/// it doesn't bypass the check," so this is deliberately not `0.0`.
+/// **Placeholder, uncalibrated**, chosen only so that
+/// `WorldTopology::diagram_reference`'s `40.0`-distance long crossing
+/// (impossible unassisted at full `energy_capacity`, see
+/// [`WATER_CROSSING_ENERGY_COST_PER_DISTANCE_UNIT`]'s own doc comment)
+/// becomes comfortably affordable with a boat (`2.0 * 0.3 == 0.6`,
+/// well under any real individual's `1.0` ceiling) — "substantially
+/// reduces," not merely nudges, matching Decision 3's own framing of
+/// why a population would ever bother building one.
+pub const SAILING_COST_REDUCTION_FACTOR: f32 = 0.3;
+
+/// Real energy cost of crossing a maritime route of `distance` real
+/// units, reduced per [`SAILING_COST_REDUCTION_FACTOR`] if
+/// `held_object` passes [`qualifies_for_sailing`]. No boolean "can't
+/// cross" gate lives here (Decision 2) — this function only ever
+/// returns a real cost; whatever calls it decides whether the
+/// individual can actually afford that cost out of its own real
+/// `energy`.
+pub fn maritime_crossing_cost(
+    distance: f32,
+    held_object: Option<&materials::MaterialProperties>,
+) -> f32 {
+    let base = distance * WATER_CROSSING_ENERGY_COST_PER_DISTANCE_UNIT;
+    if held_object.is_some_and(qualifies_for_sailing) {
+        base * SAILING_COST_REDUCTION_FACTOR
+    } else {
+        base
     }
 }
 
@@ -3045,20 +3171,28 @@ fn region_runtime_mut(
 
 /// Resolves a `Move` action against the individual's current region:
 /// moves within the region if legal there, or — if blocked only by
-/// the region's edge — attempts a boundary crossing into the
-/// neighbouring region in `direction`. Any other reason the in-region
-/// move is illegal (not just "out of bounds"), a missing neighbour in
-/// `layout`, a neighbour the caller doesn't hold an entry for, or a
-/// boundary crossing that fails its own legality check all simply
-/// leave the individual where it was — this mirrors the no-op
-/// fallback the inlined version had before extraction. Returns
-/// whether a cross-region migration happened.
+/// the region's edge — attempts a crossing into whatever lies across
+/// the edge in `direction`: a land crossing (via
+/// `attempt_boundary_crossing`, completely unchanged — Decision 4) if
+/// `topology` has a land edge there, or a real maritime crossing (see
+/// [`attempt_maritime_crossing`]) if it has a water edge there
+/// instead. Any other reason the in-region move is illegal (not just
+/// "out of bounds"), a true edge of the world in `direction` (neither
+/// a land nor a water edge), a land or water neighbour the caller
+/// doesn't hold a terrain entry for, or a land boundary crossing that
+/// fails its own legality check all simply leave the individual where
+/// it was — this mirrors the no-op fallback the inlined version had before
+/// extraction. Returns whether a cross-region migration actually
+/// happened (true for both a completed land crossing and a maritime
+/// crossing the individual could afford; false if it couldn't, even
+/// though that may still have killed the individual — see
+/// [`attempt_maritime_crossing`]'s own doc comment).
 fn resolve_movement(
     individual: &mut SimIndividual,
     direction: Direction,
     action: ActionIntent,
     regions: &HashMap<RegionId, RegionRuntime>,
-    layout: &RegionGridLayout,
+    topology: &WorldTopology,
     boundary_config: &BoundaryConfig,
 ) -> bool {
     let source_region = individual.region;
@@ -3072,29 +3206,119 @@ fn resolve_movement(
             false
         }
         Err(ActionError::OutOfBounds) => {
-            let Some(destination_region) = layout.neighbor(source_region, direction) else {
-                return false;
-            };
-            let Some(destination) = regions.get(&destination_region) else {
-                return false;
-            };
-            match attempt_boundary_crossing(
-                layout,
-                boundary_config,
-                source_region,
-                individual.position,
-                direction,
-                &destination.map,
-            ) {
-                Ok((new_region, new_position)) => {
-                    individual.region = new_region;
-                    individual.position = new_position;
-                    true
+            if let Some(destination_region) = topology.neighbor(source_region, direction) {
+                let Some(destination) = regions.get(&destination_region) else {
+                    return false;
+                };
+                match attempt_boundary_crossing(
+                    topology,
+                    boundary_config,
+                    source_region,
+                    individual.position,
+                    direction,
+                    &destination.map,
+                ) {
+                    Ok((new_region, new_position)) => {
+                        individual.region = new_region;
+                        individual.position = new_position;
+                        true
+                    }
+                    Err(_) => false,
                 }
-                Err(_) => false,
+            } else if let Some((destination_region, route)) =
+                topology.water_neighbor(source_region, direction)
+            {
+                // Same invariant land crossings already enforce (see
+                // this function's own doc comment): a destination the
+                // caller holds no terrain/foraging/fire state for can
+                // never actually be migrated into, regardless of
+                // whether the individual could afford the real energy
+                // cost — the rest of this tick (`apply_tick_discovery`/
+                // `apply_tick_biology`) unconditionally looks up
+                // `individual.region` in `regions` afterward.
+                if !regions.contains_key(&destination_region) {
+                    return false;
+                }
+                attempt_maritime_crossing(individual, direction, destination_region, route)
+            } else {
+                false
             }
         }
         Err(_) => false,
+    }
+}
+
+/// Where a maritime crossing lands, mirroring
+/// `attempt_boundary_crossing`'s own edge-wrap rule exactly — but with
+/// no destination-terrain legality check, since Decision 2 is explicit
+/// that a water crossing is never illegal, only (potentially)
+/// unaffordable; there is no `BoundaryConfig`-style impassable-terrain
+/// concept for water edges to consult in the first place.
+fn maritime_landing_position(position: LocalPosition, direction: Direction) -> LocalPosition {
+    match direction {
+        Direction::West => LocalPosition {
+            x: REGION_SIZE - 1,
+            y: position.y,
+        },
+        Direction::East => LocalPosition {
+            x: 0,
+            y: position.y,
+        },
+        Direction::North => LocalPosition {
+            x: position.x,
+            y: REGION_SIZE - 1,
+        },
+        Direction::South => LocalPosition {
+            x: position.x,
+            y: 0,
+        },
+    }
+}
+
+/// Resolves a real maritime crossing attempt (Decision 2/3): pays
+/// [`maritime_crossing_cost`]'s real cost out of `individual`'s own
+/// current `energy` if it can afford it, lands at
+/// [`maritime_landing_position`], and wears a held qualifying boat down
+/// by the same real [`TOOL_WEAR_PER_USE`] every other tool-qualified
+/// action in this file already applies — the exact reuse
+/// `TOOL_WEAR_PER_USE`'s own doc comment names as this spec's
+/// not-yet-built hook.
+///
+/// An individual that cannot afford the real cost pays with its life
+/// instead (Decision 2's chosen consequence): `energy_capacity`
+/// collapses straight to `0.0`, the same existing starvation-is-fatal
+/// pathway `BiologicalState::adjust_energy_capacity` already enforces
+/// for sustained hunger — a real, attributable "drowning," not a
+/// silent block. This is deliberately not a partial/graded injury: an
+/// individual that attempts a crossing it fundamentally cannot afford
+/// (Success Criterion 3's long crossing, for any swimmer, by
+/// construction of [`WATER_CROSSING_ENERGY_COST_PER_DISTANCE_UNIT`]'s
+/// own magnitude) never reaches the far shore at all, so there is no
+/// "mostly made it" state to model honestly — either the individual's
+/// own real energy covers the real cost, or it doesn't survive trying.
+/// The individual's `region` is left unchanged in this case (it never
+/// made it across), matching how `attempt_boundary_crossing`'s own
+/// failure cases never move the individual either.
+fn attempt_maritime_crossing(
+    individual: &mut SimIndividual,
+    direction: Direction,
+    destination_region: RegionId,
+    route: WaterRoute,
+) -> bool {
+    let held_object = individual.held_object;
+    let cost = maritime_crossing_cost(route.distance, held_object.as_ref());
+    if individual.biology.energy() >= cost {
+        let _ = individual.biology.adjust_energy(-cost);
+        if held_object.is_some_and(|props| qualifies_for_sailing(&props)) {
+            individual.wear_held_object(TOOL_WEAR_PER_USE);
+        }
+        individual.region = destination_region;
+        individual.position = maritime_landing_position(individual.position, direction);
+        true
+    } else {
+        let capacity = individual.biology.energy_capacity();
+        let _ = individual.biology.adjust_energy_capacity(-capacity);
+        false
     }
 }
 
@@ -3213,7 +3437,7 @@ fn apply_lifetime_brain_conversion(individual: &mut SimIndividual) -> bool {
 pub fn advance_individual_one_tick(
     individual: &mut SimIndividual,
     regions: &mut HashMap<RegionId, RegionRuntime>,
-    layout: &RegionGridLayout,
+    topology: &WorldTopology,
     boundary_config: &BoundaryConfig,
     metabolic_config: &MetabolicConfig,
     tick: u64,
@@ -3285,7 +3509,7 @@ pub fn advance_individual_one_tick(
             direction,
             action,
             regions,
-            layout,
+            topology,
             boundary_config,
         )
     } else {
@@ -4073,7 +4297,7 @@ mod tests {
             advance_individual_one_tick(
                 &mut individual,
                 &mut regions,
-                &RegionGridLayout::default(),
+                &WorldTopology::flat_six_region_grid(),
                 &BoundaryConfig::default(),
                 &MetabolicConfig::default(),
                 tick,
@@ -4522,6 +4746,89 @@ mod tests {
         );
     }
 
+    /// `qualifies_for_sailing` itself, directly: the documented
+    /// threshold's exact shape — buoyancy is the real gate, the volume
+    /// floor is secondary and only rules out something too small to
+    /// carry a person.
+    #[test]
+    fn qualifies_for_sailing_requires_both_buoyancy_and_volume_floors() {
+        let good_boat = materials::MaterialProperties::new(1.0, 1.0, 0.2, 0.0, 0.55, 0.5)
+            .expect("fixed sample values are always valid");
+        assert!(qualifies_for_sailing(&good_boat));
+
+        let buoyant_but_tiny = materials::MaterialProperties::new(1.0, 0.1, 0.2, 0.0, 0.55, 0.5)
+            .expect("fixed sample values are always valid");
+        assert!(
+            !qualifies_for_sailing(&buoyant_but_tiny),
+            "high buoyancy alone on something too small must not qualify"
+        );
+
+        let large_but_not_buoyant = materials::MaterialProperties::new(1.0, 1.0, 0.2, 0.0, 0.1, 0.5)
+            .expect("fixed sample values are always valid");
+        assert!(
+            !qualifies_for_sailing(&large_but_not_buoyant),
+            "a large object with too little buoyancy must not qualify either"
+        );
+    }
+
+    /// Success Criterion 5: a single raw Forest-sourced object only
+    /// marginally/inconsistently qualifies. Forest's real buoyancy
+    /// range is `0.2..0.6` (confirmed directly against
+    /// `ecology::raw_materials::material_range_for`'s own Forest match
+    /// arm, not assumed) — it straddles `MINIMUM_SAILING_BUOYANCY`
+    /// (`0.4`), so whether any single real sample from that range
+    /// qualifies depends purely on where in the range it happened to
+    /// land, exactly the "marginal/inconsistent" framing the spec asks
+    /// for.
+    #[test]
+    fn a_single_raw_forest_buoyancy_sample_is_marginal_and_inconsistent() {
+        let below_threshold = materials::MaterialProperties::new(1.0, 0.5, 0.2, 0.0, 0.3, 0.5)
+            .expect("fixed sample values are always valid");
+        let above_threshold = materials::MaterialProperties::new(1.0, 0.5, 0.2, 0.0, 0.55, 0.5)
+            .expect("fixed sample values are always valid");
+        assert!(
+            !qualifies_for_sailing(&below_threshold),
+            "0.3 buoyancy, comfortably inside Forest's real 0.2..0.6 range, must not qualify alone"
+        );
+        assert!(
+            qualifies_for_sailing(&above_threshold),
+            "0.55 buoyancy, equally inside Forest's real range, must qualify alone — the same \
+             terrain produces both outcomes depending on the real sample"
+        );
+    }
+
+    /// Success Criterion 5's other half: a real `combine`d object
+    /// reliably qualifies. Unlike `qualifies_for_hunting`'s combine
+    /// (max of sharpness/hardness, so two individually-disqualifying
+    /// inputs can both be rescued), buoyancy is volume-weighted
+    /// (see `qualifies_for_sailing`'s own doc comment for the honest
+    /// asymmetry) — so this demonstrates the real mechanism that
+    /// *does* apply: a marginal piece too buoyancy-poor to qualify
+    /// alone, lashed to an already-qualifying piece, reliably produces
+    /// a combined boat that still clears the bar, weighted toward the
+    /// better piece.
+    #[test]
+    fn combining_a_marginal_forest_piece_with_a_qualifying_one_reliably_produces_a_qualifying_boat() {
+        let marginal = materials::MaterialProperties::new(1.0, 0.3, 0.2, 0.0, 0.3, 0.5)
+            .expect("fixed sample values are always valid");
+        let good = materials::MaterialProperties::new(1.0, 0.9, 0.2, 0.0, 0.55, 0.5)
+            .expect("fixed sample values are always valid");
+        assert!(
+            !qualifies_for_sailing(&marginal),
+            "too buoyancy-marginal to qualify alone"
+        );
+        assert!(qualifies_for_sailing(&good), "already qualifies alone");
+
+        let combined = materials::interactions::combine(marginal, good);
+        assert!(
+            qualifies_for_sailing(&combined),
+            "lashing a marginal piece of wood to an already-buoyant one must still reliably \
+             produce a qualifying boat: combined buoyancy {}, volume {}",
+            combined.buoyancy,
+            combined.volume
+        );
+    }
+
     #[test]
     fn generate_population_produces_the_requested_count_with_zero_acquired_knowledge() {
         let region_id = RegionId::new(0);
@@ -4595,7 +4902,7 @@ mod tests {
             let outcome = advance_individual_one_tick(
                 &mut individual,
                 &mut regions,
-                &RegionGridLayout::default(),
+                &WorldTopology::flat_six_region_grid(),
                 &BoundaryConfig::default(),
                 &MetabolicConfig::default(),
                 tick,
@@ -4606,6 +4913,136 @@ mod tests {
             );
             assert_eq!(individual.region, region_id);
         }
+    }
+
+    /// Success Criterion 2: a real individual at a real coastal edge,
+    /// attempting a short water crossing with no held object, succeeds
+    /// and survives — proven through a real `advance_individual_one_tick`
+    /// call, not asserted from the cost formula alone.
+    #[test]
+    fn a_real_individual_survives_a_short_real_water_crossing_with_no_held_object() {
+        let region_id = RegionId::new(2); // founding continent's coastal region, C
+        let destination = RegionId::new(3); // second island, D
+        let topology = WorldTopology::diagram_reference();
+        let mut regions = discovery_test_regions(region_id, 11);
+        regions.insert(destination, RegionRuntime::generate(11, destination));
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Move(Direction::East),
+            None,
+            LocalPosition {
+                x: REGION_SIZE - 1,
+                y: 5,
+            },
+        );
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &topology,
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert!(outcome.alive, "a short real swim must be survivable");
+        assert_eq!(
+            individual.region, destination,
+            "a successful crossing must actually move the individual to the far shore"
+        );
+        assert!(
+            individual.biology.energy() < 1.0,
+            "a real swim must cost real energy, not be free"
+        );
+        assert!(
+            individual.biology.energy() > 0.0,
+            "a short crossing must not drain all of a founder's real energy"
+        );
+    }
+
+    /// Success Criterion 3: the same individual attempting a real
+    /// *long* water crossing with no held object measurably fails to
+    /// survive it — a real, attributable consequence (Decision 2's
+    /// chosen `energy_capacity` collapse), not a silent block.
+    #[test]
+    fn a_real_individual_does_not_survive_a_long_real_water_crossing_with_no_held_object() {
+        let region_id = RegionId::new(0); // founding continent, A
+        let destination = RegionId::new(5); // remote island, F
+        let topology = WorldTopology::diagram_reference();
+        let mut regions = discovery_test_regions(region_id, 13);
+        regions.insert(destination, RegionRuntime::generate(13, destination));
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Move(Direction::North),
+            None,
+            LocalPosition { x: 5, y: 0 },
+        );
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &topology,
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert!(
+            !outcome.alive,
+            "a swimmer attempting a crossing it cannot afford must really die, not be silently \
+             blocked"
+        );
+        assert_eq!(
+            individual.biology.energy_capacity(),
+            0.0,
+            "the honest consequence is a real energy_capacity collapse, the same starvation \
+             pathway sustained hunger already uses"
+        );
+        assert_eq!(
+            individual.region, region_id,
+            "an individual that drowns never actually reaches the far shore"
+        );
+    }
+
+    /// Success Criterion 4: a real individual holding a real object
+    /// that passes `qualifies_for_sailing` attempts the exact same long
+    /// crossing that killed the swimmer in Criterion 3, and survives —
+    /// proven end-to-end through a real tick, not asserted from the
+    /// cost formula alone.
+    #[test]
+    fn a_real_individual_holding_a_qualifying_boat_survives_the_same_long_crossing_that_killed_the_swimmer(
+    ) {
+        let region_id = RegionId::new(0); // founding continent, A
+        let destination = RegionId::new(5); // remote island, F
+        let topology = WorldTopology::diagram_reference();
+        let mut regions = discovery_test_regions(region_id, 13);
+        regions.insert(destination, RegionRuntime::generate(13, destination));
+        let boat = materials::MaterialProperties::new(2.0, 1.0, 0.2, 0.0, 0.5, 1.0)
+            .expect("fixed sample values are always valid");
+        assert!(qualifies_for_sailing(&boat), "fixture must actually qualify");
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Move(Direction::North),
+            Some(boat),
+            LocalPosition { x: 5, y: 0 },
+        );
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &topology,
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert!(
+            outcome.alive,
+            "the exact same long crossing that killed a bare-handed swimmer must be survivable \
+             with a real qualifying boat"
+        );
+        assert_eq!(individual.region, destination);
+        assert!(individual.biology.energy() > 0.0);
     }
 
     fn held_object_test_individual(alive: bool) -> SimIndividual {
@@ -5214,7 +5651,7 @@ mod tests {
         advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5252,7 +5689,7 @@ mod tests {
         advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5277,7 +5714,7 @@ mod tests {
         advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5328,7 +5765,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5374,7 +5811,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5435,7 +5872,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5515,7 +5952,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5565,7 +6002,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5628,7 +6065,7 @@ mod tests {
             let outcome = advance_individual_one_tick(
                 &mut individual,
                 &mut regions,
-                &RegionGridLayout::default(),
+                &WorldTopology::flat_six_region_grid(),
                 &BoundaryConfig::default(),
                 &MetabolicConfig::default(),
                 0,
@@ -5658,7 +6095,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5822,7 +6259,7 @@ mod tests {
         let outcome_with_fire = advance_individual_one_tick(
             &mut individual_with_fire,
             &mut regions_with_fire,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5845,7 +6282,7 @@ mod tests {
         let outcome_without_fire = advance_individual_one_tick(
             &mut individual_without_fire,
             &mut regions_without_fire,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5894,7 +6331,7 @@ mod tests {
         advance_individual_one_tick(
             &mut baseline_individual,
             &mut baseline_regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -5917,7 +6354,7 @@ mod tests {
             let outcome = advance_individual_one_tick(
                 &mut individual,
                 &mut regions,
-                &RegionGridLayout::default(),
+                &WorldTopology::flat_six_region_grid(),
                 &BoundaryConfig::default(),
                 &MetabolicConfig::default(),
                 tick,
@@ -5995,7 +6432,7 @@ mod tests {
             let outcome = advance_individual_one_tick(
                 &mut individual,
                 &mut regions,
-                &RegionGridLayout::default(),
+                &WorldTopology::flat_six_region_grid(),
                 &BoundaryConfig::default(),
                 &MetabolicConfig::default(),
                 tick,
@@ -6141,7 +6578,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -6200,7 +6637,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -6251,7 +6688,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -6289,7 +6726,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -6329,7 +6766,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -6375,7 +6812,7 @@ mod tests {
         let outcome = advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -6413,7 +6850,7 @@ mod tests {
         advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -6442,7 +6879,7 @@ mod tests {
         advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -6486,7 +6923,7 @@ mod tests {
         advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             0,
@@ -6506,7 +6943,7 @@ mod tests {
         advance_individual_one_tick(
             &mut individual,
             &mut regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             1,
@@ -6570,7 +7007,7 @@ mod tests {
             advance_individual_one_tick(
                 &mut individual,
                 &mut regions,
-                &RegionGridLayout::default(),
+                &WorldTopology::flat_six_region_grid(),
                 &BoundaryConfig::default(),
                 &MetabolicConfig::default(),
                 tick,
@@ -6637,7 +7074,7 @@ mod tests {
         advance_individual_one_tick(
             individual,
             regions,
-            &RegionGridLayout::default(),
+            &WorldTopology::flat_six_region_grid(),
             &BoundaryConfig::default(),
             &MetabolicConfig::default(),
             tick,
@@ -8024,7 +8461,7 @@ mod tests {
             let outcome = advance_individual_one_tick(
                 &mut individual,
                 &mut regions,
-                &RegionGridLayout::default(),
+                &WorldTopology::flat_six_region_grid(),
                 &BoundaryConfig::default(),
                 &MetabolicConfig::default(),
                 tick,
@@ -8102,7 +8539,7 @@ mod tests {
             let outcome = advance_individual_one_tick(
                 &mut individual,
                 &mut regions,
-                &RegionGridLayout::default(),
+                &WorldTopology::flat_six_region_grid(),
                 &BoundaryConfig::default(),
                 &MetabolicConfig::default(),
                 tick,
