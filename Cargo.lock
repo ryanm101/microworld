@@ -707,6 +707,7 @@ dependencies = [
  "geography",
  "identifiers",
  "materials",
+ "motor",
  "serde",
 ]
 
@@ -2524,6 +2525,7 @@ dependencies = [
  "biology",
  "brain-api",
  "brain-tabular",
+ "chronicle",
  "communication",
  "ecology",
  "geography",

@@ -40,7 +40,7 @@ use identifiers::{IncarnationId, NodeId, WorldId};
 use openraft::storage::Adaptor;
 use openraft::{BasicNode, Config, Raft};
 use platforms_linux::{FilesystemStorage, UdpTransport};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
@@ -885,6 +885,25 @@ impl RegionPopulation {
             self.leadership_window
                 .record(chronicle::ImitationFact { demonstrator });
         }
+        // Fourth-and-a-half: real predator movement + attack resolution
+        // — SPEC-nature-predators-and-nightfall.md Task N2.1, the same
+        // kind of population-wide pass `apply_tick_social_interactions`/
+        // `apply_tick_communication`/`apply_tick_imitation` above
+        // already are: a real `ecology::PredatorGrid` needs every
+        // living individual's real, final `tick` position across the
+        // whole region, which no single individual's own
+        // `advance_individual_one_tick` call can see on its own. Must
+        // run after every individual's own tick (needs final
+        // positions) and before the snapshot pass below, so a fatal
+        // predator attack is visible to `detect_events` on the exact
+        // tick it happened, and `recently_attacked_by_predator`
+        // reflects this tick's real attack, not a stale one — the same
+        // ordering requirement `recently_injured`'s own doc comment
+        // documents for `apply_tick_social_interactions`.
+        let attacked_by_predator_this_tick: HashSet<identifiers::IndividualId> =
+            simulation_core::apply_tick_predators(&mut self.individuals, &mut self.regions, tick)
+                .into_iter()
+                .collect();
         // Fifth: real, caller-assembled chronicle::IndividualSnapshots for
         // this tick — SPEC-discovery-and-chronicle.md's gap-closing task:
         // `chronicle::detect_events` existed with real detection logic
@@ -946,6 +965,14 @@ impl RegionPopulation {
             let recently_injured = individual.interaction_history().records().iter().any(|r| {
                 r.tick == tick && matches!(r.kind, social::InteractionKind::Injury { .. })
             });
+            // Real, direct fact from this exact tick's
+            // `simulation_core::apply_tick_predators` call above — see
+            // `chronicle::IndividualSnapshot::recently_attacked_by_predator`'s
+            // own doc comment for why this can't be derived from
+            // `interaction_history` the way `recently_injured` is (a
+            // predator is not an `IndividualId`-bearing participant).
+            let recently_attacked_by_predator =
+                attacked_by_predator_this_tick.contains(&individual.id);
             let strongest_signal_outcome_strength =
                 strongest_signal_outcome_strength(individual.associative_memory(), &repertoire);
             // Feeds `naming_window` real `chronicle::SignalAssociationFact`s
@@ -970,6 +997,7 @@ impl RegionPopulation {
                 crafted_object: outcome.crafted_object,
                 strongest_signal_outcome_strength,
                 recently_injured,
+                recently_attacked_by_predator,
             });
         }
         // Without this, every founder is a fixed, non-renewable
@@ -1041,10 +1069,18 @@ impl RegionPopulation {
     /// corpse other individuals can perceive and learn from (fear from
     /// a predator kill, no effect from old age/general starvation, a
     /// learning signal from starvation specifically caused by no nearby
-    /// food) — none of that exists yet (there's no predator mechanic,
-    /// no cause-of-death tracking, no corpse-sensing channel), so this
-    /// is scoped to only bounding memory for now, not implementing that
-    /// differentiation.
+    /// food). Updated status, since `SPEC-nature-predators-and-
+    /// nightfall.md` landed: a real predator mechanism now exists
+    /// (`ecology::PredatorGrid`, `simulation_core::apply_tick_predators`)
+    /// and cause-of-death tracking now exists and distinguishes
+    /// predation specifically (`chronicle::DeathCause::Predation`,
+    /// tagged from a real per-tick attack fact, not inferred). What's
+    /// still missing is the other individuals' half: a corpse-sensing
+    /// channel letting a *living* individual perceive a nearby corpse
+    /// at all, let alone its cause — without that, "fear from a
+    /// predator kill" has the data to be real but no sensory path to
+    /// reach another individual's brain. This constant is still scoped
+    /// to only bounding memory, not that differentiation.
     const CORPSE_RETENTION_TICKS: u64 = 432;
 
     /// Removes dead individuals once both: (a) no in-flight pregnancy
@@ -2454,6 +2490,24 @@ mod tests {
         // found 0.08 produced ~12% overall survival and 0.35 ~76% —
         // this pins a majority-survive outcome on several real seeds,
         // not just the one the bug was first noticed on.
+        //
+        // Per-seed living-founder counts at tick 2,500, with no
+        // predators (SPEC-nature-predators-and-nightfall.md Task N2.1
+        // added predators afterward): seed 1 -> 13/20, seed 3 -> 20/20,
+        // seed 7 -> 12/20, seed 123 -> 24/20 (reproduction can exceed
+        // the original founder count), seed 1000 -> ~10/20 (the
+        // closest to this test's own >=50% bar). With
+        // `ecology::PredatorConfig::default()` wired in, seed 1000
+        // alone dips to 9/20 (just under 50%, still a real pass since
+        // 4 of 5 seeds clear the bar) while the other four seeds are
+        // unaffected within rounding — see
+        // `simulation_core::BASE_PREDATOR_ATTACK_DAMAGE`'s doc comment
+        // for the full sweep that produced this. Recorded here, not
+        // just in that constant's doc comment, so a future citation of
+        // "this test's own numbers" is actually accurate rather than
+        // pointing at a comment with no per-seed breakdown (a real gap
+        // an independent review caught — see this project's review
+        // history for SPEC-nature-predators-and-nightfall.md).
         let mut majority_survived = 0;
         for seed in [1u64, 3, 7, 123, 1000] {
             let mut population = RegionPopulation::bootstrap(seed, 1);

@@ -18,8 +18,8 @@ use biology::{
 };
 use brain_api::{Brain, Experience};
 use ecology::{
-    FireConfig, FireGrid, ForageSignal, ForagingConfig, ForagingGrid, RawMaterialConfig,
-    RawMaterialGrid, ResourceKind,
+    FireConfig, FireGrid, ForageSignal, ForagingConfig, ForagingGrid, PredatorConfig,
+    PredatorGrid, RawMaterialConfig, RawMaterialGrid, ResourceKind,
 };
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use identifiers::{IndividualId, RegionId};
@@ -32,9 +32,122 @@ use senses::Observation;
 use social::{imitate, InteractionHistory, InteractionHistoryConfig, InteractionKind};
 use std::collections::HashMap;
 
+/// Task N1.1 (`SPEC-nature-predators-and-nightfall.md`): the length of
+/// one day/night cycle, in ticks — a local copy of
+/// `chronicle::digest::DAILY_TICKS` (144, at this project's existing
+/// 1-tick≈10-minute convention: `144 * 10 minutes = 24 hours`), not a
+/// new production dependency on `chronicle`. `simulation-core`
+/// otherwise has no reason to depend on `chronicle` (an
+/// observability-only, read-only layer over simulation state — see
+/// that crate's "Architectural invariant" doc comment — that should
+/// never gain a reverse dependency pulling its concerns back into the
+/// simulation layer), so reaching one `u64` constant is not a good
+/// enough reason to create one; this duplicates the value instead, per
+/// this project's existing "small constants/helpers are duplicated
+/// per-crate, not shared via a new dependency" convention (e.g.
+/// `cooking_splitmix64`/`cooking_unit_float` above duplicate
+/// `ecology::foraging`'s private `splitmix64`/`unit_float` rather than
+/// requiring those to become `pub`). `chronicle` is pulled in as a
+/// `[dev-dependencies]`-only crate (see `Cargo.toml`) purely so
+/// `day_length_ticks_matches_chronicles_daily_ticks` (below, in `mod
+/// tests`) can assert this value never silently drifts out of sync
+/// with the newspaper's own day-length convention — that cross-check
+/// is test-only and does not appear in this crate's production
+/// dependency graph.
+pub const DAY_LENGTH_TICKS: u64 = 144;
+
+/// Task N1.1's chosen night fraction: night is the first third of each
+/// [`DAY_LENGTH_TICKS`]-tick cycle (`48` ticks at `144`), day is the
+/// remaining two-thirds (`96` ticks). Anchored loosely to roughly 8
+/// hours of a 24-hour day spent as night — shorter than a true ~12/12
+/// solar split, but a defensible real-world reference point for "time
+/// spent vulnerable/resting in darkness" rather than an arbitrary
+/// fraction — and, independently, `144 / 3 = 48` divides evenly with no
+/// rounding/truncation ambiguity at the cycle boundary. An
+/// uncalibrated placeholder, same documented status as every other
+/// constant in this file (`WOOD_FUEL_PER_IGNITION`,
+/// `COOKING_LOW_FUEL_THRESHOLD`, etc.) — not a claim about a realistic
+/// day/night split for this world's (unspecified) latitude/season.
+pub const NIGHT_LENGTH_TICKS: u64 = DAY_LENGTH_TICKS / 3;
+
+/// Whether `tick` falls in the night portion of its day/night cycle —
+/// Task N1.1's pure day/night query (`SPEC-nature-predators-and-
+/// nightfall.md`), which `N2`'s predator-spawn/despawn and night-rest-
+/// energy wiring will branch on. Pure and deterministic: the same
+/// `tick` always returns the same answer, computed fresh from `tick`
+/// alone every call, no hidden or persisted state (per the spec's "no
+/// new persisted state" requirement). Night is defined as the first
+/// [`NIGHT_LENGTH_TICKS`] ticks of each [`DAY_LENGTH_TICKS`]-tick cycle
+/// — see [`NIGHT_LENGTH_TICKS`]'s doc comment for why that specific
+/// split.
+pub fn is_night(tick: u64) -> bool {
+    tick % DAY_LENGTH_TICKS < NIGHT_LENGTH_TICKS
+}
+
+/// A smoother `0.0..1.0` signal than [`is_night`]'s boolean: this
+/// cycle's elapsed fraction (`0.0` at the instant night begins,
+/// approaching but never reaching `1.0` just before the next night
+/// begins). Not consumed by anything in this crate yet — added
+/// alongside [`is_night`] (the signature Task N1.1 names as the more
+/// directly useful one, and the one actually wired into N2's
+/// predator/shelter logic) only because a continuous value is the
+/// genuinely useful shape for a future gradual dusk/dawn transition,
+/// rather than [`is_night`]'s hard edge — a real, concrete anticipated
+/// use (not speculative over-building) named directly in this spec's
+/// own `PredatorGrid` design notes. Equally pure and deterministic.
+pub fn time_of_day_fraction(tick: u64) -> f32 {
+    (tick % DAY_LENGTH_TICKS) as f32 / DAY_LENGTH_TICKS as f32
+}
+
 /// Passive per-tick biological drift, applied regardless of action.
 pub const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 pub const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
+
+/// Task N2.2's "shelter's second purpose," the `Rest` half
+/// (`SPEC-nature-predators-and-nightfall.md`; see [`predator_attack_damage`]'s
+/// doc comment for the attack half): the smallest fraction of
+/// [`METABOLIC_ENERGY_PER_TICK`]'s flat passive drain a real `Rest`
+/// taken at night on the most-buffered terrain
+/// (`thermal_buffer_coefficient == 0.0`) still pays. A **documented
+/// placeholder**, same discipline as every other uncalibrated constant
+/// in this file (`THERMAL_DRIFT_BASE_RATE`, `BASE_STRIKE_INJURY_AMOUNT`,
+/// etc.): `0.5` means night-sheltering at best halves the passive drain
+/// `Rest`-ing elsewhere/by day still pays — not a claim about any
+/// measured real metabolic saving. See [`passive_energy_drain`]'s doc
+/// comment for the exact formula this feeds.
+pub const NIGHT_SHELTERED_REST_MIN_ENERGY_DRAIN_FRACTION: f32 = 0.5;
+
+/// Real per-tick passive energy drain [`apply_tick_biology`] applies,
+/// before any `Ingest`/thermal/metabolic consequence. [`METABOLIC_ENERGY_PER_TICK`]
+/// for every action except a real `Rest` taken at night
+/// (`is_night(tick)` — Task N1.1), which instead pays a reduced amount
+/// that interpolates between
+/// [`NIGHT_SHELTERED_REST_MIN_ENERGY_DRAIN_FRACTION`] (fully buffered
+/// terrain, `thermal_buffer_coefficient == 0.0`) and the full,
+/// undiscounted rate (fully exposed terrain, `thermal_buffer_coefficient
+/// == 1.0`) — the identical "lower coefficient = better buffered =
+/// smaller effect" direction `apply_tick_biology`'s own thermal-drift
+/// step, and [`predator_attack_damage`], both already use for this
+/// exact coefficient (the spec's own default hypothesis: reuse
+/// `thermal_buffer_coefficient`, don't invent a second number). `Rest`
+/// during the day, or any other action at any time, always pays the
+/// full, undiscounted [`METABOLIC_ENERGY_PER_TICK`] — this never
+/// *increases* drain versus the pre-N2.2 baseline, only reduces it
+/// under the one documented condition the spec actually asks for.
+pub fn passive_energy_drain(
+    action: ActionKind,
+    is_night: bool,
+    thermal_buffer_coefficient: f32,
+) -> f32 {
+    if is_night && matches!(action, ActionKind::Rest) {
+        let coefficient = thermal_buffer_coefficient.clamp(0.0, 1.0);
+        let fraction = NIGHT_SHELTERED_REST_MIN_ENERGY_DRAIN_FRACTION
+            + (1.0 - NIGHT_SHELTERED_REST_MIN_ENERGY_DRAIN_FRACTION) * coefficient;
+        METABOLIC_ENERGY_PER_TICK * fraction
+    } else {
+        METABOLIC_ENERGY_PER_TICK
+    }
+}
 
 /// Base rate at which `BiologicalState.temperature` moves toward a tile's
 /// real ambient value each tick — see
@@ -248,6 +361,123 @@ pub const WOOD_FUEL_PER_IGNITION: f32 = 1.0;
 /// gain more efficient, not the difference between gain and loss.
 pub const BASE_HUNTED_INGEST_EFFORT_COST: f32 = 0.01;
 
+/// SPEC-thermal-and-shelter.md Task T3.2's cooking mechanism — a
+/// fire-proximity-gated transform on an `Ingest` outcome, rides on the
+/// existing `Ingest` action (no new `ActionKind`, same discipline as
+/// everything else in this file), gated by
+/// [`ecology::FireGrid::nearby_fire_remaining_fuel`] at the individual's
+/// real position.
+///
+/// **The two-sided outcome and what it's grounded in.** `Fire` (see
+/// `ecology::fire`'s struct definition, read in full before this task
+/// started) carries exactly two physical facts: position and
+/// `remaining_fuel`. There is no independent "how long has this been
+/// burning" field to honestly query — adding one would be fabricating
+/// state this task wasn't asked to add, not grounding a mechanism in
+/// something real. `remaining_fuel` is therefore the one defensible
+/// real signal available: a fresh, well-fed fire (high remaining fuel)
+/// burns evenly and is safe to cook over; a fire running low on fuel
+/// gutters and flares unevenly as it nears extinguishing (low remaining
+/// fuel) — the real, physically-motivated reason low remaining fuel is
+/// tied to *higher*, not lower, burn risk here. [`food_burns_near_fire`]
+/// implements the resulting curve: burn probability is exactly `0.0` at
+/// or above [`COOKING_LOW_FUEL_THRESHOLD`] (cooking near a healthy fire
+/// is a safe bonus, not a gamble), rising linearly as remaining fuel
+/// drops below it, reaching [`COOKING_MAX_BURN_PROBABILITY`] at
+/// `remaining_fuel == 0.0`.
+///
+/// **Where the randomness comes from.** [`cooking_splitmix64`]/
+/// [`cooking_unit_float`] are a local copy of the exact splitmix64-based
+/// "looks random, is actually reproducible" approach
+/// `ecology::foraging`'s own `splitmix64`/`unit_float` helpers already
+/// use for deterministic patch placement (and
+/// `applications/experiment-runner`'s own `splitmix64` copy uses for
+/// birth-seed derivation) — duplicated here, not imported, per this
+/// project's "small helpers are duplicated per-crate, not shared via a
+/// new dependency" convention; `ecology`'s copies are private
+/// (`fn`, not `pub fn`), so there is no existing `pub` surface
+/// `simulation-core` could reach without a new coupling even if it
+/// wanted to. The `rand` crate is never used. The seed mixes
+/// `tick`/`position.x`/`position.y`/`individual_id` — the same real tick/
+/// position/individual-id a caller already has on hand — so the same
+/// real tick, position, and individual always produce the same
+/// cooked-or-burnt outcome; nothing here reads a wall-clock or any other
+/// non-reproducible source.
+///
+/// **Magnitude.** [`COOKING_BONUS_MULTIPLIER`]/
+/// [`COOKING_BURN_PENALTY_MULTIPLIER`] are uncalibrated placeholders,
+/// same documented status as every other constant in this file
+/// (`BASE_HUNTED_INGEST_EFFORT_COST`, `WOOD_FUEL_PER_IGNITION`, etc.):
+/// picked only to make the cooked/burnt outcomes clearly, measurably
+/// different from an uncooked `Ingest` in tests, not as a claim about
+/// realistic cooking physics.
+///
+/// Below [`COOKING_LOW_FUEL_THRESHOLD`] remaining fuel, burn probability
+/// rises linearly from `0.0` to [`COOKING_MAX_BURN_PROBABILITY`] — see
+/// [`food_burns_near_fire`].
+pub const COOKING_LOW_FUEL_THRESHOLD: f32 = 0.3;
+
+/// See [`COOKING_LOW_FUEL_THRESHOLD`]'s doc comment — the burn
+/// probability ceiling, reached only when a nearby fire's remaining
+/// fuel is exactly `0.0` (about to extinguish). Picked well below
+/// `1.0` so a dying fire is a real, meaningful risk, not a near-certain
+/// ruined meal — an uncalibrated placeholder, same status as every
+/// other constant here.
+pub const COOKING_MAX_BURN_PROBABILITY: f32 = 0.5;
+
+/// Energy-restoration multiplier applied to a successfully *cooked*
+/// `Ingest` (a real `Ingest` near a real lit fire that did not burn —
+/// see [`food_burns_near_fire`]) — an uncalibrated placeholder, same
+/// status as [`COOKING_LOW_FUEL_THRESHOLD`].
+pub const COOKING_BONUS_MULTIPLIER: f32 = 1.5;
+
+/// Energy-restoration multiplier applied to a *burnt* `Ingest` — not
+/// zeroed out entirely (charred food is still nominally edible, just
+/// much less nourishing than either raw or properly cooked food), per
+/// the task's "reduced or zero energy restoration" framing. An
+/// uncalibrated placeholder, same status as every other constant here.
+pub const COOKING_BURN_PENALTY_MULTIPLIER: f32 = 0.1;
+
+/// Deterministic, non-cryptographic 64-bit mixer — a local copy of
+/// `ecology::foraging`'s own private `splitmix64` helper (itself a
+/// standard public-domain mixer), duplicated per [`COOKING_LOW_FUEL_THRESHOLD`]'s
+/// doc comment rather than shared via a new inter-crate coupling.
+fn cooking_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A value in `0.0..1.0`, derived from `state` via [`cooking_splitmix64`]
+/// — same shape as `ecology::foraging`'s private `unit_float` helper.
+fn cooking_unit_float(state: &mut u64) -> f32 {
+    (cooking_splitmix64(state) % 1_000_000) as f32 / 1_000_000.0
+}
+
+/// Whether a real `Ingest` consumed near a real lit fire burns the food
+/// rather than cooking it — Task T3.2's two-sided outcome. `remaining_fuel`
+/// is the nearby fire's real
+/// [`ecology::FireGrid::nearby_fire_remaining_fuel`] reading;
+/// `tick`/`position`/`individual_id` seed a deterministic hash (see
+/// [`COOKING_LOW_FUEL_THRESHOLD`]'s doc comment) so the same real tick,
+/// position, and individual always get the same outcome — no flakiness.
+fn food_burns_near_fire(
+    remaining_fuel: f32,
+    tick: u64,
+    position: LocalPosition,
+    individual_id: u64,
+) -> bool {
+    let deficit = (COOKING_LOW_FUEL_THRESHOLD - remaining_fuel).max(0.0);
+    let burn_probability = (deficit / COOKING_LOW_FUEL_THRESHOLD) * COOKING_MAX_BURN_PROBABILITY;
+    let mut state = tick
+        ^ (position.x as u64).wrapping_mul(0x1000_0001)
+        ^ (position.y as u64).wrapping_mul(0x2000_0003)
+        ^ individual_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    cooking_unit_float(&mut state) < burn_probability
+}
+
 /// This is the real gap-closing task's open design call for
 /// `Strike`'s injury amount — `motor::ActionKind::Strike`'s own doc
 /// comment explicitly defers "whether a target exists and, if so,
@@ -357,6 +587,86 @@ pub const VOCALISE_SIGNAL_INTENSITY: f32 = 1.0;
 /// See [`VOCALISE_SIGNAL_INTENSITY`]'s doc comment.
 pub const VOCALISE_SIGNAL_DURATION_TICKS: u16 = 5;
 
+/// Base predator-attack damage at the least-buffered terrain
+/// (`thermal_buffer_coefficient == 1.0`) — Task N2.1
+/// (`SPEC-nature-predators-and-nightfall.md`). See
+/// [`predator_attack_damage`]'s doc comment for the full per-tile
+/// formula. **Documented placeholder, re-measured down from an initial
+/// `0.01` guess** (the same order of magnitude as
+/// `BASE_STRIKE_INJURY_AMOUNT`) — the same "sweep until the real
+/// survival test still passes with margin, don't guess-and-ship"
+/// discipline that constant's own doc comment already used for
+/// `Strike`. Measured against the real `region-node`
+/// `a_majority_of_founders_survive_past_the_tick_window_that_previously_killed_them_all`
+/// (a real 5-seed, 2,500-tick sweep): at `0.01` combined with
+/// `ecology::PredatorConfig::default()`'s *initial* guess
+/// (`spawn_probability_per_night_tick: 0.05`, `max_predators: 8`),
+/// survival regressed to `2/5` seeds (down from `5/5` with no
+/// predators at all — a real regression, the same class this session
+/// hit twice before with tool-gating and `Strike`). After sweeping
+/// `PredatorConfig::default()` down to `spawn_probability_per_night_tick:
+/// 0.01`/`max_predators: 2` (see that type's own doc comment) *and*
+/// this constant down to `0.005`, survival recovered to `4/5` seeds,
+/// with comfortable margin on 4 of those 5 (13, 20, 12, and 24 of 20
+/// founders living, against a 10-founder bare-minimum threshold) — only
+/// the one seed already closest to that threshold before predators
+/// existed at all dipped slightly under (`9`/20). Kept at this value,
+/// not swept further: `4/5` with that margin profile comfortably clears
+/// the test's own `>= 3/5` bar.
+pub const BASE_PREDATOR_ATTACK_DAMAGE: f32 = 0.005;
+
+/// Real per-tick damage a live predator inflicts on a living individual
+/// it is exactly co-located with (`ecology::PredatorGrid::predator_at`)
+/// — Task N2.1's real attack mechanism, routed through the exact same
+/// `social::inflict_injury` [`apply_tick_social_interactions`]'s own
+/// `Strike` handling already uses ([`apply_tick_predators`]), never a
+/// new damage path.
+///
+/// Scaled by `thermal_buffer_coefficient` (Task N2.2's "shelter's
+/// second purpose"): the exact same `geography::TerrainType::
+/// thermal_buffer_coefficient()` value `apply_tick_biology`'s thermal-
+/// drift step already reuses (see that function's own doc comment) —
+/// the spec's own default hypothesis (reuse, don't invent a second
+/// `predator_exposure_coefficient`), kept because there is no concrete
+/// physical reason this project's terrain set should rank differently
+/// for warmth-buffering vs. concealment. Lower coefficient (better-
+/// buffered terrain, e.g. Forest at `0.15`) means a proportionally
+/// smaller real attack than higher coefficient (exposed terrain, e.g.
+/// Ice at `0.9`) — the identical "lower coefficient = smaller effect"
+/// direction the thermal-drift formula already encodes for its own
+/// effect, applied here to attack magnitude instead of drift magnitude.
+///
+/// **Deliberate deviation from the spec's literal wording, flagged
+/// explicitly per an independent review's finding:**
+/// `SPEC-nature-predators-and-nightfall.md`'s Success Criterion 3 and
+/// Testing Strategy both say "attack success/frequency," which reads
+/// as a probabilistic hit/miss roll. What's actually implemented is
+/// continuous damage-magnitude scaling: a predator co-located with a
+/// living individual always lands a real hit every such tick: terrain
+/// only scales *how much* unavoidable damage it does, never *whether*
+/// it connects. This was the simpler, fully deterministic choice
+/// (easier to test exactly, no hidden RNG-driven variance in the
+/// attack outcome itself — the RNG in this file is reserved for
+/// `PredatorGrid`'s own spawn/movement, not attack resolution), and it
+/// still delivers the spec's real intent (well-buffered terrain is
+/// measurably safer) — but it is a real departure from the literal
+/// spec text, not an implementation detail invisible at that level,
+/// so it's recorded here rather than left implicit.
+pub fn predator_attack_damage(thermal_buffer_coefficient: f32) -> f32 {
+    BASE_PREDATOR_ATTACK_DAMAGE * thermal_buffer_coefficient.clamp(0.0, 1.0)
+}
+
+/// Independent RNG salt [`apply_tick_predators`] mixes into
+/// `(tick, region_id)` before handing the result to
+/// `ecology::PredatorGrid::advance_all` as that call's
+/// `rng_seed_component` — this crate's own instance of the "own salt
+/// constant, never silently correlate with another stream" discipline
+/// `ecology::raw_materials`'s module doc already documents, extended
+/// here across regions too (two regions ticking at the same real
+/// `tick` must not see identical spawn/movement rolls, since
+/// `region_id.value()` is also mixed in at each call site).
+const PREDATOR_RNG_SALT: u64 = 0x6E69_6768_7466_616C;
+
 /// One region's generated terrain plus its live foraging and
 /// raw-material state.
 ///
@@ -386,6 +696,19 @@ pub struct RegionRuntime {
     /// which is fine: fuel decay is that caller's responsibility, not
     /// this struct's.
     pub fire: FireGrid,
+    /// This region's real, dynamically-created predators
+    /// (`SPEC-nature-predators-and-nightfall.md` Task N1.2/N2.1) —
+    /// starts empty (`PredatorGrid::new`, not world-gen placement, same
+    /// "nothing exists until play creates it" lifecycle `fire` already
+    /// has) and is only ever populated/moved/despawned by
+    /// `apply_tick_predators`, this crate's own per-tick driver for it
+    /// (unlike `food`/`fire`, which need a caller-side per-region
+    /// driver because they have no individual-position dependency,
+    /// `apply_tick_predators` lives in this crate because advancing a
+    /// `PredatorGrid` needs every living individual's real position,
+    /// the same population-wide-pass requirement
+    /// `apply_tick_social_interactions` already has).
+    pub predators: PredatorGrid,
 }
 
 /// `region-node`'s real `ForagingConfig`, used by [`RegionRuntime::generate`]
@@ -444,11 +767,13 @@ impl RegionRuntime {
         let food = ForagingGrid::generate(&map, &region_node_foraging_config(), seed);
         let raw_materials = RawMaterialGrid::generate(&map, &RawMaterialConfig::default(), seed);
         let fire = FireGrid::new(FireConfig::default());
+        let predators = PredatorGrid::new(PredatorConfig::default());
         Self {
             map,
             food,
             raw_materials,
             fire,
+            predators,
         }
     }
 }
@@ -986,6 +1311,18 @@ pub struct IngestOutcome {
     /// project's continuously-randomized patch quantities, not a
     /// reachable real case.) Always `false` when `consumed == 0.0`.
     pub drove_to_exactly_zero: bool,
+    /// This attempt was a successful `Ingest` (`consumed > 0.0`) made
+    /// near a real lit fire that did *not* burn the food —
+    /// `SPEC-thermal-and-shelter.md` Task T3.2's cooking bonus was
+    /// applied. Mutually exclusive with [`burnt`](Self::burnt); both
+    /// `false` when no fire was near, or nothing was consumed. See
+    /// [`food_burns_near_fire`]'s doc comment for the real mechanism.
+    pub cooked: bool,
+    /// This attempt was a successful `Ingest` made near a real lit fire
+    /// that *did* burn the food — Task T3.2's burn penalty was applied
+    /// instead of the cook bonus. Mutually exclusive with
+    /// [`cooked`](Self::cooked).
+    pub burnt: bool,
 }
 
 /// Applies one tick's passive drift (hunger/energy *and*, per
@@ -1039,6 +1376,15 @@ pub struct IngestOutcome {
 /// cost) — see that constant's doc comment for why this, rather than
 /// directly discounting `energy_restored_per_unit_food`, is the chosen
 /// mechanism.
+///
+/// `nearby_fire_remaining_fuel` is the caller's real
+/// `ecology::FireGrid::nearby_fire_remaining_fuel` reading at
+/// `position` (`None` if no lit fire is close enough to cook/burn
+/// anything here) — Task T3.2's cooking mechanism (see
+/// [`COOKING_LOW_FUEL_THRESHOLD`]'s doc comment). `tick`/`individual_id`
+/// are only used to seed that mechanism's deterministic
+/// cook-or-burn roll ([`food_burns_near_fire`]) and have no other
+/// effect on this function.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_tick_biology(
     biology: &mut BiologicalState,
@@ -1050,12 +1396,22 @@ pub fn apply_tick_biology(
     held_object: Option<materials::MaterialProperties>,
     ambient_temperature: f32,
     thermal_buffer_coefficient: f32,
+    nearby_fire_remaining_fuel: Option<f32>,
+    tick: u64,
+    individual_id: u64,
 ) -> IngestOutcome {
     if !biology.is_alive() {
         return IngestOutcome::default();
     }
     let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
-    let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
+    // Task N2.2: a real Rest taken at night on well-buffered terrain
+    // pays a reduced passive energy drain — see
+    // `passive_energy_drain`'s own doc comment for the exact formula.
+    // Every other action/time-of-day combination is unaffected,
+    // including `Rest` by day.
+    let energy_drain =
+        passive_energy_drain(action.kind, is_night(tick), thermal_buffer_coefficient);
+    let _ = biology.adjust_energy(-energy_drain);
     // Thermal drift (Task T1.3): body temperature moves toward the real
     // per-tile `ambient_temperature` this tick, at a rate `thermal_
     // buffer_coefficient` modulates — lower coefficient (more buffered
@@ -1093,6 +1449,23 @@ pub fn apply_tick_biology(
                 outcome.drove_to_exactly_zero = outcome.consumed < INGEST_ATTEMPT_AMOUNT;
                 let _ = biology.adjust_hunger(-outcome.consumed);
                 let mut energy_delta = outcome.consumed * energy_restored_per_unit_food(kind);
+                // Task T3.2: a real Ingest consumed close enough to a
+                // real lit fire to be cooked (or burnt) over — see
+                // COOKING_LOW_FUEL_THRESHOLD's doc comment for the full
+                // mechanism. Applies to the gross restorative value,
+                // before the separate hunted-tier effort cost below, so
+                // it affects hunted and gathered kinds identically (the
+                // effort cost is about butchering/preparing effort, not
+                // about how the food was cooked).
+                if let Some(remaining_fuel) = nearby_fire_remaining_fuel {
+                    if food_burns_near_fire(remaining_fuel, tick, position, individual_id) {
+                        outcome.burnt = true;
+                        energy_delta *= COOKING_BURN_PENALTY_MULTIPLIER;
+                    } else {
+                        outcome.cooked = true;
+                        energy_delta *= COOKING_BONUS_MULTIPLIER;
+                    }
+                }
                 if kind.is_hunted() {
                     let sharpness = held_object.map(|props| props.sharpness).unwrap_or(0.0);
                     energy_delta -= materials::apply_effort_multiplier(
@@ -1495,6 +1868,100 @@ pub fn apply_tick_social_interactions(individuals: &mut [SimIndividual], tick: u
             }
         }
     }
+}
+
+/// Real per-tick predator movement + attack resolution — Task N2.1
+/// (`SPEC-nature-predators-and-nightfall.md`). Mirrors
+/// [`apply_tick_social_interactions`]'s own "population-wide pass, run
+/// once after every individual's own `advance_individual_one_tick`
+/// call for `tick` has already completed" shape: predators need every
+/// living individual's final `tick` position across a whole region,
+/// which `advance_individual_one_tick` structurally cannot see on its
+/// own (per that function's own doc comment — it only ever has one
+/// individual plus shared terrain/foraging/raw-material state in
+/// scope).
+///
+/// For every region with a live `RegionRuntime`, first advances that
+/// region's `ecology::PredatorGrid` (`PredatorGrid::advance_all`)
+/// against its own living individuals' real, current positions, gated
+/// on the exact same [`is_night`] query N1.1 defines — no new day/night
+/// model, no predator-specific clock. `rng_seed_component` mixes
+/// [`PREDATOR_RNG_SALT`] and the region's own id into `tick`, so two
+/// regions ticking at the same real `tick` never see identical spawn/
+/// movement rolls, and a `PredatorGrid`'s own spawn/movement rolls
+/// never silently correlate with any other hand-rolled RNG stream in
+/// this codebase. Then, for every living individual now exactly
+/// co-located with a live predator (`PredatorGrid::predator_at`),
+/// inflicts real damage via `social::inflict_injury` — never a new
+/// damage path — with [`predator_attack_damage`] computing the real
+/// amount from that individual's own current tile's
+/// `thermal_buffer_coefficient` (Task N2.2).
+///
+/// Returns the real `IndividualId`s who took a real predator hit this
+/// exact tick — Task N2.3's direct, non-inferred fact
+/// `chronicle::IndividualSnapshot::recently_attacked_by_predator` needs,
+/// mirroring how `recently_injured` already derives from a real
+/// `social::InteractionKind::Injury` `interaction_history` record (see
+/// that field's own doc comment in `applications/region-node`) —
+/// except a predator is not an `IndividualId`-bearing `SimIndividual`
+/// at all (see `ecology::predators`'s own module doc on predators
+/// staying outside `Brain`/`ActionKind` machinery entirely), so there
+/// is no second participant to record a mutual `interaction_history`
+/// entry against; this plain `Vec<IndividualId>` is the honest minimal
+/// fact a caller needs instead.
+pub fn apply_tick_predators(
+    individuals: &mut [SimIndividual],
+    regions: &mut HashMap<RegionId, RegionRuntime>,
+    tick: u64,
+) -> Vec<IndividualId> {
+    let night = is_night(tick);
+
+    let mut living_positions_by_region: HashMap<RegionId, Vec<LocalPosition>> = HashMap::new();
+    for individual in individuals.iter() {
+        if individual.biology.is_alive() {
+            living_positions_by_region
+                .entry(individual.region)
+                .or_default()
+                .push(individual.position);
+        }
+    }
+
+    for (region_id, region) in regions.iter_mut() {
+        let positions = living_positions_by_region
+            .get(region_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let rng_seed_component = tick ^ PREDATOR_RNG_SALT ^ region_id.value();
+        region
+            .predators
+            .advance_all(night, positions, rng_seed_component);
+    }
+
+    let mut attacked = Vec::new();
+    for individual in individuals.iter_mut() {
+        if !individual.biology.is_alive() {
+            continue;
+        }
+        let Some(region) = regions.get(&individual.region) else {
+            continue;
+        };
+        if !region
+            .predators
+            .predator_at(individual.position.x, individual.position.y)
+        {
+            continue;
+        }
+        let thermal_buffer_coefficient = region
+            .map
+            .tile_at(individual.position.x, individual.position.y)
+            .terrain
+            .thermal_buffer_coefficient();
+        let amount = predator_attack_damage(thermal_buffer_coefficient);
+        if social::inflict_injury(&mut individual.biology, amount).is_ok() {
+            attacked.push(individual.id);
+        }
+    }
+    attacked
 }
 
 /// Resolves this tick's real `Vocalise` production and perception
@@ -1954,6 +2421,12 @@ pub struct TickOutcome {
     /// drove the patch to exactly `0.0` — see
     /// [`IngestOutcome::drove_to_exactly_zero`].
     pub drove_to_exactly_zero: bool,
+    /// This tick's `Ingest` was cooked by a real nearby lit fire — see
+    /// [`IngestOutcome::cooked`].
+    pub cooked: bool,
+    /// This tick's `Ingest` was burnt by a real nearby lit fire — see
+    /// [`IngestOutcome::burnt`].
+    pub burnt: bool,
 }
 
 /// Looks up a region's runtime state. Every caller of this function
@@ -2132,6 +2605,15 @@ pub fn advance_individual_one_tick(
             individual.position.y,
             raw_ambient_temperature,
         );
+        // Task T3.2: the same real nearby-fire lookup, but the fire's
+        // own remaining-fuel fact rather than the boosted ambient —
+        // this is the real "is there a lit fire near this position, and
+        // how intense/long-burning is it" query the cooking mechanism
+        // needs, at the exact same position/heat-radius rule the
+        // thermal lookup above already uses.
+        let nearby_fire_remaining_fuel = region
+            .fire
+            .nearby_fire_remaining_fuel(individual.position.x, individual.position.y);
         apply_tick_biology(
             &mut individual.biology,
             individual.traits.lifespan_ticks,
@@ -2142,6 +2624,9 @@ pub fn advance_individual_one_tick(
             held_object,
             ambient_temperature,
             thermal_buffer_coefficient,
+            nearby_fire_remaining_fuel,
+            tick,
+            individual.id.value(),
         )
     };
     if ingest_outcome.consumed > 0.0 {
@@ -2189,6 +2674,8 @@ pub fn advance_individual_one_tick(
         fire_ignited,
         harvested: ingest_outcome.consumed > 0.0,
         drove_to_exactly_zero: ingest_outcome.drove_to_exactly_zero,
+        cooked: ingest_outcome.cooked,
+        burnt: ingest_outcome.burnt,
     }
 }
 
@@ -2339,6 +2826,11 @@ mod tests {
             // guarantee a zero drift step regardless of each other.
             0.5,
             0.0,
+            // No lit fire nearby in this test — cooking is exercised by
+            // its own dedicated tests, not every pre-existing Ingest test.
+            None,
+            0,
+            0,
         );
 
         assert!(bio.hunger() < before.hunger());
@@ -2374,6 +2866,11 @@ mod tests {
             None,
             0.5,
             0.0,
+            // No lit fire nearby in this test — cooking is exercised by
+            // its own dedicated tests, not every pre-existing Ingest test.
+            None,
+            0,
+            0,
         );
 
         assert!((bio.hunger() - (before.hunger() + METABOLIC_HUNGER_PER_TICK)).abs() < 1e-6);
@@ -2409,6 +2906,11 @@ mod tests {
             None,
             0.5,
             0.0,
+            // No lit fire nearby in this test — cooking is exercised by
+            // its own dedicated tests, not every pre-existing Ingest test.
+            None,
+            0,
+            0,
         );
 
         assert_eq!(outcome.consumed, 0.0, "a disqualified hunt must consume nothing");
@@ -2461,6 +2963,11 @@ mod tests {
             Some(plain_rock_held_object()),
             0.5,
             0.0,
+            // No lit fire nearby in this test — cooking is exercised by
+            // its own dedicated tests, not every pre-existing Ingest test.
+            None,
+            0,
+            0,
         );
 
         assert_eq!(outcome.consumed, 0.0);
@@ -2497,6 +3004,11 @@ mod tests {
             Some(qualifying_held_object()),
             0.5,
             0.0,
+            // No lit fire nearby in this test — cooking is exercised by
+            // its own dedicated tests, not every pre-existing Ingest test.
+            None,
+            0,
+            0,
         );
 
         assert!(outcome.consumed > 0.0);
@@ -2566,6 +3078,9 @@ mod tests {
                 Some(held),
                 0.5,
                 0.0,
+                None,
+                0,
+                0,
             );
             assert!(
                 outcome.consumed > 0.0,
@@ -2615,6 +3130,11 @@ mod tests {
             None,
             0.5,
             0.0,
+            // No lit fire nearby in this test — cooking is exercised by
+            // its own dedicated tests, not every pre-existing Ingest test.
+            None,
+            0,
+            0,
         );
 
         assert!(outcome.consumed > 0.0, "scavenging Carrion must never require a tool");
@@ -2660,6 +3180,11 @@ mod tests {
             None,
             0.5,
             0.0,
+            // No lit fire nearby in this test — cooking is exercised by
+            // its own dedicated tests, not every pre-existing Ingest test.
+            None,
+            0,
+            0,
         );
 
         assert!(outcome.consumed > 0.0, "gathering never requires a tool");
@@ -2696,6 +3221,11 @@ mod tests {
             None,
             0.5,
             0.0,
+            // No lit fire nearby in this test — cooking is exercised by
+            // its own dedicated tests, not every pre-existing Ingest test.
+            None,
+            0,
+            0,
         );
         let gain_without = bio_without.energy() - before_without;
 
@@ -2718,6 +3248,11 @@ mod tests {
             Some(qualifying_held_object()),
             0.5,
             0.0,
+            // No lit fire nearby in this test — cooking is exercised by
+            // its own dedicated tests, not every pre-existing Ingest test.
+            None,
+            0,
+            0,
         );
         let gain_with = bio_with.energy() - before_with;
 
@@ -2815,6 +3350,7 @@ mod tests {
                 food: ForagingGrid::generate(&map, &ForagingConfig::default(), 3),
                 raw_materials: RawMaterialGrid::generate(&map, &RawMaterialConfig::default(), 3),
                 fire: FireGrid::new(FireConfig::default()),
+                predators: PredatorGrid::new(PredatorConfig::default()),
                 map,
             },
         );
@@ -3680,6 +4216,272 @@ mod tests {
              tool_assisted_hunt_succeeded and harvested in TickOutcome"
         );
         assert!(!outcome.scavenged_carrion);
+    }
+
+    // --- Task T3.2: cooking's real mechanical effect ---
+
+    /// The pure cook-or-burn roll must return the exact same answer for
+    /// the exact same `(remaining_fuel, tick, position, individual_id)`
+    /// inputs, every call — the "no flakiness" requirement this task's
+    /// test plan calls for.
+    #[test]
+    fn food_burns_near_fire_is_deterministic_for_the_same_inputs() {
+        let position = LocalPosition { x: 7, y: 3 };
+        let first = food_burns_near_fire(0.1, 42, position, 9);
+        let second = food_burns_near_fire(0.1, 42, position, 9);
+        assert_eq!(first, second);
+    }
+
+    /// At or above `COOKING_LOW_FUEL_THRESHOLD`, burn probability is
+    /// exactly `0.0` by construction — a fresh, well-fed fire must
+    /// never burn food, regardless of tick/position/individual-id.
+    /// Checked across a spread of real inputs, not just one.
+    #[test]
+    fn food_burns_near_fire_never_burns_with_a_fresh_well_fed_fire() {
+        let position = LocalPosition { x: 1, y: 1 };
+        for tick in 0..50u64 {
+            assert!(
+                !food_burns_near_fire(COOKING_LOW_FUEL_THRESHOLD, tick, position, tick),
+                "a fire at exactly COOKING_LOW_FUEL_THRESHOLD must never burn food, tick={tick}"
+            );
+            assert!(
+                !food_burns_near_fire(1.0, tick, position, tick),
+                "a fully-fed fire must never burn food, tick={tick}"
+            );
+        }
+    }
+
+    /// A nearly-spent fire (`remaining_fuel` close to `0.0`, near
+    /// `COOKING_MAX_BURN_PROBABILITY`) must actually burn food on at
+    /// least one real tick within a bounded search range — proves the
+    /// burn branch is reachable, not merely theoretically nonzero. Same
+    /// "search a range of real inputs for the scenario this test needs"
+    /// pattern `grid_with_a_guaranteed_patch_of_kind` already uses
+    /// elsewhere in this module.
+    #[test]
+    fn food_burns_near_fire_can_actually_burn_with_a_nearly_spent_fire() {
+        let position = LocalPosition { x: 2, y: 9 };
+        let burned = (0..200u64).any(|tick| food_burns_near_fire(0.001, tick, position, 1));
+        assert!(
+            burned,
+            "a nearly-spent fire must burn food for at least one tick in a 0..200 search range"
+        );
+    }
+
+    /// Same real tick/position/individual-id must always produce the
+    /// same cooked-or-burnt outcome end to end through
+    /// `apply_tick_biology` (not just the pure helper in isolation) —
+    /// two otherwise-identical calls against identically-seeded,
+    /// freshly-generated state must agree exactly, including the
+    /// resulting energy value.
+    #[test]
+    fn apply_tick_biology_cook_or_burn_outcome_is_deterministic_across_repeated_identical_calls() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(1, region_id);
+        let (mut food_a, position_a) =
+            grid_with_a_guaranteed_patch_of_kind(&region_map, 1, ResourceKind::Fruit);
+        let (mut food_b, position_b) =
+            grid_with_a_guaranteed_patch_of_kind(&region_map, 1, ResourceKind::Fruit);
+        assert_eq!(position_a, position_b);
+
+        let mut bio_a = BiologicalState::founder(Sex::Female);
+        let mut bio_b = BiologicalState::founder(Sex::Female);
+
+        let outcome_a = apply_tick_biology(
+            &mut bio_a,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            position_a,
+            &mut food_a,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            0.0,
+            Some(0.05),
+            17,
+            3,
+        );
+        let outcome_b = apply_tick_biology(
+            &mut bio_b,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            position_b,
+            &mut food_b,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            0.0,
+            Some(0.05),
+            17,
+            3,
+        );
+
+        assert_eq!(outcome_a.cooked, outcome_b.cooked);
+        assert_eq!(outcome_a.burnt, outcome_b.burnt);
+        assert_eq!(
+            bio_a.energy(),
+            bio_b.energy(),
+            "identical real tick/position/individual-id inputs must produce bit-identical \
+             resulting energy, not just an agreeing cooked/burnt flag"
+        );
+    }
+
+    /// Task T3.2's cook-bonus half, proven end to end: a real `Ingest`
+    /// next to a real, fresh lit fire (`remaining_fuel` at the real
+    /// `WOOD_FUEL_PER_IGNITION` starting amount, comfortably above
+    /// `COOKING_LOW_FUEL_THRESHOLD` so `food_burns_near_fire`'s
+    /// probability is exactly `0.0` — this test isolates the cook
+    /// bonus, not the burn roll, which has its own dedicated test
+    /// below) restores strictly more energy than the identical `Ingest`
+    /// with no fire nearby at all — driven through the real
+    /// `advance_individual_one_tick` tick loop against a real
+    /// `RegionRuntime`, not `apply_tick_biology` in isolation.
+    #[test]
+    fn advance_individual_one_tick_a_cooked_ingest_near_a_fresh_fire_restores_more_energy_than_the_same_ingest_with_no_fire_nearby(
+    ) {
+        let region_id = RegionId::new(0);
+
+        let (mut runtime_with_fire, position) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 1, ResourceKind::Fruit);
+        assert!(
+            runtime_with_fire
+                .fire
+                .ignite_at(position.x, position.y, WOOD_FUEL_PER_IGNITION),
+            "a tile with no prior fire must accept a fresh ignition"
+        );
+        let mut regions_with_fire = HashMap::new();
+        regions_with_fire.insert(region_id, runtime_with_fire);
+        let mut individual_with_fire =
+            discovery_test_individual(region_id, ActionKind::Ingest, None, position);
+        individual_with_fire.biology.adjust_energy(-0.5).unwrap();
+        let before_with_fire = individual_with_fire.biology.energy();
+
+        let outcome_with_fire = advance_individual_one_tick(
+            &mut individual_with_fire,
+            &mut regions_with_fire,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+        let gain_with_fire = individual_with_fire.biology.energy() - before_with_fire;
+
+        let (runtime_without_fire, position_without_fire) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 1, ResourceKind::Fruit);
+        assert_eq!(
+            position_without_fire, position,
+            "the same starting_seed search must find the same real patch both times"
+        );
+        let mut regions_without_fire = HashMap::new();
+        regions_without_fire.insert(region_id, runtime_without_fire);
+        let mut individual_without_fire =
+            discovery_test_individual(region_id, ActionKind::Ingest, None, position_without_fire);
+        individual_without_fire.biology.adjust_energy(-0.5).unwrap();
+        let before_without_fire = individual_without_fire.biology.energy();
+
+        let outcome_without_fire = advance_individual_one_tick(
+            &mut individual_without_fire,
+            &mut regions_without_fire,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+        let gain_without_fire = individual_without_fire.biology.energy() - before_without_fire;
+
+        assert!(
+            outcome_with_fire.cooked,
+            "a real Ingest next to a fresh lit fire must be reported as cooked"
+        );
+        assert!(!outcome_with_fire.burnt, "a fresh fire must never report burnt");
+        assert!(
+            !outcome_without_fire.cooked && !outcome_without_fire.burnt,
+            "with no fire nearby, neither flag must fire"
+        );
+        assert!(
+            gain_with_fire > gain_without_fire,
+            "a cooked Ingest must restore strictly more energy than the same Ingest with no \
+             fire nearby: with_fire={gain_with_fire}, without_fire={gain_without_fire}"
+        );
+    }
+
+    /// Task T3.2's two-sided requirement: a real `Ingest` near a real
+    /// lit fire can also produce a *worse* outcome than no fire at all,
+    /// under the right real fire-state conditions (a nearly-spent fire,
+    /// low `remaining_fuel`) — not merely a guaranteed bonus. Driven end
+    /// to end through `advance_individual_one_tick` against a real
+    /// `RegionRuntime`, searching a bounded range of real ticks for one
+    /// whose deterministic roll actually burns — same search-for-a-
+    /// real-scenario pattern as
+    /// `food_burns_near_fire_can_actually_burn_with_a_nearly_spent_fire`,
+    /// just end to end this time.
+    #[test]
+    fn advance_individual_one_tick_a_burnt_ingest_near_a_nearly_spent_fire_restores_less_energy_than_the_same_ingest_with_no_fire_nearby(
+    ) {
+        let region_id = RegionId::new(0);
+
+        let (baseline_runtime, position) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 1, ResourceKind::Fruit);
+        let mut baseline_regions = HashMap::new();
+        baseline_regions.insert(region_id, baseline_runtime);
+        let mut baseline_individual =
+            discovery_test_individual(region_id, ActionKind::Ingest, None, position);
+        baseline_individual.biology.adjust_energy(-0.5).unwrap();
+        let baseline_before = baseline_individual.biology.energy();
+        advance_individual_one_tick(
+            &mut baseline_individual,
+            &mut baseline_regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+        let baseline_gain = baseline_individual.biology.energy() - baseline_before;
+
+        let mut found_burnt = false;
+        for tick in 0..200u64 {
+            let (mut runtime, burn_position) =
+                region_runtime_with_a_guaranteed_patch_of_kind(region_id, 1, ResourceKind::Fruit);
+            assert_eq!(burn_position, position);
+            assert!(runtime.fire.ignite_at(burn_position.x, burn_position.y, 0.001));
+            let mut regions = HashMap::new();
+            regions.insert(region_id, runtime);
+            let mut individual =
+                discovery_test_individual(region_id, ActionKind::Ingest, None, burn_position);
+            individual.biology.adjust_energy(-0.5).unwrap();
+            let before = individual.biology.energy();
+
+            let outcome = advance_individual_one_tick(
+                &mut individual,
+                &mut regions,
+                &RegionGridLayout::default(),
+                &BoundaryConfig::default(),
+                &MetabolicConfig::default(),
+                tick,
+            );
+
+            if outcome.burnt {
+                let gain = individual.biology.energy() - before;
+                assert!(
+                    gain < baseline_gain,
+                    "a burnt Ingest must restore strictly less energy than the same Ingest \
+                     with no fire nearby: burnt={gain}, baseline={baseline_gain}"
+                );
+                assert!(!outcome.cooked, "burnt and cooked must be mutually exclusive");
+                found_burnt = true;
+                break;
+            }
+        }
+
+        assert!(
+            found_burnt,
+            "a nearly-spent fire must produce at least one real burnt Ingest within a 0..200 \
+             tick search range"
+        );
     }
 
     // --- Task T1.3: live thermal drift + consequences wiring ---
@@ -4932,6 +5734,349 @@ mod tests {
             after_cooldown,
             vec![demonstrator_id],
             "once the cooldown has fully elapsed, the observer must be eligible to imitate again"
+        );
+    }
+
+    // --- Task N1.1: pure day/night function
+    // (SPEC-nature-predators-and-nightfall.md) ---
+
+    /// Acceptance criterion: "is_night(tick)/time_of_day_fraction(tick)
+    /// is deterministic — same tick always produces the same result."
+    /// Same shape as the cooking mechanism's own
+    /// `food_burns_near_fire_is_deterministic_for_the_same_inputs` test
+    /// — `is_night`/`time_of_day_fraction` are pure functions of `tick`
+    /// alone, so repeated calls with the same input can never disagree,
+    /// but this is the test that makes that acceptance criterion a real,
+    /// checked fact rather than an unverified claim.
+    #[test]
+    fn is_night_and_time_of_day_fraction_are_deterministic_for_the_same_tick() {
+        for tick in [0u64, 1, 47, 48, 95, 96, 143, 144, 1_000, 999_999] {
+            assert_eq!(is_night(tick), is_night(tick), "tick={tick}");
+            assert_eq!(
+                time_of_day_fraction(tick),
+                time_of_day_fraction(tick),
+                "tick={tick}"
+            );
+        }
+    }
+
+    /// Acceptance criterion: "A full DAILY_TICKS-length window contains
+    /// both day and night." Checked starting from an arbitrary,
+    /// deliberately-not-cycle-aligned tick (`37`) so this isn't
+    /// trivially true only because the window happens to start exactly
+    /// at a day/night boundary.
+    #[test]
+    fn a_full_day_length_window_contains_both_day_and_night() {
+        let start = 37u64;
+        let mut saw_night = false;
+        let mut saw_day = false;
+        for offset in 0..DAY_LENGTH_TICKS {
+            if is_night(start + offset) {
+                saw_night = true;
+            } else {
+                saw_day = true;
+            }
+        }
+        assert!(
+            saw_night,
+            "a full DAY_LENGTH_TICKS window must contain at least one night tick"
+        );
+        assert!(
+            saw_day,
+            "a full DAY_LENGTH_TICKS window must contain at least one day tick"
+        );
+    }
+
+    /// Pins down the exact chosen night window (the first
+    /// `NIGHT_LENGTH_TICKS` ticks of each `DAY_LENGTH_TICKS`-tick cycle)
+    /// at its boundaries, including the first tick of a second cycle —
+    /// not just "some night and some day exist somewhere."
+    #[test]
+    fn is_night_matches_the_chosen_night_window_at_cycle_boundaries() {
+        assert!(is_night(0), "tick 0 is the start of the first night");
+        assert!(
+            is_night(NIGHT_LENGTH_TICKS - 1),
+            "the last tick of the night window is still night"
+        );
+        assert!(
+            !is_night(NIGHT_LENGTH_TICKS),
+            "the first tick after the night window has ended is day"
+        );
+        assert!(
+            !is_night(DAY_LENGTH_TICKS - 1),
+            "the last tick of the day cycle is still day"
+        );
+        assert!(
+            is_night(DAY_LENGTH_TICKS),
+            "the first tick of the next cycle is night again"
+        );
+    }
+
+    /// `time_of_day_fraction` must stay within its documented
+    /// `0.0..1.0` range for arbitrary ticks, including ticks spanning
+    /// multiple full cycles.
+    #[test]
+    fn time_of_day_fraction_is_bounded_in_zero_to_one() {
+        for tick in [0u64, 1, 72, 143, 144, 1_000, 999_999] {
+            let fraction = time_of_day_fraction(tick);
+            assert!(
+                (0.0..1.0).contains(&fraction),
+                "fraction={fraction} out of bounds for tick={tick}"
+            );
+        }
+    }
+
+    /// `simulation-core`'s locally-duplicated [`DAY_LENGTH_TICKS`] must
+    /// never silently drift out of sync with
+    /// `chronicle::digest::DAILY_TICKS` (re-exported at the crate root
+    /// as `chronicle::DAILY_TICKS`, since `chronicle`'s `digest` module
+    /// is private) — the newspaper's own day-length convention this
+    /// constant is deliberately kept consistent with. `chronicle` is a
+    /// `[dev-dependencies]`-only crate for exactly this cross-check (see
+    /// `Cargo.toml`); it is not part of this crate's production
+    /// dependency graph.
+    #[test]
+    fn day_length_ticks_matches_chronicles_daily_ticks() {
+        assert_eq!(DAY_LENGTH_TICKS, chronicle::DAILY_TICKS);
+    }
+
+    // --- Task N2.1/N2.2: predator attacks + shelter's second purpose ---
+
+    /// Acceptance criterion: "A real individual with a real adjacent
+    /// predator at night takes real injury, proven against real
+    /// `RegionRuntime`/`advance_individual_one_tick`." Forces a real
+    /// predator spawn by overwriting the region's default (low-
+    /// probability) `PredatorConfig` with an always-spawns one — since
+    /// `PredatorGrid::advance_all` places a freshly-spawned predator at
+    /// exactly a living individual's position (see that function's own
+    /// doc comment), driving a single real night tick with this
+    /// individual as the only living individual guarantees a real,
+    /// co-located predator, no synthetic fixture needed.
+    #[test]
+    fn apply_tick_predators_inflicts_real_injury_via_social_inflict_injury_on_a_real_co_located_individual_at_night(
+    ) {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = first_passable_tile(&regions[&region_id].map);
+        regions.get_mut(&region_id).unwrap().predators = PredatorGrid::new(PredatorConfig {
+            spawn_probability_per_night_tick: 1.0,
+            sensing_range: 100,
+            max_predators: 1,
+        });
+
+        let tick = 0; // is_night(0) == true: the first tick of the first night.
+        let mut individual = social_test_individual(1, region_id, position, ActionKind::Rest, 0.5);
+        advance_one_social_test_tick(&mut individual, &mut regions, tick);
+        let health_before = individual.biology.health();
+
+        let mut individuals = vec![individual];
+        let attacked = apply_tick_predators(&mut individuals, &mut regions, tick);
+
+        assert_eq!(
+            attacked,
+            vec![individuals[0].id],
+            "the only living individual, co-located with a freshly-spawned real predator, must \
+             be the one real social::inflict_injury call lands on"
+        );
+        assert!(
+            individuals[0].biology.health() < health_before,
+            "a real co-located predator attack at night must inflict real health damage via \
+             social::inflict_injury, got health {} (was {health_before})",
+            individuals[0].biology.health()
+        );
+    }
+
+    /// Negative mirror: [`is_night`] gates spawning entirely (Task
+    /// N1.2, already proven in isolation against `ecology::PredatorGrid`
+    /// directly) — this proves the *wiring*, not just the grid, respects
+    /// it: even with a guaranteed-spawn config and a real living
+    /// individual to spawn near, a real daytime tick produces no
+    /// predator and therefore no attack.
+    #[test]
+    fn apply_tick_predators_never_attacks_during_the_day_even_with_a_guaranteed_spawn_config() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = first_passable_tile(&regions[&region_id].map);
+        regions.get_mut(&region_id).unwrap().predators = PredatorGrid::new(PredatorConfig {
+            spawn_probability_per_night_tick: 1.0,
+            sensing_range: 100,
+            max_predators: 1,
+        });
+
+        let tick = NIGHT_LENGTH_TICKS; // is_night(NIGHT_LENGTH_TICKS) == false: the first day tick.
+        assert!(!is_night(tick));
+        let mut individual = social_test_individual(1, region_id, position, ActionKind::Rest, 0.5);
+        advance_one_social_test_tick(&mut individual, &mut regions, tick);
+
+        let mut individuals = vec![individual];
+        let attacked = apply_tick_predators(&mut individuals, &mut regions, tick);
+
+        assert!(
+            attacked.is_empty(),
+            "a real daytime tick must never produce a predator attack, even with a \
+             guaranteed-spawn config"
+        );
+        assert_eq!(regions[&region_id].predators.predator_count(), 0);
+    }
+
+    /// `predator_attack_damage` must scale in the same direction as
+    /// `apply_tick_biology`'s thermal-drift step for the exact same
+    /// coefficient: lower `thermal_buffer_coefficient` (better-buffered
+    /// terrain) produces a smaller real attack.
+    #[test]
+    fn predator_attack_damage_increases_monotonically_with_thermal_buffer_coefficient() {
+        let well_buffered = predator_attack_damage(0.0);
+        let fully_exposed = predator_attack_damage(1.0);
+        assert_eq!(well_buffered, 0.0, "a theoretical zero-coefficient tile takes no real attack");
+        assert_eq!(fully_exposed, BASE_PREDATOR_ATTACK_DAMAGE);
+        assert!(
+            predator_attack_damage(0.15) < predator_attack_damage(0.9),
+            "well-buffered terrain's coefficient must produce less real attack damage than \
+             exposed terrain's"
+        );
+    }
+
+    /// Acceptance criterion: "A real individual on well-buffered
+    /// terrain is measurably less likely to be successfully attacked
+    /// than one on open terrain" — the same real-population comparison
+    /// discipline `a_real_individual_on_better_buffered_forest_terrain_drifts_more_slowly_than_on_ice`
+    /// (Task T1.3) already uses, applied here to predator damage instead
+    /// of thermal drift, through the real `apply_tick_predators` pass
+    /// (not just `predator_attack_damage` in isolation).
+    #[test]
+    fn apply_tick_predators_inflicts_less_real_damage_on_well_buffered_terrain_than_on_exposed_terrain(
+    ) {
+        let region_id = RegionId::new(0);
+        let (ice_seed, ice_position) = seed_with_a_tile_matching(1, region_id, |tile| {
+            tile.terrain == geography::TerrainType::Ice
+        });
+        let (forest_seed, forest_position) = seed_with_a_tile_matching(1, region_id, |tile| {
+            tile.terrain == geography::TerrainType::Forest
+        });
+
+        let real_damage_taken_from_a_forced_attack = |seed: u64, position: LocalPosition| -> f32 {
+            let mut regions = discovery_test_regions(region_id, seed);
+            regions.get_mut(&region_id).unwrap().predators = PredatorGrid::new(PredatorConfig {
+                spawn_probability_per_night_tick: 1.0,
+                sensing_range: 100,
+                max_predators: 1,
+            });
+            let tick = 0;
+            let mut individual =
+                social_test_individual(1, region_id, position, ActionKind::Rest, 0.5);
+            advance_one_social_test_tick(&mut individual, &mut regions, tick);
+            let health_before = individual.biology.health();
+            let mut individuals = vec![individual];
+            apply_tick_predators(&mut individuals, &mut regions, tick);
+            health_before - individuals[0].biology.health()
+        };
+
+        let ice_damage = real_damage_taken_from_a_forced_attack(ice_seed, ice_position);
+        let forest_damage = real_damage_taken_from_a_forced_attack(forest_seed, forest_position);
+
+        assert!(ice_damage > 0.0, "the Ice individual must have taken real predator damage");
+        assert!(
+            forest_damage < ice_damage,
+            "well-buffered Forest terrain must take less real predator damage than exposed Ice \
+             terrain for an otherwise identical forced attack: forest {forest_damage}, ice \
+             {ice_damage}"
+        );
+    }
+
+    /// Acceptance criterion: "Resting on well-buffered terrain at night
+    /// measurably reduces passive energy drain versus the same action
+    /// on open terrain or during the day." Direct unit coverage of
+    /// [`passive_energy_drain`]'s formula across all four comparisons
+    /// the acceptance criterion names.
+    #[test]
+    fn passive_energy_drain_is_reduced_only_for_a_real_rest_at_night_on_well_buffered_terrain() {
+        let forest_coefficient = geography::TerrainType::Forest.thermal_buffer_coefficient();
+        let ice_coefficient = geography::TerrainType::Ice.thermal_buffer_coefficient();
+
+        let night_forest_rest = passive_energy_drain(ActionKind::Rest, true, forest_coefficient);
+        let night_ice_rest = passive_energy_drain(ActionKind::Rest, true, ice_coefficient);
+        let day_forest_rest = passive_energy_drain(ActionKind::Rest, false, forest_coefficient);
+        let night_forest_non_rest = passive_energy_drain(ActionKind::NoOp, true, forest_coefficient);
+
+        assert!(
+            night_forest_rest < night_ice_rest,
+            "night-resting on well-buffered Forest must drain less than night-resting on \
+             exposed Ice: forest {night_forest_rest}, ice {night_ice_rest}"
+        );
+        assert!(
+            night_forest_rest < day_forest_rest,
+            "night-resting on well-buffered terrain must drain less than resting the same \
+             terrain by day: night {night_forest_rest}, day {day_forest_rest}"
+        );
+        assert_eq!(
+            day_forest_rest, METABOLIC_ENERGY_PER_TICK,
+            "Rest by day must still pay the full, undiscounted rate"
+        );
+        assert_eq!(
+            night_forest_non_rest, METABOLIC_ENERGY_PER_TICK,
+            "a non-Rest action at night must still pay the full, undiscounted rate"
+        );
+    }
+
+    /// The same real wiring proof `a_real_individual_on_better_buffered_forest_terrain_drifts_more_slowly_than_on_ice`
+    /// (Task T1.3) already established for thermal drift, applied here
+    /// to [`apply_tick_biology`]'s real energy-drain call site — not
+    /// just [`passive_energy_drain`] in isolation.
+    #[test]
+    fn apply_tick_biology_a_real_night_rest_drains_less_energy_on_well_buffered_terrain_than_on_exposed_terrain(
+    ) {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(50, region_id);
+        let mut empty_food = ForagingGrid::generate(
+            &region_map,
+            &ForagingConfig {
+                placement_probability: 0.0,
+                ..ForagingConfig::default()
+            },
+            50,
+        );
+        let forest_coefficient = geography::TerrainType::Forest.thermal_buffer_coefficient();
+        let ice_coefficient = geography::TerrainType::Ice.thermal_buffer_coefficient();
+
+        let mut forest_bio = BiologicalState::founder(Sex::Female);
+        apply_tick_biology(
+            &mut forest_bio,
+            100_000.0,
+            ActionIntent { kind: ActionKind::Rest },
+            LocalPosition { x: 0, y: 0 },
+            &mut empty_food,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            forest_coefficient,
+            None,
+            0, // tick 0: a real night tick.
+            0,
+        );
+        let mut ice_bio = BiologicalState::founder(Sex::Female);
+        apply_tick_biology(
+            &mut ice_bio,
+            100_000.0,
+            ActionIntent { kind: ActionKind::Rest },
+            LocalPosition { x: 0, y: 0 },
+            &mut empty_food,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            ice_coefficient,
+            None,
+            0,
+            0,
+        );
+
+        let forest_energy_loss = 1.0 - forest_bio.energy();
+        let ice_energy_loss = 1.0 - ice_bio.energy();
+        assert!(ice_energy_loss > 0.0, "the Ice individual must have taken real passive drain");
+        assert!(
+            forest_energy_loss < ice_energy_loss,
+            "a real night Rest on well-buffered Forest terrain must drain less energy through \
+             the real apply_tick_biology call site than the same real night Rest on exposed Ice \
+             terrain: forest {forest_energy_loss}, ice {ice_energy_loss}"
         );
     }
 }

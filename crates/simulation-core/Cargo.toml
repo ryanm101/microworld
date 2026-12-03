@@ -19,3 +19,14 @@ communication = { path = "../communication" }
 
 [dev-dependencies]
 brain-tabular = { path = "../brain/tabular" }
+# Test-fixture-only, for Task N1.1's `day_length_ticks_matches_chronicles_daily_ticks`
+# cross-check (see lib.rs's `DAY_LENGTH_TICKS` doc comment) — asserts
+# this crate's locally-duplicated day-length constant never silently
+# drifts out of sync with chronicle::digest::DAILY_TICKS, the
+# newspaper's own day-length convention. Not a production dependency:
+# simulation-core's `[dependencies]` deliberately does not include
+# chronicle (one `u64` constant does not justify a new coupling —
+# see this project's "small constants/helpers are duplicated per-crate"
+# convention, e.g. cooking_splitmix64 vs. ecology::foraging's private
+# splitmix64).
+chronicle = { path = "../chronicle" }
