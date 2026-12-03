@@ -163,7 +163,7 @@ resolved in Plan phase, document the choice).
 confirm no new `ActionKind`, no chronicle feedback loop introduced,
 `social::transfer_resources`'s conservation proof untouched.
 **Acceptance criteria:**
-- [ ] Every claim verified by direct inspection
+- [x] Every claim verified by direct inspection
 **Verification:** Code review documented
 **Dependencies:** E1-E4 complete
 **Estimated scope:** S
@@ -173,13 +173,13 @@ confirm no new `ActionKind`, no chronicle feedback loop introduced,
 project already ran this session; compare `Unknown`-death fraction
 before/after.
 **Acceptance criteria:**
-- [ ] Success Criterion 6 measured, not assumed
+- [x] Success Criterion 6 measured, not assumed
 **Verification:** Live cluster run + chronicle events inspection
 **Dependencies:** E5.1
 **Estimated scope:** S
 
 ### Checkpoint E5 — Spec Complete
-- [ ] All 6 Success Criteria from `SPEC-energy-and-nutrition.md` tallied
+- [x] All 6 Success Criteria from `SPEC-energy-and-nutrition.md` tallied
       honestly
 - [ ] `make build && make test && make lint` clean
 - [ ] Human sign-off

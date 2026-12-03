@@ -2563,6 +2563,99 @@ mod tests {
         assert!(!dir.path().join("tick-10.bin").exists());
     }
 
+    /// SPEC-energy-and-nutrition.md Task E5.2 / Success Criterion 6:
+    /// re-measures the real `DeathCause::Unknown` fraction over a long
+    /// real live run, the same kind this project's own investigation
+    /// that motivated this spec already ran. Not part of the normal
+    /// fast test suite (`#[ignore]`-gated — this is a slow, 20,000-tick
+    /// diagnostic, not a pass/fail regression check): run explicitly
+    /// with `cargo test -p region-node --release -- --ignored
+    /// unknown_death_cause_fraction --nocapture` to see the printed
+    /// tally. Builds its own `RegionPopulation` (mirroring `bootstrap_
+    /// with_config`'s exact wiring) with a deliberately huge
+    /// `EventLogConfig::capacity` so the real, already-wired
+    /// `record_tick_events`/`chronicle::detect_events` pipeline this
+    /// binary already uses in production never evicts a death event
+    /// over the measurement window — no detection logic is
+    /// reimplemented here, only real production code is driven and
+    /// read.
+    #[test]
+    #[ignore = "slow (20k-tick) diagnostic measurement, not a regression check — run explicitly"]
+    fn unknown_death_cause_fraction_over_a_long_live_run() {
+        use std::collections::HashMap as Map;
+
+        const TICKS: u64 = 20_000;
+        let mut overall: Map<&'static str, u32> = Map::new();
+
+        for seed in [1u64, 3, 7, 123, 1000] {
+            let region_id = identifiers::RegionId::new(1);
+            let runtime = simulation_core::RegionRuntime::generate(seed, region_id);
+            let start = simulation_core::first_passable_tile(&runtime.map);
+            let config = PopulationConfig::default();
+            let tabular_config = config.tabular_config();
+            let individuals = simulation_core::generate_population(
+                seed,
+                region_id,
+                config.founders_per_region,
+                start,
+                |brain_seed| {
+                    Box::new(brain_tabular::TabularBrain::new(
+                        brain_seed,
+                        tabular_config.clone(),
+                    ))
+                },
+            );
+            let mut regions = HashMap::new();
+            regions.insert(region_id, runtime);
+            let mut population = RegionPopulation {
+                regions,
+                individuals,
+                last_completed_tick: None,
+                pregnancies: HashMap::new(),
+                genealogies: HashMap::new(),
+                next_newborn_id: region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64,
+                carrying_capacity: config.carrying_capacity(),
+                world_seed: seed,
+                death_ticks: HashMap::new(),
+                event_log: chronicle::EventLog::new(chronicle::EventLogConfig { capacity: 2_000_000 }),
+                harvest_tracker: chronicle::SustainableHarvestTracker::new(),
+                era_window: chronicle::ResourceUsageWindow::with_default_capacity(),
+                naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
+                milestones_recorded: MilestoneFlags::default(),
+                leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
+                election: social::ElectionState::new(),
+            };
+
+            for tick in 1..=TICKS {
+                population.advance_one_tick(tick);
+            }
+
+            for event in population.event_log.events() {
+                if let chronicle::Event::IndividualDied { cause, .. } = event {
+                    let key = match cause {
+                        chronicle::DeathCause::Starvation => "Starvation",
+                        chronicle::DeathCause::Exhaustion => "Exhaustion",
+                        chronicle::DeathCause::Injury => "Injury",
+                        chronicle::DeathCause::Predation => "Predation",
+                        chronicle::DeathCause::OldAge => "OldAge",
+                        chronicle::DeathCause::Unknown => "Unknown",
+                    };
+                    *overall.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let total: u32 = overall.values().sum();
+        let unknown = *overall.get("Unknown").unwrap_or(&0);
+        let fraction = if total > 0 { unknown as f64 / total as f64 } else { 0.0 };
+        eprintln!("DeathCause tally across 5 seeds, {TICKS} ticks each: {overall:?}");
+        eprintln!(
+            "Unknown fraction: {unknown}/{total} = {:.4}",
+            fraction
+        );
+        assert!(total > 0, "this run must produce at least some real deaths to measure against");
+    }
+
     #[test]
     fn a_majority_of_founders_survive_past_the_tick_window_that_previously_killed_them_all() {
         // Reproduces a real bug, measured on the live cluster, not
