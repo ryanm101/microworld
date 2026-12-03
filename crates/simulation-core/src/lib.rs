@@ -848,6 +848,98 @@ pub fn strike_injury_amount(striker_strength: f32) -> f32 {
     BASE_STRIKE_INJURY_AMOUNT + striker_strength.clamp(0.0, 1.0) * STRIKE_INJURY_STRENGTH_SCALE
 }
 
+/// Primary gate for [`strike_damage_multiplier`]: the minimum held-
+/// object `materials::MaterialProperties::density` ("mass concentrated
+/// into a small volume" — `MaterialProperties::new` derives it as
+/// `mass / volume`, never samples it independently; see that
+/// constructor's own doc comment) for a `Strike` to count as hitting
+/// with a real, concentrated-mass blunt weapon (a compact rock) rather
+/// than an unarmed hit, or one with something merely large-for-its-mass
+/// (a big piece of wood weighing the same as that rock).
+///
+/// Checked directly against `ecology::raw_materials::material_range_for`'s
+/// real sampled `[mass, volume]` ranges, using each terrain's own
+/// *midpoint* mass divided by its midpoint volume as that terrain's
+/// "typical object" density — not the full theoretical min/max span,
+/// which would overstate typical density because `mass` and `volume`
+/// are sampled independently, not as a correlated pair:
+///
+/// ```text
+/// Highland      1.25 / 0.65 = 1.92   <- only terrain clearing 1.6
+/// ShallowWater  0.55 / 0.35 = 1.57
+/// Grassland     0.50 / 0.40 = 1.25
+/// Desert        0.60 / 0.50 = 1.20
+/// Coast         0.40 / 0.35 = 1.14
+/// Forest        0.60 / 0.75 = 0.80
+/// Ice           0.40 / 0.55 = 0.73
+/// Wetland       0.25 / 0.35 = 0.71
+/// ```
+///
+/// `1.6` sits just above ShallowWater's typical density (the next-
+/// highest terrain), so Highland — "broken/exposed stone," this
+/// ecology's own rock tier per `material_range_for`'s doc comment — is
+/// the only terrain whose *typical* object clears it.
+///
+/// **One real, honest difference from [`MINIMUM_HUNTING_SHARPNESS`]'s
+/// otherwise-identical calibration shape, worth stating plainly:**
+/// sharpness is sampled directly, so a terrain's sampled maximum is a
+/// hard ceiling nothing on that terrain can ever exceed — which is why
+/// that constant's doc comment can say "never" qualifies for every
+/// other terrain. `density` is *derived* from two independently-sampled
+/// values, so no terrain is structurally excluded at the extreme tail
+/// (a `ShallowWater` object that happens to roll low volume and high
+/// mass can still reach a high density). This threshold is chosen
+/// against each terrain's *typical* object, not as an absolute
+/// terrain-exclusivity guarantee — which matches reality anyway: a rock
+/// really is usually the densest thing around, but freak dense
+/// driftwood isn't physically impossible.
+///
+/// **Placeholder, uncalibrated** — same documented status every other
+/// threshold in this file carries (`MINIMUM_HUNTING_SHARPNESS`,
+/// `MINIMUM_SAILING_BUOYANCY`, etc.).
+pub const MINIMUM_STRIKE_WEAPON_DENSITY: f32 = 1.6;
+
+/// Damage multiplier [`strike_damage_multiplier`] applies once a held
+/// object clears [`MINIMUM_STRIKE_WEAPON_DENSITY`] — the ceiling this
+/// mechanic can ever scale a `Strike` by, so a dense weapon can never
+/// make `Strike` damage unbounded. `1.5`: a dense, concentrated-mass
+/// object makes a strike meaningfully harder (half again the damage)
+/// without escaping `BASE_STRIKE_INJURY_AMOUNT`/
+/// `STRIKE_INJURY_STRENGTH_SCALE`'s own already-measured survival
+/// calibration (see that constant's doc comment) — at full striker
+/// strength, a dense-weapon strike costs `0.04 * 1.5 == 0.06` of a
+/// victim's health, still many hits from lethal against a full-health
+/// target.
+///
+/// **Placeholder, uncalibrated**: if this value is ever revisited,
+/// re-check it against the same `a_majority_of_founders_survive_past_
+/// the_tick_window_that_previously_killed_them_all` canary
+/// `BASE_STRIKE_INJURY_AMOUNT` was measured against, the same
+/// "measure, don't guess" discipline that constant's own doc comment
+/// documents.
+pub const DENSE_WEAPON_STRIKE_MULTIPLIER: f32 = 1.5;
+
+/// How much [`strike_injury_amount`]'s output is scaled by whatever the
+/// striker currently holds. `1.0` (no change — an unarmed strike, or
+/// one with something below [`MINIMUM_STRIKE_WEAPON_DENSITY`], behaves
+/// exactly as it did before this mechanic existed) for no held object
+/// or an insufficiently dense one; [`DENSE_WEAPON_STRIKE_MULTIPLIER`]
+/// once the held object's `density` clears that floor.
+///
+/// Mirrors [`maritime_crossing_cost`]'s exact shape — a real base value
+/// scaled by a held-object-gated factor, the gate expressed via
+/// `Option::is_some_and` — applied at the `Strike` call site in
+/// [`apply_tick_social_interactions`] rather than folded into
+/// `strike_injury_amount` itself, so that function's existing
+/// striker-strength-only contract (and its own tests) stay untouched.
+pub fn strike_damage_multiplier(held_object: Option<&materials::MaterialProperties>) -> f32 {
+    if held_object.is_some_and(|props| props.density >= MINIMUM_STRIKE_WEAPON_DENSITY) {
+        DENSE_WEAPON_STRIKE_MULTIPLIER
+    } else {
+        1.0
+    }
+}
+
 /// This is the real gap-closing task's open design call for
 /// `PhysicalInteraction`'s resource-transfer rule.
 /// `motor::ActionKind::PhysicalInteraction`'s own doc comment
@@ -2389,8 +2481,11 @@ fn two_mut<T>(slice: &mut [T], i: usize, j: usize) -> (&mut T, &mut T) {
 /// adjacent tile `direction` points to ([`adjacent_tile`]; off the edge
 /// of the map is simply "no target," not a panic), inflicts
 /// [`strike_injury_amount`] real health damage via `social::
-/// inflict_injury`. No target on that tile is a legal no-op, same shape
-/// `Grasp` already has for "nothing there to grasp." If more than one
+/// inflict_injury`, scaled by [`strike_damage_multiplier`] against
+/// whatever the striker currently holds — an unarmed strike (or one
+/// with an object below [`MINIMUM_STRIKE_WEAPON_DENSITY`]) is unchanged
+/// from before that mechanic existed. No target on that tile is a legal
+/// no-op, same shape `Grasp` already has for "nothing there to grasp." If more than one
 /// living individual occupies that exact tile (motor has no collision
 /// prevention), the lowest-indexed one in `individuals` is the target,
 /// deterministically — an arbitrary but consistent tie-break, not an
@@ -2433,7 +2528,9 @@ pub fn apply_tick_social_interactions(individuals: &mut [SimIndividual], tick: u
         }) else {
             continue;
         };
-        let amount = strike_injury_amount(individuals[i].traits.strength);
+        let held_object = individuals[i].held_object();
+        let amount = strike_injury_amount(individuals[i].traits.strength)
+            * strike_damage_multiplier(held_object.as_ref());
         let (striker, target) = two_mut(individuals, i, j);
         if social::inflict_injury(&mut target.biology, amount).is_ok() {
             let striker_id = striker.id;
@@ -7063,6 +7160,51 @@ mod tests {
         )
     }
 
+    /// Same as [`social_test_individual`], but with an explicit
+    /// `held_object` — for tests that need a real object in hand (e.g.
+    /// a dense `Strike` weapon) rather than empty hands.
+    fn social_test_individual_with_held_object(
+        id: u64,
+        region_id: RegionId,
+        position: LocalPosition,
+        brain_kind: ActionKind,
+        strength: f32,
+        held_object: Option<materials::MaterialProperties>,
+    ) -> SimIndividual {
+        SimIndividual::new(
+            IndividualId::new(id),
+            region_id,
+            position,
+            biology::Traits::new(strength, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            BiologicalState::founder(Sex::Female),
+            Box::new(AlwaysAct(brain_kind)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            held_object,
+            InteractionHistory::new(InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        )
+    }
+
+    /// A compact, concentrated-mass object clearing
+    /// `MINIMUM_STRIKE_WEAPON_DENSITY` (`density == 2.0`, comfortably
+    /// above the `1.6` threshold) — the "compact rock" fixture for
+    /// dense-weapon `Strike` tests.
+    fn dense_strike_weapon() -> materials::MaterialProperties {
+        materials::MaterialProperties::new(1.0, 0.5, 0.8, 0.3, -0.4, 0.8)
+            .expect("fixed sample values are always valid")
+    }
+
+    /// A held object of the same mass as [`dense_strike_weapon`] but
+    /// large for that mass (`density == 1.0`, below
+    /// `MINIMUM_STRIKE_WEAPON_DENSITY`) — the "big piece of wood"
+    /// fixture demonstrating that holding *something* is not on its own
+    /// enough to trigger the dense-weapon bonus.
+    fn light_strike_object() -> materials::MaterialProperties {
+        materials::MaterialProperties::new(1.0, 1.0, 0.3, 0.1, 0.4, 0.5)
+            .expect("fixed sample values are always valid")
+    }
+
     /// Drives `individual` through one real `advance_individual_one_tick`
     /// call (so its `last_action` is set the real way, not poked
     /// directly) against a freshly-generated single-region map.
@@ -7091,6 +7233,25 @@ mod tests {
         assert_eq!(
             strong,
             BASE_STRIKE_INJURY_AMOUNT + STRIKE_INJURY_STRENGTH_SCALE
+        );
+    }
+
+    #[test]
+    fn strike_damage_multiplier_requires_both_a_held_object_and_sufficient_density() {
+        assert_eq!(
+            strike_damage_multiplier(None),
+            1.0,
+            "no held object must be the unchanged unarmed baseline"
+        );
+        assert_eq!(
+            strike_damage_multiplier(Some(&light_strike_object())),
+            1.0,
+            "a held object below MINIMUM_STRIKE_WEAPON_DENSITY must not get the bonus"
+        );
+        assert_eq!(
+            strike_damage_multiplier(Some(&dense_strike_weapon())),
+            DENSE_WEAPON_STRIKE_MULTIPLIER,
+            "a held object at/above MINIMUM_STRIKE_WEAPON_DENSITY must get the full bonus"
         );
     }
 
@@ -7144,6 +7305,63 @@ mod tests {
                 kind: InteractionKind::Injury { amount: expected_amount },
                 tick: 1,
             }
+        );
+    }
+
+    #[test]
+    fn a_strike_with_a_dense_held_weapon_inflicts_measurably_more_damage_than_the_same_strike_unarmed(
+    ) {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let striker_position = LocalPosition { x: 5, y: 5 };
+        let target_position = LocalPosition { x: 6, y: 5 };
+
+        // Unarmed baseline, through a real tick.
+        let mut unarmed_striker = social_test_individual(
+            1,
+            region_id,
+            striker_position,
+            ActionKind::Strike(Direction::East),
+            1.0,
+        );
+        let mut unarmed_target =
+            social_test_individual(2, region_id, target_position, ActionKind::Rest, 0.5);
+        advance_one_social_test_tick(&mut unarmed_striker, &mut regions, 1);
+        advance_one_social_test_tick(&mut unarmed_target, &mut regions, 1);
+        let unarmed_health_before = unarmed_target.biology.health();
+        let mut unarmed_individuals = vec![unarmed_striker, unarmed_target];
+        apply_tick_social_interactions(&mut unarmed_individuals, 1);
+        let unarmed_damage = unarmed_health_before - unarmed_individuals[1].biology.health();
+
+        // Same strike, same striker strength, but holding a real dense
+        // weapon this time — through a fresh real tick on fresh regions.
+        let mut regions = discovery_test_regions(region_id, 11);
+        let mut armed_striker = social_test_individual_with_held_object(
+            1,
+            region_id,
+            striker_position,
+            ActionKind::Strike(Direction::East),
+            1.0,
+            Some(dense_strike_weapon()),
+        );
+        let mut armed_target =
+            social_test_individual(2, region_id, target_position, ActionKind::Rest, 0.5);
+        advance_one_social_test_tick(&mut armed_striker, &mut regions, 1);
+        advance_one_social_test_tick(&mut armed_target, &mut regions, 1);
+        let armed_health_before = armed_target.biology.health();
+        let mut armed_individuals = vec![armed_striker, armed_target];
+        apply_tick_social_interactions(&mut armed_individuals, 1);
+        let armed_damage = armed_health_before - armed_individuals[1].biology.health();
+
+        assert!(
+            armed_damage > unarmed_damage,
+            "a dense held weapon must inflict measurably more damage than the same strike \
+             unarmed: armed={armed_damage}, unarmed={unarmed_damage}"
+        );
+        let expected_armed_damage = strike_injury_amount(1.0) * DENSE_WEAPON_STRIKE_MULTIPLIER;
+        assert!(
+            (armed_damage - expected_armed_damage).abs() < 1e-6,
+            "armed damage must be exactly the multiplier-scaled amount"
         );
     }
 
