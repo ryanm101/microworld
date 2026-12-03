@@ -134,6 +134,7 @@ fn event_tick(event: &Event) -> u64 {
         Event::LeadershipChanged { tick, .. } => *tick,
         Event::IndividualMigrated { tick, .. } => *tick,
         Event::ContactResolved { tick, .. } => *tick,
+        Event::BrainConverted { tick, .. } => *tick,
     }
 }
 

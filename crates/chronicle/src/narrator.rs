@@ -294,6 +294,13 @@ fn narrate_event_clause(event: &Event) -> String {
         } else {
             "a border meeting turned into a skirmish".to_string()
         },
+        // Deliberately modest wording, not "an individual evolved" or
+        // similar — see Event::BrainConverted's own doc comment for
+        // why this is honestly a narrow fact in today's Tabular-only
+        // population, not a narrative architecture change.
+        Event::BrainConverted { .. } => {
+            "an individual's experience was reorganized at a real life milestone".to_string()
+        }
     }
 }
 

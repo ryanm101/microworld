@@ -701,6 +701,25 @@ pub enum Event {
         friendly: bool,
         tick: u64,
     },
+    /// `evolution::lifetime_conversion::convert_brain` ran for real on
+    /// this individual, at its real age-milestone trigger (see
+    /// `simulation_core::LIFETIME_BRAIN_CONVERSION_LIFESPAN_FRACTION`'s
+    /// doc comment). `weights_transferred` mirrors `evolution::
+    /// BrainConversionRecord`'s own field exactly — honest about what
+    /// actually happened: `true` for the only case reachable in a
+    /// `TabularBrain`-only live population (a real same-architecture
+    /// snapshot/restore round trip, not an architecture change), would
+    /// be `false` the moment a second live architecture ever makes a
+    /// real cross-architecture conversion possible. Recorded directly
+    /// by the caller (`region-node`) from the real `simulation_core::
+    /// TickOutcome::brain_converted` fact — chronicle never reads
+    /// `evolution` itself, the same invariant every other gameplay-
+    /// sourced event here already keeps.
+    BrainConverted {
+        individual: IndividualId,
+        weights_transferred: bool,
+        tick: u64,
+    },
 }
 
 /// Why [`Event::LeadershipChanged`] happened — mirrors

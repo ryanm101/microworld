@@ -294,6 +294,12 @@ function isChronicleEvent(value: unknown): value is ChronicleEvent {
         typeof payload.friendly === 'boolean' &&
         typeof payload.tick === 'number'
       );
+    case 'BrainConverted':
+      return (
+        typeof payload.individual === 'number' &&
+        typeof payload.weights_transferred === 'boolean' &&
+        typeof payload.tick === 'number'
+      );
     default:
       return false;
   }

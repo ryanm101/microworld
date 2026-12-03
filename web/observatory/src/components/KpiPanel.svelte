@@ -35,6 +35,9 @@
      * decision, not just a combined total. */
     friendlyContacts: number;
     adversarialContacts: number;
+    /** Real `chronicle::Event::BrainConverted` count —
+     * `evolution::lifetime_conversion` actually firing, live. */
+    brainConversions: number;
   };
 
   let result = $state<ApiResult<RegionKpis[]>>({ status: 'loading' });
@@ -59,6 +62,7 @@
     let migrationsIn = 0;
     let friendlyContacts = 0;
     let adversarialContacts = 0;
+    let brainConversions = 0;
 
     for (const event of events) {
       const [kind] = Object.keys(event) as (keyof ChronicleEvent)[];
@@ -85,6 +89,8 @@
         } else {
           adversarialContacts += 1;
         }
+      } else if (kind === 'BrainConverted') {
+        brainConversions += 1;
       }
     }
 
@@ -100,6 +106,7 @@
       migrationsIn,
       friendlyContacts,
       adversarialContacts,
+      brainConversions,
     };
   }
 
@@ -191,6 +198,7 @@
             <th scope="col">Elections held</th>
             <th scope="col">Migrations in</th>
             <th scope="col">Contacts (friendly/adversarial)</th>
+            <th scope="col">Brain refreshes</th>
           </tr>
         </thead>
         <tbody>
@@ -228,6 +236,9 @@
               <td class="mono" data-testid="kpi-migrations-{row.regionId}">{row.migrationsIn}</td>
               <td class="mono" data-testid="kpi-contacts-{row.regionId}">
                 {row.friendlyContacts} / {row.adversarialContacts}
+              </td>
+              <td class="mono" data-testid="kpi-brain-conversions-{row.regionId}">
+                {row.brainConversions}
               </td>
             </tr>
           {/each}

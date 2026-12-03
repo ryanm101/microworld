@@ -138,10 +138,14 @@
       const { individual, tick } = event.IndividualMigrated;
       return `Tick ${tick} — individual ${individual} migrated into the region from a neighbour`;
     }
-    const { friendly, tick } = event.ContactResolved;
-    return friendly
-      ? `Tick ${tick} — a border meeting resolved peacefully and resources were traded`
-      : `Tick ${tick} — a border meeting turned into a skirmish`;
+    if ('ContactResolved' in event) {
+      const { friendly, tick } = event.ContactResolved;
+      return friendly
+        ? `Tick ${tick} — a border meeting resolved peacefully and resources were traded`
+        : `Tick ${tick} — a border meeting turned into a skirmish`;
+    }
+    const { individual, tick } = event.BrainConverted;
+    return `Tick ${tick} — individual ${individual}'s experience was reorganized at a real life milestone`;
   }
 
   onMount(() => {

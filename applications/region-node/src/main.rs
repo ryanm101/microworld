@@ -1257,6 +1257,25 @@ impl RegionPopulation {
                 // own doc comment.
                 recently_dehydrated: outcome.dehydration_fatal,
             });
+            // Real, direct fact from this exact tick's real
+            // `simulation_core::apply_lifetime_brain_conversion` call
+            // (via `advance_individual_one_tick`) — recorded directly,
+            // the same "caller records a direct fact, chronicle never
+            // reads the owning crate itself" pattern `LeadershipChanged`/
+            // `IndividualMigrated`/`ContactResolved` already use, not
+            // routed through `detect_events`/`IndividualSnapshot` since
+            // this isn't a derived milestone. `weights_transferred:
+            // true` always, in this binary's real `TabularBrain`-only
+            // population — see `Event::BrainConverted`'s own doc
+            // comment for why that's an honest fact here, not an
+            // assumption.
+            if outcome.brain_converted {
+                self.event_log.record(chronicle::Event::BrainConverted {
+                    individual: individual.id,
+                    weights_transferred: true,
+                    tick,
+                });
+            }
         }
         // Without this, every founder is a fixed, non-renewable
         // resource: this node has no other source of individuals, so a
@@ -1336,7 +1355,13 @@ impl RegionPopulation {
                 // directly from `accept_migrant`'s own contact-
                 // resolution step, the identical "caller resolved it,
                 // chronicle only records it" shape.
-                | chronicle::Event::ContactResolved { .. } => false,
+                | chronicle::Event::ContactResolved { .. }
+                // Same reasoning again: `detect_events` never produces
+                // this either — a real `BrainConverted` is recorded
+                // directly in `advance_one_tick`'s own per-individual
+                // snapshot loop, from the real `TickOutcome::
+                // brain_converted` fact.
+                | chronicle::Event::BrainConverted { .. } => false,
             };
             if !already_recorded_once {
                 self.event_log.record(event);
