@@ -125,6 +125,49 @@ impl FireGrid {
             .map(|f| f.remaining_fuel)
     }
 
+    /// The remaining fuel of the nearest lit fire within `heat_radius`
+    /// of `(x, y)`, if any — `None` if no fire is close enough to be
+    /// felt here. This is the real "is there a lit fire near this
+    /// position, and how intense/long-burning is it" query
+    /// `SPEC-thermal-and-shelter.md` Task T3.2's cooking mechanism
+    /// needs. Unlike [`remaining_fuel_at`](Self::remaining_fuel_at)
+    /// (exact-tile only), this reuses the exact same within-
+    /// `heat_radius` reachability [`effective_ambient_near`]
+    /// (Self::effective_ambient_near) already checks, so "near enough
+    /// to warm you" and "near enough to cook/burn your food" are the
+    /// same real distance rule, not two different ones invented for
+    /// the same physical fire.
+    ///
+    /// `remaining_fuel` (not some derived "how long it's been burning"
+    /// value) is deliberately what's returned: `Fire` only ever tracks
+    /// position and remaining fuel (see this module's struct
+    /// definition) — there is no independent ignition-time/age field to
+    /// honestly derive a duration from. Remaining fuel is the real,
+    /// already-queryable physical fact that stands in for "how far
+    /// along this fire is": high remaining fuel is a fresh, well-fed
+    /// fire; low remaining fuel is one running out, guttering and
+    /// flaring unevenly as it approaches extinguishing — the real
+    /// signal the cooking mechanism's burn risk ties to.
+    ///
+    /// When multiple fires are within range (rare — fires are sparse,
+    /// player-ignited entities created one at a time via `ignite_at`,
+    /// never placed in bulk at world-gen), the nearest by Euclidean
+    /// distance wins (ties broken by iteration/insertion order, itself
+    /// deterministic): the fire doing the most direct cooking is the
+    /// one actually closest, not an arbitrary one.
+    pub fn nearby_fire_remaining_fuel(&self, x: u32, y: u32) -> Option<f32> {
+        self.fires
+            .iter()
+            .filter_map(|f| {
+                let dx = f.x as i64 - x as i64;
+                let dy = f.y as i64 - y as i64;
+                let distance = ((dx * dx + dy * dy) as f32).sqrt();
+                (distance <= self.config.heat_radius).then_some((distance, f.remaining_fuel))
+            })
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+            .map(|(_, fuel)| fuel)
+    }
+
     /// The effective ambient temperature at `(x, y)`: `base_ambient`
     /// boosted by `ambient_boost` (clamped to `0.0..=1.0`) if any lit
     /// fire is within `heat_radius` tiles, else `base_ambient`
@@ -294,5 +337,48 @@ mod tests {
     fn remaining_fuel_at_an_unlit_tile_is_none() {
         let fires = FireGrid::new(FireConfig::default());
         assert_eq!(fires.remaining_fuel_at(7, 7), None);
+    }
+
+    #[test]
+    fn nearby_fire_remaining_fuel_is_none_with_no_fires_lit() {
+        let fires = FireGrid::new(FireConfig::default());
+        assert_eq!(fires.nearby_fire_remaining_fuel(5, 5), None);
+    }
+
+    #[test]
+    fn nearby_fire_remaining_fuel_returns_the_fuel_of_a_fire_within_heat_radius() {
+        let mut fires = FireGrid::new(FireConfig {
+            heat_radius: 2.0,
+            ..FireConfig::default()
+        });
+        fires.ignite_at(10, 10, 0.75);
+        // (11, 11) is distance sqrt(2) ~= 1.41 from (10, 10), inside a
+        // heat_radius of 2.0 — same reachable tile
+        // `effective_ambient_near_boosts_ambient_within_the_heat_radius`
+        // already proves is "near" for the thermal query.
+        assert_eq!(fires.nearby_fire_remaining_fuel(11, 11), Some(0.75));
+    }
+
+    #[test]
+    fn nearby_fire_remaining_fuel_is_none_outside_the_heat_radius() {
+        let mut fires = FireGrid::new(FireConfig {
+            heat_radius: 1.0,
+            ..FireConfig::default()
+        });
+        fires.ignite_at(0, 0, 0.75);
+        assert_eq!(fires.nearby_fire_remaining_fuel(10, 0), None);
+    }
+
+    #[test]
+    fn nearby_fire_remaining_fuel_picks_the_nearest_of_multiple_fires_in_range() {
+        let mut fires = FireGrid::new(FireConfig {
+            heat_radius: 10.0,
+            ..FireConfig::default()
+        });
+        // Two real fires in range of (0, 0): a distant, nearly-spent one
+        // and a close, fresh one. The nearest (the fresh one) must win.
+        fires.ignite_at(8, 0, 0.05);
+        fires.ignite_at(1, 0, 0.9);
+        assert_eq!(fires.nearby_fire_remaining_fuel(0, 0), Some(0.9));
     }
 }
