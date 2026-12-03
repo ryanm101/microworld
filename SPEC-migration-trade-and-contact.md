@@ -129,6 +129,36 @@ crates/
   let a friendly trade fabricate resources beyond what `social::
   transfer_resources`'s existing conservation proof already guarantees.
 
+## Implementation Note (post-build deviation from Decision 4's literal wording)
+
+Decision 4's literal wording ("the migration transaction is aborted;
+the migrant, if it survives, remains in its source region") assumes an
+adversarial decision can be made *before* the destination side of the
+transaction commits. In the real implementation
+(`SPEC-colonization-and-migration.md`'s `MigrationCoordinator::
+drive_destination`), the destination's `PrepareMigrationDestination` ->
+`CommitMigration` -> `ActivateMigrationDestination` steps all
+replicate through Raft *before* the payload is ever drained from the
+migration channel — by the time `accept_migrant` has the decoded
+migrant and can make a contact decision, the transaction has already
+committed. Genuinely reversing it at that point would require a new,
+real rejection path in `consensus::ManagementCommand`/`ManagementState`
+— a materially larger change than this spec anticipated, and a
+meaningful scope increase beyond "never let a migration transaction
+bypass Raft's replicated decision state" (extending the replicated FSM
+is a different, bigger thing than bypassing it).
+
+The chosen resolution: an adversarial decision never reverses the
+already-committed transaction. The migrant is still admitted, but
+"fights their way in and pays for it" — a real `social::inflict_injury`
+call against them, the leader-driven consequence, in place of the
+literal "transaction aborted" outcome. A friendly decision is
+unaffected by this deviation: the migrant is admitted unharmed, plus
+the real `social::transfer_resources` exchange Decision 3 describes.
+This keeps every consequence inside `accept_migrant`'s existing hook,
+touches zero FSM/consensus code, and still gives the leader's own
+traits a real, measurable, leader-driven effect on every real contact.
+
 ## Open Questions (for Plan phase)
 
 - Exact decision function shape (weighted sum vs. threshold vs. real
