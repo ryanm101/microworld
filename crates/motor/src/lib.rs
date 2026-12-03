@@ -50,6 +50,19 @@ impl Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ActionKind {
     Move(Direction),
+    /// Change orientation without changing position. Real and
+    /// brain-selectable since this action set was first defined, and
+    /// already always legal (see [`evaluate_action_with`]'s handling,
+    /// which returns the actor's current position unchanged) — but
+    /// `motor` itself has no "orientation" state to write into (this
+    /// crate carries no per-actor state at all, only the legality
+    /// rule), so a caller with real per-actor state is who actually
+    /// records the resulting facing. `simulation_core::SimIndividual::
+    /// facing` is that real consequence: `advance_individual_one_tick`
+    /// sets it directly from this variant's payload, and
+    /// `ecology::ForagingGrid::nearest_within_facing_bias` is the one
+    /// real behavioral effect that orientation then has (see that
+    /// method's own doc comment).
     Rotate(Direction),
     Grasp,
     Release,

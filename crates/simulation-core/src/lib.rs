@@ -970,6 +970,61 @@ pub struct SimIndividual {
     pub brain: Box<dyn Brain>,
     pub pending: Option<Pending>,
     pub spatial_memory: memory::SpatialMemory,
+    /// This individual's current orientation — the real behavioral
+    /// state `motor::ActionKind::Rotate` was missing (that action was
+    /// already real and brain-selectable, and already legal per
+    /// `motor::evaluate_action_with`, but with nothing anywhere to
+    /// record a resulting orientation, choosing it was indistinguishable
+    /// from `NoOp`). Grouped with `position`-category state, not
+    /// `BiologicalState` — facing is a fact about which way an
+    /// individual is pointed, not about its body, the same distinction
+    /// `position` itself already draws.
+    ///
+    /// Private (unlike `position`, which is a plain `pub` field):
+    /// mutated only by [`advance_individual_one_tick`]'s real `Rotate`
+    /// handling, via a direct field write immediately alongside that
+    /// same function's `last_action` assignment — the same "direct
+    /// write from the one real tick-loop caller" shape `last_action`/
+    /// `last_reward` already use. `Rotate` needs no legality
+    /// re-derivation the way `Grasp`/`Release`/`Manipulate` do (unlike
+    /// `held_object`'s gated mutators): `motor::evaluate_action_with`
+    /// already treats `Rotate` as unconditionally legal for a living
+    /// individual, so there is no deeper world-state precondition here
+    /// to re-check.
+    ///
+    /// Defaults to `Direction::North` in [`SimIndividual::new`] — an
+    /// arbitrary but fixed starting orientation. There is no real
+    /// "which way was I facing" fact for a founder/newborn that has
+    /// never yet chosen a real `Rotate`, so any single fixed default is
+    /// as honest as any other; `North` is picked only because it's
+    /// `Direction`'s first-declared variant, not for any physical
+    /// reason.
+    ///
+    /// **Not persisted across a checkpoint restart** — same accepted-
+    /// limitation category `interaction_history`/`pending` already
+    /// carry (see those fields' own doc comments): every real call site
+    /// constructing a `SimIndividual` (`generate_population`,
+    /// `applications/region-node`'s founder/newborn/checkpoint-restore
+    /// construction) gets this same fixed default, never a restored
+    /// value, because `persistence::IndividualRecord` has no `facing`
+    /// field. This is the deliberate, lower-risk choice over adding one:
+    /// `facing` is freshly-created-per-tick state (the same category
+    /// `last_action`/`last_reward` already are, not learned/accumulated
+    /// state like `associative_memory`), so losing it across a restart
+    /// is a narrower, not incorrect, limitation — a restored individual
+    /// simply starts again at the same default every freshly-constructed
+    /// individual already uses, the exact same tradeoff
+    /// `interaction_history`'s own doc comment already accepts. Adding
+    /// `facing` to `IndividualRecord` instead would mean threading a new
+    /// field through every one of that struct's many real construction
+    /// call sites workspace-wide (`region-node`, `observatory-api`,
+    /// `migration`'s own test fixtures — not just this crate) plus a new
+    /// versioned fallback shape in `persistence::checkpoint` (the exact
+    /// precedent `BiologicalStateV1`/`IndividualRecordV2` already set for
+    /// `energy_capacity`): a real but disproportionate cost for state
+    /// this task's own spec frames as conditional in the first place
+    /// ("if it needs to survive a checkpoint/migration round-trip").
+    facing: Direction,
     /// What this individual is currently holding, if anything —
     /// SPEC-discovery-and-chronicle.md's held-object slot (Task D1.2).
     /// Real `materials::MaterialProperties`, never a `ToolKind` enum
@@ -1139,6 +1194,7 @@ impl SimIndividual {
             brain,
             pending,
             spatial_memory,
+            facing: Direction::North,
             held_object,
             interaction_history,
             last_action: None,
@@ -1146,6 +1202,14 @@ impl SimIndividual {
             associative_memory,
             last_imitation_tick: None,
         }
+    }
+
+    /// This individual's current orientation. Read access is
+    /// unrestricted, same as `held_object` — only
+    /// [`advance_individual_one_tick`]'s real `Rotate` handling may
+    /// write a new value (see `facing`'s field doc).
+    pub fn facing(&self) -> Direction {
+        self.facing
     }
 
     /// What this individual is currently holding, if anything. Read
@@ -3062,10 +3126,20 @@ pub fn advance_individual_one_tick(
 
     let observation = {
         let region = region_runtime(regions, individual.region);
-        let forage_signal = region.food.nearest_within(
+        // `Rotate`'s real behavioral consequence (beyond the `facing`
+        // state change itself — see that field's doc comment): the
+        // single forage signal a forager senses is biased toward
+        // whichever way it's currently facing, via
+        // `nearest_within_facing_bias` — see that function's doc
+        // comment for the exact mechanism and why it's a separate
+        // function from the plain, still-unbiased `nearest_within`
+        // every other real caller in this workspace keeps using
+        // unchanged.
+        let forage_signal = region.food.nearest_within_facing_bias(
             individual.position.x,
             individual.position.y,
             FOOD_SENSING_RANGE,
+            individual.facing,
         );
         let spatial_signal = spatial_memory_signal(individual.position, &individual.spatial_memory);
         sense(&individual.biology, forage_signal, spatial_signal)
@@ -3076,6 +3150,15 @@ pub fn advance_individual_one_tick(
     // individual chose this tick — see `last_action`'s own doc comment
     // for why this can't just be threaded through `TickOutcome`.
     individual.last_action = Some(action.kind);
+    // `Rotate`'s real, immediate, deterministic state change — see
+    // `facing`'s own field doc for why this is a direct write here
+    // rather than a gated mutator method. Every other action leaves
+    // `facing` exactly as it was, same "untouched unless this specific
+    // action says otherwise" shape `held_object` already has for every
+    // action besides `Grasp`/`Release`/`Manipulate`.
+    if let ActionKind::Rotate(direction) = action.kind {
+        individual.facing = direction;
+    }
 
     if let Some(prev) = individual.pending.take() {
         individual.brain.learn(&Experience {
@@ -3250,6 +3333,8 @@ mod tests {
     use super::*;
     use biology::Sex;
     use motor::Direction;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     // --- central_passable_tile ---
 
@@ -4837,6 +4922,151 @@ mod tests {
         regions
     }
 
+    /// A brain that records every real `Observation` it's handed
+    /// (shared with the test via `Rc<RefCell<..>>`, since `Brain::decide`
+    /// only gets `&mut self`, not any way back out to a caller) and
+    /// always proposes the same fixed action — used to directly inspect
+    /// what a real `advance_individual_one_tick` call actually built via
+    /// `sense`, which `TickOutcome` itself never exposes.
+    struct RecordingBrain {
+        captured: Rc<RefCell<Option<Observation>>>,
+        action: ActionKind,
+    }
+    impl Brain for RecordingBrain {
+        fn decide(&mut self, observation: &Observation) -> ActionIntent {
+            *self.captured.borrow_mut() = Some(*observation);
+            ActionIntent { kind: self.action }
+        }
+        fn learn(&mut self, _experience: &Experience) {}
+        fn snapshot(&self) -> brain_api::BrainSnapshot {
+            brain_api::BrainSnapshot {
+                architecture: brain_api::BrainArchitecture::Random,
+                payload: Vec::new(),
+            }
+        }
+    }
+
+    /// Scans a bounded range of seeds for a real `RegionRuntime` where,
+    /// around a real central passable tile, two real `ForagingGrid`
+    /// patches within `FOOD_SENSING_RANGE` make
+    /// `ecology::ForagingGrid::nearest_within_facing_bias`'s real boost
+    /// flip *which concrete patch* wins depending on facing — the exact
+    /// end-to-end scenario
+    /// `rotating_toward_a_farther_patch_makes_it_the_sensed_forage_
+    /// signal_through_the_real_tick_loop` needs, found the same "search
+    /// a real range of seeds for the exact scenario this test needs"
+    /// way `region_runtime_with_a_guaranteed_patch_of_kind` already
+    /// does. Returns the real runtime, the origin, a direction whose
+    /// real winner differs from `Direction::North`'s own (the default
+    /// facing every freshly-constructed individual starts with), and
+    /// both winners' real `(dx, dy)` offsets from `origin` for the test
+    /// to compare against.
+    fn region_runtime_with_a_real_facing_flip(
+        region_id: RegionId,
+        starting_seed: u64,
+    ) -> (
+        RegionRuntime,
+        LocalPosition,
+        Direction,
+        (i64, i64),
+        (i64, i64),
+    ) {
+        // Mirrors `ecology::foraging`'s own private
+        // `FACING_SALIENCE_BOOST` — duplicated here only to compute the
+        // real geometric condition a flip requires, the same "small
+        // constant duplicated per real need" convention this project
+        // already uses elsewhere (`cooking_splitmix64` vs.
+        // `ecology::foraging`'s own private `splitmix64`).
+        const MIRRORED_FACING_SALIENCE_BOOST: f32 = 0.85;
+        let directions = [
+            Direction::North,
+            Direction::South,
+            Direction::East,
+            Direction::West,
+        ];
+
+        for seed in starting_seed..starting_seed + 3000 {
+            let mut runtime = RegionRuntime::generate(seed, region_id);
+            let origin = central_passable_tile(&runtime.map);
+            // A patch at distance exactly 0 (the origin tile itself)
+            // always wins outright regardless of facing (`dot == 0.0`
+            // is never `> 0.0`, so it's never boosted, but distance
+            // `0.0` is already the smallest possible rank) — skip any
+            // seed where that's the case, since it can never produce a
+            // facing-dependent flip.
+            let (_, origin_kind) = runtime.food.consume_at_with_kind(origin.x, origin.y, 0.0);
+            if origin_kind.is_some() {
+                continue;
+            }
+            let range = FOOD_SENSING_RANGE as i64;
+            let mut patches: Vec<(f32, i64, i64)> = Vec::new();
+            for dy in -range..=range {
+                for dx in -range..=range {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let x = origin.x as i64 + dx;
+                    let y = origin.y as i64 + dy;
+                    if x < 0 || y < 0 || x >= REGION_SIZE as i64 || y >= REGION_SIZE as i64 {
+                        continue;
+                    }
+                    let (_, kind) = runtime.food.consume_at_with_kind(x as u32, y as u32, 0.0);
+                    if kind.is_none() {
+                        continue;
+                    }
+                    let distance = ((dx * dx + dy * dy) as f32).sqrt();
+                    if distance <= FOOD_SENSING_RANGE as f32 {
+                        patches.push((distance, dx, dy));
+                    }
+                }
+            }
+            if patches.len() < 2 {
+                continue;
+            }
+
+            let winner_for = |direction: Direction| -> (i64, i64) {
+                let (facing_dx, facing_dy) = direction.delta();
+                let (facing_dx, facing_dy) = (facing_dx as f32, facing_dy as f32);
+                let mut best: Option<(f32, i64, i64)> = None;
+                for &(distance, dx, dy) in &patches {
+                    let dot = dx as f32 * facing_dx + dy as f32 * facing_dy;
+                    let rank = if dot > 0.0 {
+                        distance * MIRRORED_FACING_SALIENCE_BOOST
+                    } else {
+                        distance
+                    };
+                    if best.is_none_or(|(best_rank, _, _)| rank < best_rank) {
+                        best = Some((rank, dx, dy));
+                    }
+                }
+                let (_, dx, dy) = best.expect("patches is non-empty, checked above");
+                (dx, dy)
+            };
+
+            let default_winner = winner_for(Direction::North);
+            for &direction in &directions {
+                if direction == Direction::North {
+                    continue;
+                }
+                let winner = winner_for(direction);
+                if winner != default_winner {
+                    return (
+                        RegionRuntime::generate(seed, region_id),
+                        origin,
+                        direction,
+                        default_winner,
+                        winner,
+                    );
+                }
+            }
+        }
+        panic!(
+            "no seed in range produced a real facing-dependent forage-signal flip within \
+             FOOD_SENSING_RANGE of a central passable tile — FACING_SALIENCE_BOOST or \
+             ForagingConfig's placement_probability may have changed"
+        );
+    }
+
     /// Task D1's real-wiring requirement: `Grasp` through the live tick
     /// loop must populate the held slot from `RegionRuntime::raw_materials`'s
     /// real state, not a fabricated value, and must remove the object
@@ -6030,6 +6260,153 @@ mod tests {
             individual.held_object(),
             None,
             "a tool worn to exactly 0.0 durability must be removed from held_object entirely"
+        );
+    }
+
+    // --- motor::ActionKind::Rotate's real consequence (previously
+    // indistinguishable from NoOp) ---
+
+    /// A fresh `SimIndividual` must start at the documented default
+    /// facing, and a real `Rotate` through the real tick loop must
+    /// change it to exactly the direction chosen — a real, immediate,
+    /// deterministic state change, checkable directly on
+    /// `SimIndividual` state after a real tick.
+    #[test]
+    fn a_real_rotate_through_the_tick_loop_sets_facing_to_the_chosen_direction() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = first_passable_tile(&regions[&region_id].map);
+
+        let mut individual =
+            discovery_test_individual(region_id, ActionKind::Rotate(Direction::East), None, position);
+        assert_eq!(
+            individual.facing(),
+            Direction::North,
+            "a freshly-constructed individual must start at the documented default facing"
+        );
+
+        advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert_eq!(
+            individual.facing(),
+            Direction::East,
+            "a real Rotate(East) through the real tick loop must set facing to East"
+        );
+    }
+
+    /// Every action other than `Rotate` must leave `facing` exactly as
+    /// it was — the same "untouched unless this specific action says
+    /// otherwise" shape `held_object` already has for every action
+    /// besides `Grasp`/`Release`/`Manipulate`.
+    #[test]
+    fn an_action_other_than_rotate_never_touches_facing() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = first_passable_tile(&regions[&region_id].map);
+
+        let mut individual =
+            discovery_test_individual(region_id, ActionKind::Rest, None, position);
+
+        advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert_eq!(
+            individual.facing(),
+            Direction::North,
+            "a real Rest must never change facing away from its default"
+        );
+    }
+
+    /// `Rotate`'s one real *behavioral* consequence beyond the bare
+    /// state change itself: rotating to face a real, farther patch
+    /// makes that patch — not the real, unbiased nearest one — the
+    /// forage signal a real subsequent tick actually senses, proven
+    /// end to end through the real `advance_individual_one_tick` tick
+    /// loop against a real, generated `RegionRuntime`, not just a
+    /// direct call to `ecology::ForagingGrid::nearest_within_facing_bias`
+    /// in isolation (that function's own dedicated tests already cover
+    /// the pure ranking logic).
+    #[test]
+    fn rotating_toward_a_farther_patch_makes_it_the_sensed_forage_signal_through_the_real_tick_loop(
+    ) {
+        let region_id = RegionId::new(0);
+        let (runtime, origin, flip_direction, default_winner, flipped_winner) =
+            region_runtime_with_a_real_facing_flip(region_id, 1);
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Rotate(flip_direction),
+            None,
+            origin,
+        );
+
+        // Tick 0: sensing still uses the default facing (North) — this
+        // tick's real Rotate only takes effect for every *subsequent*
+        // tick's sensing, per `facing`'s own field doc.
+        advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+        assert_eq!(individual.facing(), flip_direction);
+
+        // Swap in a brain that records the real Observation it's
+        // handed, so tick 1's real `sense()` call — which now uses the
+        // facing this individual just rotated to — is directly
+        // inspectable (`TickOutcome` itself never exposes it).
+        let captured: Rc<RefCell<Option<Observation>>> = Rc::new(RefCell::new(None));
+        individual.brain = Box::new(RecordingBrain {
+            captured: captured.clone(),
+            action: ActionKind::NoOp,
+        });
+
+        advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            1,
+        );
+
+        let observation = captured
+            .borrow()
+            .expect("RecordingBrain must have captured a real Observation on tick 1");
+        let (expected_dx, expected_dy) = flipped_winner;
+        let expected_distance =
+            ((expected_dx * expected_dx + expected_dy * expected_dy) as f32).sqrt();
+        let (expected_direction_x, expected_direction_y) = (
+            expected_dx as f32 / expected_distance,
+            expected_dy as f32 / expected_distance,
+        );
+        let visual = observation.visual();
+        assert!(
+            (visual[0] - expected_direction_x).abs() < 1e-4
+                && (visual[1] - expected_direction_y).abs() < 1e-4,
+            "after rotating to face {flip_direction:?}, the real sensed forage signal must point \
+             toward the real patch the facing bias favors {flipped_winner:?} (direction \
+             ({expected_direction_x}, {expected_direction_y})), not the unbiased default winner \
+             {default_winner:?}: got visual=({}, {})",
+            visual[0],
+            visual[1]
         );
     }
 

@@ -14,6 +14,7 @@
 
 use crate::{ResourceKind, ResourcePool};
 use geography::{RegionMap, TerrainType, REGION_SIZE};
+use motor::Direction;
 
 /// Which resource kinds plausibly occur on a given terrain, and a
 /// relative abundance weight (higher = more likely to be the kind
@@ -153,6 +154,21 @@ pub struct ForagingGrid {
     patches: Vec<FoodPatch>,
 }
 
+/// Ranking-distance multiplier [`ForagingGrid::nearest_within_facing_bias`]
+/// applies to a candidate patch that lies roughly ahead of a forager's
+/// current facing — see that method's own doc comment for the exact
+/// mechanism. **Placeholder, uncalibrated**, same documented status as
+/// every other magnitude this project introduces for a real but
+/// not-yet-measured mechanic (e.g. `simulation_core::TOOL_WEAR_PER_USE`):
+/// `0.85` is picked only to make an ahead-of-you patch win a close
+/// ranking call against an otherwise-equidistant one behind/to the side
+/// in a test, not calibrated against any particular "how strong should
+/// facing bias perception be" design target. Deliberately well above
+/// `0.0` (facing is a nudge, never a hard requirement to perceive
+/// something at all — see this project's explicit decision not to build
+/// a vision cone for this).
+const FACING_SALIENCE_BOOST: f32 = 0.85;
+
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
@@ -248,6 +264,77 @@ impl ForagingGrid {
     /// `(from_x, from_y)`, as a perceivable signal — `None` if nothing
     /// is close enough to sense.
     pub fn nearest_within(&self, from_x: u32, from_y: u32, max_range: u32) -> Option<ForageSignal> {
+        self.nearest_within_ranked(from_x, from_y, max_range, |distance, _dx, _dy| distance)
+    }
+
+    /// Same real nearest-patch query as [`nearest_within`](Self::nearest_within),
+    /// but a candidate patch that lies roughly ahead of `facing` (a
+    /// positive dot product between `facing`'s unit step,
+    /// `motor::Direction::delta`, and the patch's own direction vector)
+    /// ranks as if it were [`FACING_SALIENCE_BOOST`] times closer than
+    /// its true distance — `motor::ActionKind::Rotate`'s one real
+    /// behavioral consequence beyond the bare orientation-state change
+    /// itself (see `simulation_core::SimIndividual::facing`'s field
+    /// doc). A much closer patch behind the forager still wins over a
+    /// far one ahead — `facing` only breaks close calls in the
+    /// direction someone is actually looking, it never overrides real
+    /// proximity, and no patch is ever excluded from consideration for
+    /// being behind the forager. This is deliberately not a vision cone
+    /// (an exclusion rule) — a full cone is a larger, riskier sensing
+    /// overhaul than this task's facing-bias is scoped to be.
+    ///
+    /// The real, reported `ForageSignal` for whichever patch wins —
+    /// `direction_x`/`direction_y`/`distance_fraction` — is always its
+    /// true, unbiased position; only *which* patch wins the ranking is
+    /// affected, never what is reported about it once chosen.
+    ///
+    /// Deliberately a separate function, not a new parameter threaded
+    /// onto `nearest_within` itself: that function already has a wide,
+    /// stable call-site footprint across this workspace
+    /// (`experiment-runner`, `region-node`, several integration test
+    /// suites) with no concept of "facing" at all, and none of them
+    /// should be forced to pass one just because `simulation-core`'s
+    /// real tick loop now has a real orientation to offer — the same
+    /// "a deliberate, separately-named reuse, not a silently-widened
+    /// existing signature" precedent `simulation_core::
+    /// qualifies_for_fire_starting` already set for reusing
+    /// `qualifies_for_hunting`'s identical thresholds.
+    pub fn nearest_within_facing_bias(
+        &self,
+        from_x: u32,
+        from_y: u32,
+        max_range: u32,
+        facing: Direction,
+    ) -> Option<ForageSignal> {
+        let (facing_dx, facing_dy) = facing.delta();
+        let (facing_dx, facing_dy) = (facing_dx as f32, facing_dy as f32);
+        self.nearest_within_ranked(from_x, from_y, max_range, move |distance, dx, dy| {
+            let ahead = (dx as f32) * facing_dx + (dy as f32) * facing_dy > 0.0;
+            if ahead {
+                distance * FACING_SALIENCE_BOOST
+            } else {
+                distance
+            }
+        })
+    }
+
+    /// Shared real nearest-patch-selection logic behind both
+    /// [`nearest_within`](Self::nearest_within) and
+    /// [`nearest_within_facing_bias`](Self::nearest_within_facing_bias)
+    /// — only the ranking comparator differs between an unbiased
+    /// nearest-distance query and `Rotate`'s facing-biased one. `rank`
+    /// receives each candidate's real `(distance, dx, dy)` and returns
+    /// the value actually compared to pick a winner; the *returned*
+    /// `ForageSignal` always reports the real, unbiased `distance`/
+    /// direction of whichever patch wins, regardless of what `rank`
+    /// returned for it.
+    fn nearest_within_ranked(
+        &self,
+        from_x: u32,
+        from_y: u32,
+        max_range: u32,
+        rank: impl Fn(f32, i64, i64) -> f32,
+    ) -> Option<ForageSignal> {
         self.patches
             .iter()
             .filter(|p| p.pool.quantity() > 0.0)
@@ -257,7 +344,11 @@ impl ForagingGrid {
                 let distance = ((dx * dx + dy * dy) as f32).sqrt();
                 (distance <= max_range as f32).then_some((distance, dx, dy, p))
             })
-            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+            .min_by(|a, b| {
+                rank(a.0, a.1, a.2)
+                    .partial_cmp(&rank(b.0, b.1, b.2))
+                    .unwrap()
+            })
             .map(|(distance, dx, dy, p)| {
                 let (direction_x, direction_y) = if distance > 0.0 {
                     (dx as f32 / distance, dy as f32 / distance)
@@ -584,6 +675,83 @@ mod tests {
         assert!((0.0..=1.0).contains(&signal.distance_fraction));
         assert!((0.0..=1.0).contains(&signal.abundance_fraction));
         assert!(signal.direction_x.is_finite() && signal.direction_y.is_finite());
+    }
+
+    /// `motor::ActionKind::Rotate`'s one real behavioral consequence
+    /// (beyond the bare `facing` state change itself): two real patches
+    /// at exactly equal distance, one directly ahead of the forager's
+    /// facing and one directly behind — only
+    /// `nearest_within_facing_bias`'s real bias can break this exact
+    /// tie, and it must always break it toward whichever one is ahead,
+    /// never behind. Patches are constructed directly (not via
+    /// `generate`'s RNG-driven placement) specifically to force this
+    /// exact, otherwise near-impossible-to-search-for tie
+    /// deterministically.
+    #[test]
+    fn nearest_within_facing_bias_prefers_the_real_patch_directly_ahead_over_an_equidistant_one_behind(
+    ) {
+        let ahead_of_north = FoodPatch {
+            x: 10,
+            y: 9, // one tile north of (10, 10)
+            pool: ResourcePool::new(ResourceKind::Vegetation, 5.0, 10.0, 0.1),
+        };
+        let behind_of_north = FoodPatch {
+            x: 10,
+            y: 11, // one tile south of (10, 10) — exactly as far away
+            pool: ResourcePool::new(ResourceKind::Vegetation, 5.0, 10.0, 0.1),
+        };
+        let grid = ForagingGrid {
+            patches: vec![behind_of_north, ahead_of_north],
+        };
+
+        let facing_north = grid
+            .nearest_within_facing_bias(10, 10, 5, Direction::North)
+            .expect("a real patch within range must be found");
+        assert_eq!(
+            (facing_north.direction_x, facing_north.direction_y),
+            (0.0, -1.0),
+            "facing North must make the real patch directly ahead win an exact-distance tie \
+             against the one directly behind"
+        );
+
+        let facing_south = grid
+            .nearest_within_facing_bias(10, 10, 5, Direction::South)
+            .expect("a real patch within range must be found");
+        assert_eq!(
+            (facing_south.direction_x, facing_south.direction_y),
+            (0.0, 1.0),
+            "facing South must flip the same real tie toward the other patch instead, proving \
+             this is a real bias toward facing, not a fixed tie-break"
+        );
+    }
+
+    /// The facing bias must never let a patch far ahead beat a much
+    /// closer one behind — it only nudges close calls, it never
+    /// overrides real proximity.
+    #[test]
+    fn nearest_within_facing_bias_never_overrides_a_real_proximity_advantage() {
+        let far_ahead = FoodPatch {
+            x: 10,
+            y: 5, // 5 tiles north — directly ahead, but far
+            pool: ResourcePool::new(ResourceKind::Vegetation, 5.0, 10.0, 0.1),
+        };
+        let close_behind = FoodPatch {
+            x: 10,
+            y: 11, // 1 tile south — directly behind, but much closer
+            pool: ResourcePool::new(ResourceKind::Vegetation, 5.0, 10.0, 0.1),
+        };
+        let grid = ForagingGrid {
+            patches: vec![far_ahead, close_behind],
+        };
+
+        let signal = grid
+            .nearest_within_facing_bias(10, 10, 10, Direction::North)
+            .expect("a real patch within range must be found");
+        assert_eq!(
+            (signal.direction_x, signal.direction_y),
+            (0.0, 1.0),
+            "a much closer patch behind the forager must still win over a far one ahead"
+        );
     }
 
     #[test]
