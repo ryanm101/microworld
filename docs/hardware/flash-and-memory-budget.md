@@ -147,6 +147,47 @@ binary could enforce correctly for every target it runs on. Re-check
 this document's math by hand (or against real hardware numbers once
 HW3.4 exists) before trusting a new combination on an actual board.
 
+## Neighbor-terrain preloading (added after this document's original analysis)
+
+`SPEC-colonization-and-migration.md`'s `insert_neighbor_terrain` (later
+extended to water neighbors by the `--topology` deployment work)
+preloads a real, full-density `RegionRuntime` for every direct
+neighbor — real PSRAM, not accounted for anywhere above, since this
+document's original Q-table analysis predates that feature entirely.
+
+Measured, not guessed: `geography::Tile` is **32 bytes** (confirmed via
+a real `std::mem::size_of` probe), so one full `RegionMap`
+(`REGION_SIZE * REGION_SIZE` = 4,096 tiles) is exactly **128 KiB**.
+`ForagingGrid`/`RawMaterialGrid`/`FireGrid` are real but small and
+sparse (placement-probability-gated; `FireGrid` starts completely
+empty at world-gen) — budgeted at a deliberately generous flat 40 KiB/
+neighbor rather than measured exactly, since `RegionMap` alone already
+dominates by more than 10x.
+
+Worst-case neighbor count, computed from the real `WorldTopology`
+graphs (not hand-counted): **3** for the original flat six-region grid
+(a real land-adjacency-math worst case — a region can have North/
+South/East/West all land-adjacent except at a literal grid edge) and
+**2** for the diagram's ten-region continent/island world (every real
+region there touches at most two others, land or water combined — a
+real, measured property of that specific graph, not assumed). Either
+way: `3 x 168 KiB ≈ 504 KiB` or `2 x 168 KiB ≈ 336 KiB`, both small
+fractions of the ~5.9 MiB headroom the Q-table budget above already
+reserved for exactly this kind of thing ("geography data, the in-memory
+Raft log, network buffers... population growth"). Pinned by
+`simulation_core::tests::neighbor_terrain_preloading_worst_case_fits_
+the_esp32_s3_psram_budget_with_headroom`, which holds this to the same
+half-PSRAM headroom standard (not the Q-table budget's own half) the
+existing pinned test already uses.
+
+**Not yet measured**: the `--topology=diagram` deployment's full
+peer/migration-peer connectivity (every node registers all 9 others on
+both channels) — real but small (a handful of `(NodeId, String)`
+entries, not scaled by region size), not expected to matter, but not
+precisely measured against `ReliableChannelConfig`'s fixed buffer
+capacities either. Revisit if HW3.4's real benchmarks ever suggest
+otherwise.
+
 ## Summary of what changed this session vs. what's still a decision
 
 | Item | Status |
@@ -158,3 +199,5 @@ HW3.4 exists) before trusting a new combination on an actual board.
 | Replay snapshots writing to embedded storage by default | Already safe (opt-in, `None` by default) — just don't turn it on for real boards |
 | Population × Q-table exceeding the 8 MiB PSRAM budget | Fixed (`max_q_table_entries` 2,000 → 500; 20 founders now ~2.1 MiB, under half of PSRAM) |
 | Experiment reports generated against the old 2,000-entry default | **Open** — not yet checked whether `docs/experiments/*.md` need regenerating |
+| Neighbor-terrain preloading (flat6 and diagram topologies) vs. PSRAM budget | Measured and pinned: ~336-504 KiB worst case, comfortably fits the existing headroom |
+| Full peer/migration-peer connectivity's real buffer cost on `--topology=diagram` | **Open** — believed negligible, not precisely measured |

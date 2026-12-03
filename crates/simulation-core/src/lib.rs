@@ -3833,6 +3833,88 @@ mod tests {
         }
     }
 
+    // --- Real-hardware memory budget: neighbor-terrain preloading ---
+
+    /// `region-node`'s `insert_neighbor_terrain` (SPEC-colonization-and-
+    /// migration.md Task M1.1, extended to water neighbors by this
+    /// session's `--topology` deployment work) preloads a real, full-
+    /// density `RegionRuntime` for every direct neighbor — real memory,
+    /// not free, and never checked against the ESP32-S3's real 8 MiB
+    /// PSRAM budget until now (`docs/hardware/flash-and-memory-
+    /// budget.md`'s own analysis predates neighbor-terrain preloading
+    /// entirely — it only ever budgeted Q-tables). `geography::Tile`'s
+    /// real measured size (32 bytes, confirmed via a throwaway
+    /// `size_of` probe, not guessed) times `REGION_SIZE * REGION_SIZE`
+    /// is `RegionMap`'s own dominant, exact heap cost; `ForagingGrid`/
+    /// `RawMaterialGrid`/`FireGrid` are real but comparatively small
+    /// (sparse, placement-probability-gated, and `FireGrid` starts
+    /// completely empty at world-gen) — included here as a documented,
+    /// deliberately generous flat estimate per neighbor, not measured
+    /// exactly, since `RegionMap` alone already dominates the total by
+    /// more than 10x.
+    ///
+    /// The worst-case neighbor count is computed from the real
+    /// `WorldTopology::diagram_reference()` graph itself (not hand-
+    /// counted and hard-coded, so this can never silently drift out of
+    /// sync with a future edit to that topology) — every region's real
+    /// land-edge-count plus water-edge-count, maximized over all 10
+    /// regions.
+    #[test]
+    fn neighbor_terrain_preloading_worst_case_fits_the_esp32_s3_psram_budget_with_headroom() {
+        const REGION_MAP_TILE_BYTES: usize = 32; // geography::Tile, measured via std::mem::size_of
+        const REGION_MAP_BYTES: usize =
+            REGION_MAP_TILE_BYTES * (REGION_SIZE * REGION_SIZE) as usize;
+        // Deliberately generous flat per-neighbor estimate for
+        // ForagingGrid/RawMaterialGrid/FireGrid combined — not measured
+        // exactly (see this test's own doc comment for why RegionMap's
+        // exact cost already dominates enough that a precise number
+        // here wouldn't change the conclusion).
+        const SPARSE_GRIDS_ESTIMATE_BYTES: usize = 40_000;
+        const PER_NEIGHBOR_BYTES: usize = REGION_MAP_BYTES + SPARSE_GRIDS_ESTIMATE_BYTES;
+
+        let topology = WorldTopology::diagram_reference();
+        let max_neighbor_count = (0..10)
+            .map(|index| {
+                let region = identifiers::RegionId::new(index);
+                [
+                    Direction::North,
+                    Direction::South,
+                    Direction::East,
+                    Direction::West,
+                ]
+                .iter()
+                    .filter(|&&direction| {
+                        topology.neighbor(region, direction).is_some()
+                            || topology.water_neighbor(region, direction).is_some()
+                    })
+                    .count()
+            })
+            .max()
+            .expect("diagram_reference always has at least one region");
+
+        const ESP32_S3_PSRAM_BYTES: usize = 8 * 1024 * 1024;
+        // Same half-PSRAM headroom standard brain-tabular's own pinned
+        // ESP32 test already holds Q-tables to — neighbor-terrain
+        // preloading must fit in the *other* half alongside the
+        // consensus log/network buffers/population growth that half
+        // was always meant to cover, not eat into the Q-table budget's
+        // own already-tight half.
+        const HEADROOM_BUDGET_BYTES: usize = ESP32_S3_PSRAM_BYTES / 2;
+
+        let worst_case_total = PER_NEIGHBOR_BYTES * max_neighbor_count;
+
+        assert!(
+            worst_case_total < HEADROOM_BUDGET_BYTES,
+            "worst case {max_neighbor_count} preloaded neighbors x {:.1} KiB each = {:.2} MiB \
+             -- must stay comfortably under the {:.0} MiB non-Q-table half of the ESP32-S3's \
+             {} MiB PSRAM",
+            PER_NEIGHBOR_BYTES as f64 / 1024.0,
+            worst_case_total as f64 / (1024.0 * 1024.0),
+            HEADROOM_BUDGET_BYTES as f64 / (1024.0 * 1024.0),
+            ESP32_S3_PSRAM_BYTES / (1024 * 1024),
+        );
+    }
+
     fn grid_with_a_guaranteed_patch(
         region: &RegionMap,
         seed: u64,
