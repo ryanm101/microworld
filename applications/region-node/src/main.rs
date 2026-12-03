@@ -1181,6 +1181,12 @@ impl RegionPopulation {
                 strongest_signal_outcome_strength,
                 recently_injured,
                 recently_attacked_by_predator,
+                // Real, direct fact from this exact tick's
+                // `simulation_core::apply_tick_biology` call (via
+                // `advance_individual_one_tick`) — see
+                // `chronicle::IndividualSnapshot::recently_dehydrated`'s
+                // own doc comment.
+                recently_dehydrated: outcome.dehydration_fatal,
             });
         }
         // Without this, every founder is a fixed, non-renewable
@@ -3395,6 +3401,7 @@ mod tests {
                         chronicle::DeathCause::Exhaustion => "Exhaustion",
                         chronicle::DeathCause::Injury => "Injury",
                         chronicle::DeathCause::Predation => "Predation",
+                        chronicle::DeathCause::Dehydration => "Dehydration",
                         chronicle::DeathCause::OldAge => "OldAge",
                         chronicle::DeathCause::Unknown => "Unknown",
                     };
