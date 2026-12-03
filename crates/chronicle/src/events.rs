@@ -192,6 +192,25 @@ pub struct IndividualSnapshot {
     /// tick. `DeathCause::Injury` is therefore now reachable from real
     /// gameplay, not just from this file's own unit tests.
     pub recently_injured: bool,
+    /// Whether a real `ecology::PredatorGrid`-driven predator attack
+    /// landed on this individual at this exact tick — Task N2.3
+    /// (`SPEC-nature-predators-and-nightfall.md`), the direct, non-
+    /// inferred signal [`infer_death_cause`] now checks *before*
+    /// [`recently_injured`] (see that function's doc comment for the
+    /// exact priority reasoning). This is a genuinely different real
+    /// fact from `recently_injured`: a predator is plain position-and-
+    /// state world data, never an `IndividualId`-bearing
+    /// `SimIndividual` (see `ecology::predators`'s own module doc), so
+    /// a predator attack can never produce a `social::
+    /// InteractionKind::Injury` `interaction_history` record the way a
+    /// `Strike` does — this field is set directly from
+    /// `simulation_core::apply_tick_predators`'s own returned
+    /// `Vec<IndividualId>` of who it actually hit this tick, the same
+    /// "a caller hands chronicle the real fact it already computed, not
+    /// a richer type" discipline every other field on this struct
+    /// already follows (see this file's module doc, "Detection
+    /// architecture").
+    pub recently_attacked_by_predator: bool,
 }
 
 /// Infers why an individual died from only its final `BiologicalState`
@@ -238,10 +257,27 @@ pub struct IndividualSnapshot {
 /// condition holds and no recent injury is known — a safety net for a
 /// health-zeroing mechanism this project doesn't have today, not a
 /// case real `region-node` state can currently reach.
+///
+/// **`Predation` takes priority over `Injury`**, checked first, for the
+/// same reason `Injury` itself takes priority over the indirect
+/// metabolic inference below it: `recently_attacked_by_predator` is a
+/// real, direct fact tagged at the moment of attack (Task N2.3,
+/// `simulation_core::apply_tick_predators`'s own returned victim list),
+/// never an inference — the single most specific, most direct signal
+/// available always wins over a less direct one. A fatal predator
+/// attack can never also be tagged `Injury`: `recently_attacked_by_predator`
+/// and `recently_injured` are set from two structurally distinct real
+/// facts (a `PredatorGrid` hit vs. a `social::InteractionKind::Injury`
+/// `interaction_history` record — see both fields' own doc comments), so
+/// there is no ambiguity to resolve between them beyond this priority
+/// order, which only matters for the (today unreachable, since nothing
+/// currently lets a predator-killed individual also register a `Strike`
+/// at the same tick) hypothetical case both are simultaneously true.
 pub fn infer_death_cause(
     biology: &BiologicalState,
     lifespan_ticks: f32,
     recently_injured: bool,
+    recently_attacked_by_predator: bool,
 ) -> DeathCause {
     if biology.health() > 0.0 {
         // `health() > 0.0` already proves the cause wasn't a health-
@@ -260,6 +296,9 @@ pub fn infer_death_cause(
         } else {
             DeathCause::Unknown
         };
+    }
+    if recently_attacked_by_predator {
+        return DeathCause::Predation;
     }
     if recently_injured {
         return DeathCause::Injury;
@@ -325,8 +364,12 @@ pub fn detect_events(
             });
         }
         if death_ticks.get(&entry.individual) == Some(&tick) {
-            let cause =
-                infer_death_cause(&entry.biology, entry.lifespan_ticks, entry.recently_injured);
+            let cause = infer_death_cause(
+                &entry.biology,
+                entry.lifespan_ticks,
+                entry.recently_injured,
+                entry.recently_attacked_by_predator,
+            );
             events.push(Event::IndividualDied {
                 individual: entry.individual,
                 cause,
@@ -443,10 +486,15 @@ impl SustainableHarvestTracker {
 /// inspection, not invented): `biology::metabolism::
 /// apply_metabolic_consequences` drains health from sustained hunger
 /// (`Starvation`) or sustained energy deficit (`Exhaustion`);
-/// `social::interaction::inflict_injury` drains health directly
-/// (`Injury`); `BiologicalState::advance_age` kills once `age_ticks`
-/// reaches the individual's inherited `lifespan_ticks` (`OldAge`).
-/// `applications/region-node`'s own doc comment on
+/// `social::interaction::inflict_injury` drains health directly, called
+/// either from a `Strike` (`Injury`) or from a real
+/// `ecology::PredatorGrid` attack (`Predation` — Task N2.3,
+/// `SPEC-nature-predators-and-nightfall.md`; see
+/// [`IndividualSnapshot::recently_attacked_by_predator`]'s doc comment
+/// for how this is tagged from the real attack fact itself, not
+/// inferred after the fact); `BiologicalState::advance_age` kills once
+/// `age_ticks` reaches the individual's inherited `lifespan_ticks`
+/// (`OldAge`). `applications/region-node`'s own doc comment on
 /// `RegionPopulation::CORPSE_RETENTION_TICKS` states plainly that "no
 /// cause-of-death tracking" exists yet — so this enum is not read from
 /// any existing field; it is the real, honestly-scoped set of
@@ -473,6 +521,17 @@ pub enum DeathCause {
     Starvation,
     Exhaustion,
     Injury,
+    /// A fatal real `ecology::PredatorGrid` attack — Task N2.3
+    /// (`SPEC-nature-predators-and-nightfall.md`), tagged from the real,
+    /// direct attack fact itself
+    /// (`IndividualSnapshot::recently_attacked_by_predator`), never
+    /// inferred after the fact the way `Starvation`/`Exhaustion` are —
+    /// see [`infer_death_cause`]'s doc comment for the exact priority
+    /// this takes over `Injury`. Closes this session's very first
+    /// corpse-retention design intention ("let dead individuals provide
+    /// fear — depending on death/location — e.g. if killed by a
+    /// predator... starvation/old age should have no such effect").
+    Predation,
     OldAge,
     Unknown,
 }
@@ -660,6 +719,7 @@ mod tests {
             DeathCause::Starvation,
             DeathCause::Exhaustion,
             DeathCause::Injury,
+            DeathCause::Predation,
             DeathCause::OldAge,
             DeathCause::Unknown,
         ];
@@ -703,6 +763,7 @@ mod tests {
             crafted_object: false,
             strongest_signal_outcome_strength: None,
             recently_injured: false,
+            recently_attacked_by_predator: false,
         }
     }
 
@@ -901,7 +962,10 @@ mod tests {
             1.0,
             "old age must leave health untouched — that's what makes this deterministic"
         );
-        assert_eq!(infer_death_cause(&bio, lifespan, false), DeathCause::OldAge);
+        assert_eq!(
+            infer_death_cause(&bio, lifespan, false, false),
+            DeathCause::OldAge
+        );
     }
 
     #[test]
@@ -917,7 +981,7 @@ mod tests {
         assert!(!bio.is_alive(), "sustained max hunger must eventually kill");
         assert!(bio.energy() >= config.exhaustion_onset_energy, "energy must stay clear of its own onset in this fixture");
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, false),
+            infer_death_cause(&bio, 1_000_000.0, false, false),
             DeathCause::Starvation
         );
     }
@@ -935,7 +999,7 @@ mod tests {
         assert!(!bio.is_alive(), "sustained zero energy must eventually kill");
         assert!(bio.hunger() <= config.starvation_onset_hunger, "hunger must stay clear of its own onset in this fixture");
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, false),
+            infer_death_cause(&bio, 1_000_000.0, false, false),
             DeathCause::Exhaustion
         );
     }
@@ -955,7 +1019,7 @@ mod tests {
         assert!(bio.hunger() > config.starvation_onset_hunger);
         assert!(bio.energy() < config.exhaustion_onset_energy);
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, false),
+            infer_death_cause(&bio, 1_000_000.0, false, false),
             DeathCause::Unknown,
             "a single snapshot cannot disambiguate two simultaneously-active deficits"
         );
@@ -973,7 +1037,7 @@ mod tests {
         assert!(bio.hunger() <= config.starvation_onset_hunger);
         assert!(bio.energy() >= config.exhaustion_onset_energy);
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, false),
+            infer_death_cause(&bio, 1_000_000.0, false, false),
             DeathCause::Unknown
         );
     }
@@ -984,7 +1048,7 @@ mod tests {
         social::inflict_injury(&mut bio, 1.0).unwrap();
         assert!(!bio.is_alive());
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, true),
+            infer_death_cause(&bio, 1_000_000.0, true, false),
             DeathCause::Injury
         );
     }
@@ -999,9 +1063,84 @@ mod tests {
         social::inflict_injury(&mut bio, 1.0).unwrap();
         assert!(!bio.is_alive());
         assert_eq!(
-            infer_death_cause(&bio, 1_000_000.0, true),
+            infer_death_cause(&bio, 1_000_000.0, true, false),
             DeathCause::Injury
         );
+    }
+
+    // --- Task N2.3: DeathCause::Predation ---
+
+    /// Acceptance criterion: "a fatal predator attack produces a real,
+    /// correctly-tagged `DeathCause::Predation`, distinguishable from
+    /// `Injury`/`Unknown`." A real fatal `social::inflict_injury` call
+    /// (the exact same function a predator attack uses — see
+    /// `simulation_core::apply_tick_predators`'s doc comment) with
+    /// `recently_attacked_by_predator: true` and `recently_injured:
+    /// false` must tag `Predation`, not `Injury` or `Unknown`.
+    #[test]
+    fn infer_death_cause_predation_from_a_real_fatal_predator_attack() {
+        let mut bio = BiologicalState::founder(Sex::Female);
+        social::inflict_injury(&mut bio, 1.0).unwrap();
+        assert!(!bio.is_alive());
+        assert_eq!(
+            infer_death_cause(&bio, 1_000_000.0, false, true),
+            DeathCause::Predation
+        );
+    }
+
+    /// `Predation` must win over `Injury` when (hypothetically) both
+    /// direct signals are simultaneously true — see
+    /// `infer_death_cause`'s doc comment for why this priority order is
+    /// chosen, even though real `region-node` state cannot currently
+    /// make both true on the same individual on the same tick.
+    #[test]
+    fn infer_death_cause_prefers_predation_over_injury_when_both_direct_signals_are_present() {
+        let mut bio = BiologicalState::founder(Sex::Male);
+        social::inflict_injury(&mut bio, 1.0).unwrap();
+        assert!(!bio.is_alive());
+        assert_eq!(
+            infer_death_cause(&bio, 1_000_000.0, true, true),
+            DeathCause::Predation
+        );
+    }
+
+    /// `Predation` must also win over the indirect metabolic inference
+    /// — the same "direct signal beats indirect inference" discipline
+    /// `infer_death_cause_prefers_the_direct_injury_signal_over_the_indirect_metabolic_inference`
+    /// already proves for `Injury`.
+    #[test]
+    fn infer_death_cause_prefers_predation_over_the_indirect_metabolic_inference() {
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_hunger(1.0).unwrap();
+        social::inflict_injury(&mut bio, 1.0).unwrap();
+        assert!(!bio.is_alive());
+        assert_eq!(
+            infer_death_cause(&bio, 1_000_000.0, false, true),
+            DeathCause::Predation
+        );
+    }
+
+    /// `detect_events` end-to-end: a real `IndividualSnapshot` whose
+    /// `recently_attacked_by_predator` is `true` at the moment of death
+    /// must produce `Event::IndividualDied { cause: DeathCause::Predation,
+    /// .. }` — not just `infer_death_cause` in isolation.
+    #[test]
+    fn detect_events_tags_a_fatal_predator_attack_as_predation_not_injury_or_unknown() {
+        let id = individual(1);
+        let mut dead = alive_snapshot(id);
+        social::inflict_injury(&mut dead.biology, 1.0).unwrap();
+        assert!(!dead.biology.is_alive());
+        dead.recently_attacked_by_predator = true;
+
+        let mut death_ticks = HashMap::new();
+        death_ticks.insert(id, 5);
+
+        let events = detect_events(&[dead], &death_ticks, 5);
+        assert_eq!(events.len(), 1);
+        match events[0] {
+            Event::IndividualDied { cause, .. } => assert_eq!(cause, DeathCause::Predation),
+            _ => panic!("expected IndividualDied"),
+        }
     }
 
     // --- Task D3.1: SustainableHarvestObserved detection ---
