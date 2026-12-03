@@ -7,6 +7,7 @@ edition.workspace = true
 serde.workspace = true
 geography = { path = "../geography" }
 materials = { path = "../materials" }
+motor = { path = "../motor" }
 
 [dev-dependencies]
 identifiers = { path = "../identifiers" }

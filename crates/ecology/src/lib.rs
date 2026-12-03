@@ -17,6 +17,9 @@ pub use raw_materials::{RawMaterialConfig, RawMaterialGrid};
 mod fire;
 pub use fire::{FireConfig, FireGrid};
 
+mod predators;
+pub use predators::{PredatorConfig, PredatorGrid};
+
 /// Resource types (SPEC-survival-learning.md §17.1's list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ResourceKind {
