@@ -447,6 +447,65 @@ pub fn qualifies_for_fire_starting(props: &materials::MaterialProperties) -> boo
 /// same documented status as every other constant in this file.
 pub const WOOD_FUEL_PER_IGNITION: f32 = 1.0;
 
+/// Durability cost of one real tool-qualified use, applied by
+/// [`SimIndividual::wear_held_object`] — this task's real wear
+/// mechanism for `materials::MaterialProperties::durability` (a real,
+/// already-volume-weighted field — see `materials::interactions::
+/// combine`'s own doc comment — that nothing previously read). The two
+/// real call sites are [`advance_individual_one_tick`]'s hunting-tool-
+/// qualified `Ingest` (`IngestOutcome::tool_assisted_hunt_succeeded`)
+/// and [`try_ignite_fire`]'s real ignition; both apply this exact same
+/// value, deliberately not two separately-tuned constants, since
+/// neither call site has any real data suggesting hunting should wear a
+/// tool down faster or slower than fire-starting does.
+///
+/// **Placeholder, uncalibrated**, same documented status as every
+/// other constant in this file (`MINIMUM_HUNTING_SHARPNESS`,
+/// `WOOD_FUEL_PER_IGNITION`, `BASE_HUNTED_INGEST_EFFORT_COST`): `0.1`
+/// is picked only so a held tool visibly wears down and eventually
+/// breaks across a handful of real uses, not calibrated against any
+/// particular "how many hunts should a tool survive" design target. At
+/// this value, a typical Highland-sourced tool
+/// (`ecology::raw_materials::material_range_for`'s own Highland
+/// `durability` range of `0.6..0.9` — the terrain most likely to
+/// actually qualify for hunting in the first place, per
+/// [`MINIMUM_HUNTING_SHARPNESS`]'s doc comment) survives roughly 6-9
+/// real tool-qualified uses before breaking.
+pub const TOOL_WEAR_PER_USE: f32 = 0.1;
+
+/// Applies one real tool-use's wear to a held object's `durability`.
+/// Deliberately a free function over plain `materials::
+/// MaterialProperties` values, not a method tied to `SimIndividual` or
+/// to any particular action — general enough for any future real
+/// tool-consuming call site to reuse unchanged (e.g.
+/// SPEC-world-topology-and-seafaring.md's not-yet-built
+/// `qualifies_for_sailing` boat-wear hook), the same "one general
+/// mechanism, not one hand-written per call site" discipline
+/// `materials::apply_effort_multiplier` already models for effort
+/// scaling.
+///
+/// Returns `None` once `wear` drives `durability` to `<= 0.0` (the tool
+/// breaks) and `Some` with the reduced value otherwise. The subtraction
+/// is clamped at `0.0` before the comparison so this can never produce
+/// a negative `durability` — `materials::properties::MaterialProperties`
+/// itself would reject one were this to go through `::new` (it
+/// deliberately doesn't, to avoid re-validating fields `combine`/
+/// `separate` already guaranteed finite and non-negative).
+pub fn apply_tool_wear(
+    held: materials::MaterialProperties,
+    wear: f32,
+) -> Option<materials::MaterialProperties> {
+    let durability = (held.durability - wear).max(0.0);
+    if durability <= 0.0 {
+        None
+    } else {
+        Some(materials::MaterialProperties {
+            durability,
+            ..held
+        })
+    }
+}
+
 /// Base energy cost of successfully processing (butchering/preparing)
 /// a hunted-tier (`ResourceKind::is_hunted`) `Ingest` — the "effort"
 /// `materials::apply_effort_multiplier` scales down continuously as a
@@ -1266,6 +1325,40 @@ impl SimIndividual {
             _ => Ok(ManipulateOutcome::NoCombination),
         }
     }
+
+    /// Applies real tool-use wear to this individual's held object —
+    /// the single gated mutation point for wear, same "single gated
+    /// mutation point" discipline `held_object`'s own field doc
+    /// documents for every other write to this slot. Called by
+    /// [`advance_individual_one_tick`] after a real hunting-tool-
+    /// qualified `Ingest` (`IngestOutcome::tool_assisted_hunt_succeeded`)
+    /// and by [`try_ignite_fire`] after a real fire-starting ignition —
+    /// see [`TOOL_WEAR_PER_USE`]'s doc comment for the shared magnitude
+    /// both call sites apply. A no-op if nothing is currently held.
+    ///
+    /// **Design call: a broken tool is destroyed, not dropped back into
+    /// the environment.** `Release`/`Manipulate`'s `separate` both
+    /// reuse `RawMaterialGrid::place_at`'s "lost and found" placement
+    /// for an object a *living* individual deliberately lets go of —
+    /// but `qualifies_for_hunting`/`qualifies_for_fire_starting` never
+    /// check `durability` at all (by design, see their own doc
+    /// comments), so a durability-`0.0` object placed back into the
+    /// world would still *pass* either check if another individual
+    /// grasped it, and would then immediately break again on its very
+    /// next real use — an indefinitely re-graspable "broken" tool is a
+    /// worse, more confusing inconsistency than a tool that simply
+    /// stops existing once it physically can't be used any further. No
+    /// durability floor is added to either `qualifies_for_*` predicate
+    /// to compensate: removing the object from `held_object` entirely
+    /// is sufficient on its own to make `qualifies_for_hunting` fail on
+    /// the next attempt (`None.map(..)` already defaults to `false` —
+    /// see `apply_tick_biology`'s `may_ingest` derivation), so there is
+    /// no real behavior gap a floor would need to close.
+    pub fn wear_held_object(&mut self, wear: f32) {
+        if let Some(held) = self.held_object {
+            self.held_object = apply_tool_wear(held, wear);
+        }
+    }
 }
 
 /// What a `Manipulate` action actually did, once evaluated through
@@ -1910,6 +2003,13 @@ fn apply_tick_discovery(
                     .place_at(individual.position.x, individual.position.y, released);
             }
             let fire_ignited = try_ignite_fire(individual, region);
+            // Task's real durability wear site (b): a real ignition
+            // just consumed a held fire-starting tool's structural
+            // integrity exactly as hunting does below — see
+            // `TOOL_WEAR_PER_USE`'s doc comment.
+            if fire_ignited {
+                individual.wear_held_object(TOOL_WEAR_PER_USE);
+            }
             (combined, fire_ignited)
         }
         _ => (false, false),
@@ -3058,6 +3158,18 @@ pub fn advance_individual_one_tick(
             ingest_outcome.consumed,
             tick,
         );
+    }
+    // Task's real durability wear site (a): a real hunting-tool-
+    // qualified `Ingest` just consumed a held tool's structural
+    // integrity — see `TOOL_WEAR_PER_USE`'s doc comment. Checked
+    // *after* `apply_tick_biology` returns rather than threading a
+    // mutable `held_object` reference into that function: `held_object`
+    // is already read once, by value, before that call (see
+    // `held_object` above) — the exact same real fact
+    // `tool_assisted_hunt_succeeded` reports is derived from, so there
+    // is no race between what qualified the hunt and what wears here.
+    if ingest_outcome.tool_assisted_hunt_succeeded {
+        individual.wear_held_object(TOOL_WEAR_PER_USE);
     }
     let after = individual.biology;
 
@@ -5116,6 +5228,98 @@ mod tests {
         assert!(!outcome.scavenged_carrion);
     }
 
+    // --- Real durability wear/breakage (previously-dormant
+    // `materials::MaterialProperties::durability`) ---
+
+    /// Task's real wear site (a) and its real consequence: a tool used
+    /// repeatedly for hunting wears down and eventually breaks, after
+    /// which the individual can no longer qualify for a hunt at all —
+    /// proven end to end through the real `advance_individual_one_tick`
+    /// tick loop against a real `RegionRuntime`, same bar the
+    /// qualifying/non-qualifying tests above already meet, not just a
+    /// direct call to `SimIndividual::wear_held_object`/
+    /// `apply_tool_wear` in isolation.
+    #[test]
+    fn repeated_hunting_wears_down_and_eventually_breaks_the_tool_through_the_real_tick_loop() {
+        let region_id = RegionId::new(0);
+        let (runtime, position) = region_runtime_with_a_guaranteed_patch_of_kind(
+            region_id,
+            1,
+            ResourceKind::AnimalBiomass,
+        );
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+
+        // Qualifies for hunting (sharpness/hardness comfortably over
+        // both floors), but with only enough durability to survive a
+        // couple of real tool-qualified hunts before TOOL_WEAR_PER_USE
+        // breaks it.
+        let fragile_tool = materials::MaterialProperties::new(1.0, 1.0, 0.8, 0.9, 0.0, 0.25)
+            .expect("fixed sample values are always valid");
+        assert!(qualifies_for_hunting(&fragile_tool));
+
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Ingest,
+            Some(fragile_tool),
+            position,
+        );
+
+        let mut successful_hunts = 0;
+        for _ in 0..10 {
+            if individual.held_object().is_none() {
+                break;
+            }
+            let outcome = advance_individual_one_tick(
+                &mut individual,
+                &mut regions,
+                &RegionGridLayout::default(),
+                &BoundaryConfig::default(),
+                &MetabolicConfig::default(),
+                0,
+            );
+            if outcome.tool_assisted_hunt_succeeded {
+                successful_hunts += 1;
+            }
+        }
+
+        assert!(
+            successful_hunts >= 2,
+            "a fragile tool must survive at least its first couple of real qualifying hunts \
+             before wear breaks it, got {successful_hunts}"
+        );
+        assert_eq!(
+            individual.held_object(),
+            None,
+            "a tool worn past zero durability must be removed from held_object entirely, not \
+             left behind at some non-positive durability value"
+        );
+
+        // The real, observable consequence: with no held object left,
+        // the next attempt can no longer qualify for a live hunted
+        // Ingest at all — the exact same hard-failure shape the
+        // no-tool-at-all case already has.
+        let before_hunger = individual.biology.hunger();
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+        assert!(
+            !outcome.tool_assisted_hunt_succeeded,
+            "once the tool has broken, there is nothing left for qualifies_for_hunting to check \
+             and the hunt must hard-fail"
+        );
+        assert!(
+            (individual.biology.hunger() - (before_hunger + METABOLIC_HUNGER_PER_TICK)).abs()
+                < 1e-6,
+            "a hard-failed hunt after the tool broke must move hunger only by passive drift"
+        );
+    }
+
     // --- Task T3.2: cooking's real mechanical effect ---
 
     /// The pure cook-or-burn roll must return the exact same answer for
@@ -5748,6 +5952,84 @@ mod tests {
             after < before,
             "igniting a fire must consume real Wood from the real patch: before={before}, \
              after={after}"
+        );
+    }
+
+    /// Task's real wear site (b): a real ignition must actually reduce
+    /// the held fire-starting tool's durability by `TOOL_WEAR_PER_USE`
+    /// — the second real wear-consuming consequence, proven end to end
+    /// alongside the hunting one above.
+    #[test]
+    fn igniting_a_fire_wears_the_held_tools_durability() {
+        let region_id = RegionId::new(0);
+        let (runtime, position) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 1, ResourceKind::Wood);
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+
+        let held = qualifying_held_object();
+        let mut individual =
+            discovery_test_individual(region_id, ActionKind::Manipulate, Some(held), position);
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+        assert!(outcome.fire_ignited);
+
+        let after = individual
+            .held_object()
+            .expect("held.durability (1.0) comfortably survives one real wear application");
+        assert!(
+            (after.durability - (held.durability - TOOL_WEAR_PER_USE)).abs() < 1e-6,
+            "a real ignition must wear the held tool's durability down by exactly \
+             TOOL_WEAR_PER_USE: before={}, after={}",
+            held.durability,
+            after.durability
+        );
+    }
+
+    /// A tool worn down to exactly `TOOL_WEAR_PER_USE` of durability is
+    /// destroyed outright by one more real ignition, not left behind at
+    /// some non-positive value — see
+    /// `SimIndividual::wear_held_object`'s doc comment for why
+    /// destruction, not `RawMaterialGrid::place_at`, is the chosen
+    /// consequence.
+    #[test]
+    fn igniting_a_fire_with_a_nearly_spent_tool_breaks_it_entirely() {
+        let region_id = RegionId::new(0);
+        let (runtime, position) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 1, ResourceKind::Wood);
+        let mut regions = HashMap::new();
+        regions.insert(region_id, runtime);
+
+        let nearly_spent =
+            materials::MaterialProperties::new(1.0, 1.0, 0.8, 0.9, 0.0, TOOL_WEAR_PER_USE)
+                .expect("fixed sample values are always valid");
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Manipulate,
+            Some(nearly_spent),
+            position,
+        );
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+        assert!(outcome.fire_ignited);
+        assert_eq!(
+            individual.held_object(),
+            None,
+            "a tool worn to exactly 0.0 durability must be removed from held_object entirely"
         );
     }
 
