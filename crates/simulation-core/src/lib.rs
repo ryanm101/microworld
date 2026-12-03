@@ -1230,14 +1230,71 @@ pub enum ManipulateOutcome {
     },
 }
 
-/// The first passable tile in a region, used as every founder's
-/// starting position (deterministic — same region always yields the
-/// same start).
+/// The first passable tile in a region, scanning from `(0, 0)`
+/// row-major. Deterministic (same region always yields the same tile),
+/// but concentrated at whatever corner the scan happens to reach
+/// first — almost always the region's actual edge, since `(0, 0)`
+/// itself is on the boundary. No longer used for founder/newborn
+/// placement (see [`central_passable_tile`]'s own doc comment for
+/// why) — kept for any caller that genuinely wants "some deterministic
+/// passable tile," not a central one.
 pub fn first_passable_tile(region: &RegionMap) -> LocalPosition {
     for y in 0..REGION_SIZE {
         for x in 0..REGION_SIZE {
             if region.tile_at(x, y).terrain.is_passable() {
                 return LocalPosition { x, y };
+            }
+        }
+    }
+    panic!("a generated region must contain at least one passable tile");
+}
+
+/// The passable tile closest to a region's geometric center, used as
+/// every founder's (and newborn's) starting position.
+///
+/// Replaces [`first_passable_tile`] for this purpose — that function's
+/// `(0, 0)`-row-major scan almost always lands on the region's literal
+/// edge (`(0, 0)` is itself a boundary corner), which was harmless
+/// before `SPEC-colonization-and-migration.md` wired real cross-region
+/// migration, but became a real, measured problem once it did: a live
+/// 6-region deployment showed every founder in a region starting
+/// already standing at a legal crossing point, and a large,
+/// uncoordinated fraction of them wandering across it within the first
+/// few ticks — one real tick loop observed three of six regions
+/// reduced to zero population within 5 ticks, permanently (an empty
+/// region has nothing left to ever repopulate it). Starting at the
+/// center instead means a founder's first real `Move` toward any
+/// boundary takes many real ticks to arrive, by which point real
+/// learning/dispersal (not a simultaneous edge-standing coincidence)
+/// is what actually drives any real migration.
+///
+/// Searches outward in expanding square rings (Chebyshev distance)
+/// from `(REGION_SIZE / 2, REGION_SIZE / 2)`, each ring scanned in a
+/// fixed, deterministic order — same region always yields the same
+/// tile, and the result is never farther from center than the nearest
+/// real passable tile actually is.
+pub fn central_passable_tile(region: &RegionMap) -> LocalPosition {
+    let center_x = (REGION_SIZE / 2) as i64;
+    let center_y = (REGION_SIZE / 2) as i64;
+    let max_radius = REGION_SIZE as i64;
+    for radius in 0..=max_radius {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                // Only the current ring's boundary — interior offsets
+                // were already covered by a smaller `radius` on an
+                // earlier iteration of the outer loop.
+                if dx.abs().max(dy.abs()) != radius {
+                    continue;
+                }
+                let x = center_x + dx;
+                let y = center_y + dy;
+                if x < 0 || y < 0 || x >= REGION_SIZE as i64 || y >= REGION_SIZE as i64 {
+                    continue;
+                }
+                let (x, y) = (x as u32, y as u32);
+                if region.tile_at(x, y).terrain.is_passable() {
+                    return LocalPosition { x, y };
+                }
             }
         }
     }
@@ -2892,6 +2949,57 @@ mod tests {
     use super::*;
     use biology::Sex;
     use motor::Direction;
+
+    // --- central_passable_tile ---
+
+    #[test]
+    fn central_passable_tile_is_deterministic_for_the_same_region() {
+        let region = RegionRuntime::generate(1, RegionId::new(0)).map;
+        assert_eq!(
+            central_passable_tile(&region),
+            central_passable_tile(&region)
+        );
+    }
+
+    #[test]
+    fn central_passable_tile_is_always_a_real_passable_tile() {
+        for seed in 1..20 {
+            let region = RegionRuntime::generate(seed, RegionId::new(0)).map;
+            let tile = central_passable_tile(&region);
+            assert!(
+                region.tile_at(tile.x, tile.y).terrain.is_passable(),
+                "seed {seed}: central_passable_tile returned an impassable tile"
+            );
+        }
+    }
+
+    #[test]
+    fn central_passable_tile_never_lands_further_from_center_than_the_nearest_real_passable_tile(
+    ) {
+        let center = (REGION_SIZE / 2) as i64;
+        for seed in 1..20 {
+            let region = RegionRuntime::generate(seed, RegionId::new(0)).map;
+            let found = central_passable_tile(&region);
+            let found_distance = (found.x as i64 - center)
+                .abs()
+                .max((found.y as i64 - center).abs());
+            let mut true_nearest = i64::MAX;
+            for y in 0..REGION_SIZE {
+                for x in 0..REGION_SIZE {
+                    if region.tile_at(x, y).terrain.is_passable() {
+                        let distance =
+                            (x as i64 - center).abs().max((y as i64 - center).abs());
+                        true_nearest = true_nearest.min(distance);
+                    }
+                }
+            }
+            assert_eq!(
+                found_distance, true_nearest,
+                "seed {seed}: central_passable_tile found distance {found_distance} from \
+                 center, but the true nearest passable tile is at distance {true_nearest}"
+            );
+        }
+    }
 
     fn grid_with_a_guaranteed_patch(
         region: &RegionMap,

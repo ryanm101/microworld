@@ -823,7 +823,7 @@ impl RegionPopulation {
         config.validate();
         let region_id = identifiers::RegionId::new(node_id);
         let runtime = simulation_core::RegionRuntime::generate(world_seed, region_id);
-        let start = simulation_core::first_passable_tile(&runtime.map);
+        let start = simulation_core::central_passable_tile(&runtime.map);
         let tabular_config = config.tabular_config();
         let individuals = simulation_core::generate_population(
             world_seed,
