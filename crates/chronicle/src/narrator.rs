@@ -288,6 +288,11 @@ fn narrate_event_clause(event: &Event) -> String {
         Event::IndividualMigrated { .. } => {
             "an individual migrated into the region from a neighbour".to_string()
         }
+        Event::ContactResolved { friendly, .. } => if *friendly {
+            "a border meeting resolved peacefully and resources were traded".to_string()
+        } else {
+            "a border meeting turned into a skirmish".to_string()
+        },
     }
 }
 
@@ -665,6 +670,22 @@ mod tests {
                     tick: 1,
                 },
                 "an individual migrated into the region from a neighbour",
+            ),
+            (
+                Event::ContactResolved {
+                    individual: individual_id,
+                    friendly: true,
+                    tick: 1,
+                },
+                "a border meeting resolved peacefully and resources were traded",
+            ),
+            (
+                Event::ContactResolved {
+                    individual: individual_id,
+                    friendly: false,
+                    tick: 1,
+                },
+                "a border meeting turned into a skirmish",
             ),
         ];
         for (event, expected_clause) in cases {

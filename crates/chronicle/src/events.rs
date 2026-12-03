@@ -636,6 +636,20 @@ pub enum Event {
         source_region: RegionId,
         tick: u64,
     },
+    /// SPEC-migration-trade-and-contact.md Success Criterion 6: a real
+    /// migration attempt's leader-mediated contact decision resolved —
+    /// `friendly` (admitted plus a real resource exchange) or
+    /// adversarial (a real injury inflicted). Recorded directly by the
+    /// caller that made the decision (`region-node`'s `accept_migrant`)
+    /// — chronicle never reads `social::contact` itself, the same
+    /// invariant `LeadershipChanged`/`IndividualMigrated` already keep
+    /// for `social::election`/the migration transaction (see those
+    /// variants' own doc comments).
+    ContactResolved {
+        individual: IndividualId,
+        friendly: bool,
+        tick: u64,
+    },
 }
 
 /// Why [`Event::LeadershipChanged`] happened — mirrors
