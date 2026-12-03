@@ -130,7 +130,7 @@
 //! and later earns it again from a fresh run.
 
 use biology::BiologicalState;
-use identifiers::IndividualId;
+use identifiers::{IndividualId, RegionId};
 use std::collections::{HashMap, HashSet};
 
 /// A signal/outcome association's `memory::AssociativeMemory::strength_for`
@@ -621,6 +621,19 @@ pub enum Event {
         previous: Option<IndividualId>,
         new: Option<IndividualId>,
         reason: LeadershipChangeReason,
+        tick: u64,
+    },
+    /// SPEC-colonization-and-migration.md Success Criterion 5: a real
+    /// `migration` transaction finalised, and `individual` now lives in
+    /// this region's population having arrived from `source_region`.
+    /// Recorded directly by the caller that resolved the transaction
+    /// (`region-node`, in its migration-destination path) — chronicle
+    /// never reads `migration`/`consensus` state itself, the same
+    /// invariant `LeadershipChanged` already keeps for `social::election`
+    /// (see that variant's own doc comment).
+    IndividualMigrated {
+        individual: IndividualId,
+        source_region: RegionId,
         tick: u64,
     },
 }

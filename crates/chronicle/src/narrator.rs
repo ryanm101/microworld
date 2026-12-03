@@ -285,6 +285,9 @@ fn narrate_event_clause(event: &Event) -> String {
                 "the leader's term ended and a new election was held".to_string()
             }
         },
+        Event::IndividualMigrated { .. } => {
+            "an individual migrated into the region from a neighbour".to_string()
+        }
     }
 }
 
@@ -654,6 +657,14 @@ mod tests {
                     tick: 1,
                 },
                 "the leader's term ended and a new election was held",
+            ),
+            (
+                Event::IndividualMigrated {
+                    individual: individual_id,
+                    source_region: identifiers::RegionId::new(0),
+                    tick: 1,
+                },
+                "an individual migrated into the region from a neighbour",
             ),
         ];
         for (event, expected_clause) in cases {
