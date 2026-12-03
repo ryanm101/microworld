@@ -13,15 +13,16 @@
 //! transition and the shared data shapes it operates on.
 
 use biology::{
-    apply_metabolic_consequences, apply_thermal_consequences, calculate_reward, BiologicalDelta,
-    BiologicalState, MetabolicConfig, RewardWeights, ThermalConfig,
+    apply_metabolic_consequences, apply_thermal_consequences, apply_thirst_consequences,
+    calculate_reward, BiologicalDelta, BiologicalState, MetabolicConfig, RewardWeights,
+    ThermalConfig, ThirstConfig,
 };
 use brain_api::{Brain, Experience};
 use ecology::{
     FireConfig, FireGrid, ForageSignal, ForagingConfig, ForagingGrid, PredatorConfig,
     PredatorGrid, RawMaterialConfig, RawMaterialGrid, ResourceKind,
 };
-use geography::{generate_region, RegionMap, REGION_SIZE};
+use geography::{generate_region, RegionMap, TerrainType, REGION_SIZE};
 use identifiers::{IndividualId, RegionId};
 use migration::{attempt_boundary_crossing, BoundaryConfig, RegionGridLayout};
 use motor::{
@@ -105,6 +106,75 @@ pub fn time_of_day_fraction(tick: u64) -> f32 {
 /// Passive per-tick biological drift, applied regardless of action.
 pub const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 pub const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
+/// Passive per-tick thirst rise — the same flat-constant shape as
+/// [`METABOLIC_HUNGER_PER_TICK`], but deliberately set well below it.
+/// Unlike food (`ForagingGrid` places patches densely across a region —
+/// see `ForagingConfig::default`'s own calibration history), drinkable
+/// water (`ShallowWater`/`Coast` terrain) only covers a narrow band of
+/// any generated region, and nothing in this project gives a brain a
+/// directional sense toward it the way `ForageSignal` does for food —
+/// see `sense`'s own doc comment. A hunger-rate thirst rise would make
+/// dehydration a near-certain death for any individual that doesn't
+/// stumble onto a coastline by chance, which would regress the
+/// `region-node` survival canary (`a_majority_of_founders_survive_past_
+/// the_tick_window_that_previously_killed_them_all`) hard. This value,
+/// together with [`ThirstConfig::default`]'s onset/curve, is chosen so
+/// sustained *maximum* thirst is still eventually fatal (proving the
+/// mechanism is real, not inert) while an individual that never once
+/// drinks across the canary's full 2,500-tick window still plausibly
+/// survives — placeholder, uncalibrated against any real hydration
+/// timeline, same documented status as every other constant here.
+pub const THIRST_PER_TICK: f32 = 0.0003;
+/// How much one successful drink (`Ingest` attempted on or adjacent to
+/// a real water-passable tile — see [`water_passable_tile_nearby`])
+/// reduces thirst by. Deliberately the same magnitude as
+/// [`INGEST_ATTEMPT_AMOUNT`] (food's own per-attempt quantity) for
+/// symmetry, even though drinking has no finite pool to deplete the way
+/// eating does — there is no equivalent "attempt vs. actually consumed"
+/// distinction for water, so this is simply applied in full every time
+/// `near_drinkable_water` is true during an `Ingest`.
+pub const DRINK_THIRST_REDUCTION: f32 = 0.3;
+
+/// Passive per-tick decay applied to `pain`/`pleasure` in
+/// [`apply_tick_biology`] — `biology::BiologicalState`'s own doc
+/// comments on both fields are explicit that neither decays on its
+/// own ("purely caller-managed"); this is the one real tick-loop caller
+/// that does it, the same way this function is already the one real
+/// caller of the passive hunger/energy drift above. Equal placeholder
+/// rates for both: there's no basis yet to believe pain should fade
+/// faster or slower than pleasure, so symmetry is the honest default
+/// until measurement says otherwise.
+pub const PAIN_DECAY_PER_TICK: f32 = 0.0015;
+pub const PLEASURE_DECAY_PER_TICK: f32 = 0.0015;
+
+/// Pleasure's chosen real trigger (judgment call, SPEC-survival-
+/// learning.md leaves this open): a real, already-computed restoration
+/// of the individual's own body, symmetric to pain's "something bad
+/// happened" (a real `social::inflict_injury` call). Two concrete,
+/// already-real restoration events qualify — a successful `Ingest`'s
+/// `energy_capacity` gain, and a real sheltered night `Rest`'s `energy`
+/// restoration (`night_rest_restoration_per_tick`) — scaled by these
+/// two independent placeholder coefficients rather than one shared
+/// constant, since the two restored quantities (`energy_capacity` vs.
+/// `energy`) are governed by unrelated mechanisms with no reason to
+/// assume they should produce equal pleasure per unit restored.
+///
+/// Deliberately a fraction (`0.1`), not `1.0`: `RewardWeights::default`
+/// weighs `pleasure_change` equally (`1.0`) alongside `energy_change`/
+/// `nutrition_change`, which *also* already move by the exact same
+/// restored amount this tick — a `1.0` coefficient here would silently
+/// double-count one real event into two reward terms instead of adding
+/// a genuinely secondary reinforcement signal. Measured against the
+/// real `region-node` `apply_tick_imitation` salience tests (below),
+/// which calibrate `MINIMUM_SALIENT_IMITATION_REWARD` against night-
+/// Rest's existing energy-restoration reward magnitude: `1.0` pushed an
+/// ordinary night Rest's reward over that threshold and broke two
+/// already-passing tests, which is exactly the kind of real regression
+/// this project's "re-measure, don't just assume" discipline exists to
+/// catch. `0.1` keeps pleasure's contribution a clearly secondary
+/// fraction of the primary signal it rides alongside.
+pub const PLEASURE_PER_CAPACITY_RESTORED: f32 = 0.1;
+pub const PLEASURE_PER_ENERGY_RESTORED: f32 = 0.1;
 
 /// SPEC-energy-and-nutrition.md Task E2.1: how much of a full night's
 /// sheltered `Rest` restoration one tick of real `Rest` contributes, at
@@ -1320,6 +1390,22 @@ pub fn spatial_memory_signal(
 
 /// Builds this tick's bounded, non-semantic `Observation` from an
 /// individual's real biological state and what it can currently sense.
+///
+/// `internal[7]` (`pain`) is a deliberate judgment call: `pleasure` is
+/// left observation-free (reward-only, via `calculate_reward`'s
+/// existing `pleasure_change` term — see `apply_tick_biology`'s doc
+/// comment on both new triggers) because `senses::INTERNAL_LEN` had
+/// exactly one free slot left (indices 0-6 were already spoken for),
+/// and giving a brain a direct, cheap, already-real "I am currently
+/// hurt" signal is the more clearly justified use of that one slot: it
+/// lets a brain learn to flee/avoid *during* an ongoing threat (e.g. a
+/// predator or hostile neighbour still nearby), not only after the fact
+/// via reward on the next tick. `pleasure` growing `INTERNAL_LEN` by a
+/// slot of its own would ripple into every brain architecture's fixed
+/// input dimension and persisted snapshot shape — out of this batch's
+/// scope (see `simulation-core`'s own "no drive-by refactors" review
+/// discipline) for a signal that already reaches learning through
+/// reward regardless.
 pub fn sense(
     biology: &BiologicalState,
     forage_signal: Option<ForageSignal>,
@@ -1335,6 +1421,7 @@ pub fn sense(
         internal[5] = dy;
         internal[6] = salience;
     }
+    internal[7] = biology.pain();
     let mut visual = [0.0; senses::VISUAL_LEN];
     let mut smell = [0.0; senses::SMELL_LEN];
     if let Some(signal) = forage_signal {
@@ -1426,6 +1513,14 @@ pub struct IngestOutcome {
     /// instead of the cook bonus. Mutually exclusive with
     /// [`cooked`](Self::cooked).
     pub burnt: bool,
+    /// This exact call's `apply_thirst_consequences` step was the one
+    /// that drove `health` to `0.0` and killed the individual — the
+    /// direct, non-inferred signal `chronicle::infer_death_cause` needs
+    /// to tag `DeathCause::Dehydration`, mirroring `recently_attacked_
+    /// by_predator`'s own "direct fact, not inference" shape for
+    /// `DeathCause::Predation`. See [`apply_thirst_consequences`]'s own
+    /// doc comment for exactly what this does and doesn't claim.
+    pub dehydration_fatal: bool,
 }
 
 /// Applies one tick's passive drift (hunger/energy *and*, per
@@ -1495,6 +1590,7 @@ pub fn apply_tick_biology(
     action: ActionIntent,
     position: LocalPosition,
     food: &mut ForagingGrid,
+    near_drinkable_water: bool,
     metabolic_config: &MetabolicConfig,
     held_object: Option<materials::MaterialProperties>,
     ambient_temperature: f32,
@@ -1507,6 +1603,11 @@ pub fn apply_tick_biology(
         return IngestOutcome::default();
     }
     let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
+    // Passive thirst rise — same flat-constant drift shape as the
+    // hunger/energy drift immediately around it; see
+    // `THIRST_PER_TICK`'s own doc comment for why its rate is
+    // deliberately much gentler than hunger's.
+    let _ = biology.adjust_thirst(THIRST_PER_TICK);
     // SPEC-energy-and-nutrition.md Task E2.1: a real Rest taken at
     // night actively restores energy toward energy_capacity — see
     // `night_rest_restoration_per_tick`'s own doc comment for the exact
@@ -1517,6 +1618,12 @@ pub fn apply_tick_biology(
         let restoration =
             night_rest_restoration_per_tick(thermal_buffer_coefficient, tick, position, individual_id);
         let _ = biology.adjust_energy(restoration);
+        // Pleasure trigger (judgment call — see `PLEASURE_PER_ENERGY_
+        // RESTORED`'s doc comment): a real sheltered night's Rest
+        // actually restoring energy is treated as "something good
+        // happened to my body," symmetric to pain's real-injury
+        // trigger below.
+        let _ = biology.adjust_pleasure(restoration * PLEASURE_PER_ENERGY_RESTORED);
     } else {
         let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
     }
@@ -1533,6 +1640,18 @@ pub fn apply_tick_biology(
     let _ = biology.adjust_temperature(thermal_step);
     let mut outcome = IngestOutcome::default();
     if matches!(action.kind, ActionKind::Ingest) {
+        // Drinking: reuses the existing `Ingest` primitive rather than a
+        // new `ActionKind` (same "reuse the existing primitive"
+        // reasoning `qualifies_for_hunting`'s own doc comment gives for
+        // tool-gating). Unlike food, there's no finite pool here to
+        // deplete — `near_drinkable_water` is a plain terrain fact, not
+        // a resource — so this always succeeds in full when true,
+        // independent of whatever the food-patch lookup below finds at
+        // this same tile (a coastal food patch lets one `Ingest`
+        // legitimately do both).
+        if near_drinkable_water {
+            let _ = biology.adjust_thirst(-DRINK_THIRST_REDUCTION);
+        }
         // Non-mutating peek: `consume(0.0)` never changes a pool's
         // quantity (see `ResourcePool::consume`), so this only learns
         // what kind (if any) is here without yet committing to consume
@@ -1604,6 +1723,13 @@ pub fn apply_tick_biology(
                 let capacity_gain = energy_delta.max(0.0);
                 let capacity_before = biology.energy_capacity();
                 let _ = biology.adjust_energy_capacity(capacity_gain);
+                // Pleasure trigger (judgment call — see
+                // `PLEASURE_PER_CAPACITY_RESTORED`'s doc comment): a
+                // real Ingest actually restoring the energy_capacity
+                // ceiling is this project's chosen "something good
+                // happened to my body" signal, symmetric to pain's
+                // real-injury trigger in `social::inflict_injury`.
+                let _ = biology.adjust_pleasure(capacity_gain * PLEASURE_PER_CAPACITY_RESTORED);
                 // SPEC-energy-and-nutrition.md Task E4.1: "immediate
                 // need," defined concretely, is restoring this
                 // individual's own `energy_capacity` back up to its
@@ -1644,6 +1770,23 @@ pub fn apply_tick_biology(
     // T1.1's placeholder config — real calibration is explicitly out of
     // this task's scope (see `ThermalConfig::default`'s doc comment).
     apply_thermal_consequences(biology, &ThermalConfig::default());
+    // Same "config built fresh each call, not threaded through as a
+    // parameter" treatment `ThermalConfig::default()` just got above —
+    // see `ThirstConfig::default`'s own doc comment for the reasoning.
+    // The returned bool is the real, direct signal
+    // `chronicle::infer_death_cause` needs to tag `DeathCause::
+    // Dehydration` without inferring it after the fact — see
+    // `apply_thirst_consequences`'s own doc comment.
+    outcome.dehydration_fatal = apply_thirst_consequences(biology, &ThirstConfig::default());
+    // Passive pain/pleasure decay — `BiologicalState`'s own doc
+    // comments on both fields are explicit that neither decays on its
+    // own; this is the one real tick-loop caller that does it. A
+    // dead individual's `adjust_pain`/`adjust_pleasure` calls are
+    // rejected by `BiologicalState`'s own dead-individual guard, same
+    // no-op-on-a-corpse behavior every other call in this function
+    // already has.
+    let _ = biology.adjust_pain(-PAIN_DECAY_PER_TICK);
+    let _ = biology.adjust_pleasure(-PLEASURE_DECAY_PER_TICK);
     if biology.is_alive() {
         let _ = biology.advance_age(1.0, lifespan_ticks);
     }
@@ -1863,6 +2006,42 @@ fn are_adjacent(a: LocalPosition, b: LocalPosition) -> bool {
     let dx = (a.x as i64 - b.x as i64).abs();
     let dy = (a.y as i64 - b.y as i64).abs();
     dx <= 1 && dy <= 1
+}
+
+/// Whether a real water-passable tile (`TerrainType::ShallowWater` or
+/// `TerrainType::Coast`) is at `position` or any of its 8 neighbours —
+/// `apply_tick_biology`'s real "on or adjacent to drinkable water" rule
+/// for treating an `Ingest` attempt as a drink. Reuses the exact
+/// inclusive 3x3 neighbourhood [`are_adjacent`] already defines for a
+/// different purpose (contact adjacency) rather than inventing a second
+/// adjacency shape.
+///
+/// `TerrainType::DeepOcean` deliberately does **not** count, even
+/// though it is physically "water" — it's impassable
+/// (`TerrainType::is_passable`), so no individual can ever actually
+/// stand on or next to a reachable edge of it under this project's
+/// existing impassable-terrain convention (an individual bordering deep
+/// ocean is, by construction, standing on the shallow/coastal tile
+/// between them, which already counts). `TerrainType::Wetland` also
+/// does not count: it's "standing moisture" per its own doc comment on
+/// `thermal_buffer_coefficient`, not open water a thirsty individual
+/// could actually drink from — a judgment call, not a load-bearing one
+/// either way.
+fn water_passable_tile_nearby(map: &RegionMap, position: LocalPosition) -> bool {
+    for dy in -1i64..=1 {
+        for dx in -1i64..=1 {
+            let x = position.x as i64 + dx;
+            let y = position.y as i64 + dy;
+            if x < 0 || y < 0 || x >= REGION_SIZE as i64 || y >= REGION_SIZE as i64 {
+                continue;
+            }
+            let terrain = map.tile_at(x as u32, y as u32).terrain;
+            if matches!(terrain, TerrainType::ShallowWater | TerrainType::Coast) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Safe, disjoint mutable borrows of `slice[i]` and `slice[j]`
@@ -2662,6 +2841,9 @@ pub struct TickOutcome {
     /// This tick's `Ingest` was burnt by a real nearby lit fire — see
     /// [`IngestOutcome::burnt`].
     pub burnt: bool,
+    /// This tick's dehydration consequence step was what killed this
+    /// individual — see [`IngestOutcome::dehydration_fatal`].
+    pub dehydration_fatal: bool,
 }
 
 /// Looks up a region's runtime state. Every caller of this function
@@ -2849,12 +3031,18 @@ pub fn advance_individual_one_tick(
         let nearby_fire_remaining_fuel = region
             .fire
             .nearby_fire_remaining_fuel(individual.position.x, individual.position.y);
+        // SPEC-energy-and-nutrition.md's thirst/drinking gap-closing
+        // task: the same real per-tile terrain lookup ambient_temperature
+        // already needed above, checked against [`water_passable_tile_nearby`]'s
+        // 3x3 neighbourhood rule.
+        let near_drinkable_water = water_passable_tile_nearby(&region.map, individual.position);
         apply_tick_biology(
             &mut individual.biology,
             individual.traits.lifespan_ticks,
             action,
             individual.position,
             &mut region.food,
+            near_drinkable_water,
             metabolic_config,
             held_object,
             ambient_temperature,
@@ -2911,6 +3099,7 @@ pub fn advance_individual_one_tick(
         drove_to_exactly_zero: ingest_outcome.drove_to_exactly_zero,
         cooked: ingest_outcome.cooked,
         burnt: ingest_outcome.burnt,
+        dehydration_fatal: ingest_outcome.dehydration_fatal,
     }
 }
 
@@ -3105,6 +3294,7 @@ mod tests {
             },
             patch_position,
             &mut food,
+            false,
             &MetabolicConfig::default(),
             Some(qualifying_held_object()),
             // No thermal drift exercised in this test: ambient equal
@@ -3146,6 +3336,7 @@ mod tests {
             },
             patch_position,
             &mut food,
+            false,
             &MetabolicConfig::default(),
             Some(qualifying_held_object()),
             0.5,
@@ -3183,6 +3374,7 @@ mod tests {
             },
             patch_position,
             &mut food,
+            false,
             &MetabolicConfig::default(),
             Some(qualifying_held_object()),
             0.5,
@@ -3219,6 +3411,7 @@ mod tests {
             },
             patch_position,
             &mut food,
+            false,
             &MetabolicConfig::default(),
             Some(qualifying_held_object()),
             0.5,
@@ -3261,6 +3454,7 @@ mod tests {
             },
             patch_position,
             &mut food,
+            false,
             &MetabolicConfig::default(),
             Some(qualifying_held_object()),
             0.5,
@@ -3304,6 +3498,7 @@ mod tests {
             },
             LocalPosition { x: 0, y: 0 },
             &mut empty,
+            false,
             &MetabolicConfig::default(),
             None,
             0.5,
@@ -3316,6 +3511,259 @@ mod tests {
         );
 
         assert!((bio.hunger() - (before.hunger() + METABOLIC_HUNGER_PER_TICK)).abs() < 1e-6);
+    }
+
+    // --- Thirst/drinking gap-closing task ---
+
+    #[test]
+    fn apply_tick_biology_always_applies_passive_thirst_rise() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(50, region_id);
+        let mut empty = ForagingGrid::generate(
+            &region_map,
+            &ForagingConfig {
+                placement_probability: 0.0,
+                ..ForagingConfig::default()
+            },
+            50,
+        );
+        let mut bio = BiologicalState::founder(Sex::Female);
+        let before = bio;
+
+        apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::NoOp,
+            },
+            LocalPosition { x: 0, y: 0 },
+            &mut empty,
+            false,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            0.0,
+            None,
+            0,
+            0,
+        );
+
+        assert!((bio.thirst() - (before.thirst() + THIRST_PER_TICK)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_tick_biology_an_ingest_near_drinkable_water_reduces_thirst() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(50, region_id);
+        let mut empty = ForagingGrid::generate(
+            &region_map,
+            &ForagingConfig {
+                placement_probability: 0.0,
+                ..ForagingConfig::default()
+            },
+            50,
+        );
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_thirst(0.5).unwrap();
+        let before = bio;
+
+        apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            LocalPosition { x: 0, y: 0 },
+            &mut empty,
+            true,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            0.0,
+            None,
+            0,
+            0,
+        );
+
+        // Net of this same tick's passive rise, same assertion shape
+        // `ingest_at_a_real_food_patch_restores_both_hunger_and_energy`
+        // already uses for hunger/energy.
+        assert!(
+            bio.thirst() < before.thirst(),
+            "a drink must outweigh this tick's own passive thirst rise, got {} vs before {}",
+            bio.thirst(),
+            before.thirst()
+        );
+    }
+
+    #[test]
+    fn apply_tick_biology_an_ingest_with_no_drinkable_water_nearby_does_not_reduce_thirst() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(50, region_id);
+        let mut empty = ForagingGrid::generate(
+            &region_map,
+            &ForagingConfig {
+                placement_probability: 0.0,
+                ..ForagingConfig::default()
+            },
+            50,
+        );
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_thirst(0.5).unwrap();
+        let before = bio;
+
+        apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            LocalPosition { x: 0, y: 0 },
+            &mut empty,
+            false,
+            &MetabolicConfig::default(),
+            None,
+            0.5,
+            0.0,
+            None,
+            0,
+            0,
+        );
+
+        assert!((bio.thirst() - (before.thirst() + THIRST_PER_TICK)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_tick_biology_sustained_maximum_thirst_eventually_reports_a_fatal_dehydration_call() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(50, region_id);
+        let mut empty = ForagingGrid::generate(
+            &region_map,
+            &ForagingConfig {
+                placement_probability: 0.0,
+                ..ForagingConfig::default()
+            },
+            50,
+        );
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_thirst(1.0).unwrap();
+
+        let mut saw_fatal = false;
+        for tick in 0..20_000u64 {
+            let outcome = apply_tick_biology(
+                &mut bio,
+                1_000_000.0,
+                ActionIntent {
+                    kind: ActionKind::NoOp,
+                },
+                LocalPosition { x: 0, y: 0 },
+                &mut empty,
+                false,
+                &MetabolicConfig::default(),
+                None,
+                0.5,
+                0.0,
+                None,
+                tick,
+                0,
+            );
+            if outcome.dehydration_fatal {
+                saw_fatal = true;
+                break;
+            }
+            if !bio.is_alive() {
+                break;
+            }
+            // Keep hunger pinned at zero every tick: this test isolates
+            // thirst's own health-damage mechanism, which would
+            // otherwise be masked by starvation (energy_capacity
+            // reaching zero, a completely different fatal mechanism)
+            // firing first over a 20,000-tick window — same "neutralize
+            // every other vital" discipline
+            // `regularly_fed_individuals_do_not_starve_over_a_long_run`
+            // (biology::metabolism) already uses in reverse.
+            let _ = bio.adjust_hunger(-1.0);
+        }
+        assert!(
+            saw_fatal,
+            "sustained maximum thirst must eventually produce a real fatal dehydration call"
+        );
+        assert!(!bio.is_alive());
+        assert_eq!(
+            bio.energy_capacity(),
+            1.0,
+            "dehydration must never touch energy_capacity — only health"
+        );
+    }
+
+    #[test]
+    fn water_passable_tile_nearby_is_true_on_and_adjacent_to_shallow_water_and_coast_but_not_deep_ocean(
+    ) {
+        let region_id = RegionId::new(0);
+        let (seed, position) = seed_with_a_tile_matching(1, region_id, |tile| {
+            tile.terrain == geography::TerrainType::ShallowWater
+        });
+        let map = generate_region(seed, region_id);
+        assert!(
+            water_passable_tile_nearby(&map, position),
+            "standing exactly on a ShallowWater tile must count"
+        );
+
+        let (seed, _position) = seed_with_a_tile_matching(1, region_id, |tile| {
+            tile.terrain == geography::TerrainType::DeepOcean
+        });
+        let map = generate_region(seed, region_id);
+        // A DeepOcean tile with no ShallowWater/Coast neighbour: search
+        // outward from (0,0) rather than assuming the first DeepOcean
+        // tile found qualifies, since some DeepOcean tiles do sit next
+        // to a Coast tile by construction of how terrain is classified
+        // (Coast is the band just above Coast's own max elevation,
+        // typically bordering the ocean).
+        let interior_deep_ocean = (0..REGION_SIZE).flat_map(|y| (0..REGION_SIZE).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                let tile = map.tile_at(x, y);
+                tile.terrain == geography::TerrainType::DeepOcean
+                    && !water_passable_tile_nearby(&map, LocalPosition { x, y })
+            });
+        assert!(
+            interior_deep_ocean.is_some(),
+            "expected at least one DeepOcean tile with no water-passable neighbour on seed {seed}"
+        );
+        let (x, y) = interior_deep_ocean.unwrap();
+        assert!(!water_passable_tile_nearby(
+            &map,
+            LocalPosition { x, y }
+        ));
+    }
+
+    #[test]
+    fn a_real_individual_standing_on_shallow_water_who_always_ingests_sees_real_thirst_relief() {
+        let region_id = RegionId::new(0);
+        let (seed, position) = seed_with_a_tile_matching(1, region_id, |tile| {
+            tile.terrain == geography::TerrainType::ShallowWater
+        });
+        let mut regions = discovery_test_regions(region_id, seed);
+        let mut individual =
+            discovery_test_individual(region_id, ActionKind::Ingest, None, position);
+        individual.biology.adjust_thirst(0.9).unwrap();
+
+        for tick in 0..5 {
+            advance_individual_one_tick(
+                &mut individual,
+                &mut regions,
+                &RegionGridLayout::default(),
+                &BoundaryConfig::default(),
+                &MetabolicConfig::default(),
+                tick,
+            );
+        }
+
+        assert!(
+            individual.biology.thirst() < 0.9,
+            "an individual standing on real water that always Ingests must see its thirst fall, \
+             got {}",
+            individual.biology.thirst()
+        );
     }
 
     // --- Task D1.4: tool-gated Ingest ---
@@ -3344,6 +3792,7 @@ mod tests {
             },
             position,
             &mut food,
+            false,
             &MetabolicConfig::default(),
             None,
             0.5,
@@ -3401,6 +3850,7 @@ mod tests {
             },
             position,
             &mut food,
+            false,
             &MetabolicConfig::default(),
             Some(plain_rock_held_object()),
             0.5,
@@ -3442,6 +3892,7 @@ mod tests {
             },
             position,
             &mut food,
+            false,
             &MetabolicConfig::default(),
             Some(qualifying_held_object()),
             0.5,
@@ -3516,6 +3967,7 @@ mod tests {
                 },
                 position,
                 &mut food,
+                false,
                 &MetabolicConfig::default(),
                 Some(held),
                 0.5,
@@ -3568,6 +4020,7 @@ mod tests {
             },
             position,
             &mut food,
+            false,
             &MetabolicConfig::default(),
             None,
             0.5,
@@ -3618,6 +4071,7 @@ mod tests {
             },
             position,
             &mut food,
+            false,
             &MetabolicConfig::default(),
             None,
             0.5,
@@ -3659,6 +4113,7 @@ mod tests {
             },
             position_without,
             &mut food_without,
+            false,
             &MetabolicConfig::default(),
             None,
             0.5,
@@ -3686,6 +4141,7 @@ mod tests {
             },
             position_with,
             &mut food_with,
+            false,
             &MetabolicConfig::default(),
             Some(qualifying_held_object()),
             0.5,
@@ -4737,6 +5193,7 @@ mod tests {
             },
             position_a,
             &mut food_a,
+            false,
             &MetabolicConfig::default(),
             None,
             0.5,
@@ -4753,6 +5210,7 @@ mod tests {
             },
             position_b,
             &mut food_b,
+            false,
             &MetabolicConfig::default(),
             None,
             0.5,
@@ -6571,6 +7029,7 @@ mod tests {
             ActionIntent { kind: ActionKind::Rest },
             LocalPosition { x: 0, y: 0 },
             &mut empty_food,
+            false,
             &MetabolicConfig::default(),
             None,
             0.5,
@@ -6591,6 +7050,7 @@ mod tests {
             ActionIntent { kind: ActionKind::NoOp },
             LocalPosition { x: 0, y: 0 },
             &mut empty_food,
+            false,
             &MetabolicConfig::default(),
             None,
             0.5,
@@ -6633,6 +7093,7 @@ mod tests {
                 ActionIntent { kind: ActionKind::Rest },
                 LocalPosition { x: 0, y: 0 },
                 &mut empty_food,
+                false,
                 &MetabolicConfig::default(),
                 None,
                 0.5,
