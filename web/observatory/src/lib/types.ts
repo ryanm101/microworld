@@ -134,7 +134,11 @@ export type ApiResult<T> =
 // own test assertion `body["era"] == "OpportunisticToolUse"`.
 export type Era = 'NoToolUse' | 'OpportunisticToolUse' | 'RegularToolUse';
 
-export type DeathCause = 'Starvation' | 'Exhaustion' | 'Injury' | 'OldAge' | 'Unknown';
+export type DeathCause = 'Starvation' | 'Exhaustion' | 'Injury' | 'Predation' | 'OldAge' | 'Unknown';
+
+// `chronicle::LeadershipChangeReason` — a plain (no-field) Rust enum,
+// same bare-string serialization as `Era`/`DeathCause`.
+export type LeadershipChangeReason = 'FirstElection' | 'Rebellion' | 'Succession' | 'TermCompleted';
 
 // `chronicle::Event` is a data-carrying Rust enum, which
 // `#[derive(Serialize)]` renders as an externally-tagged
@@ -149,7 +153,15 @@ export type ChronicleEvent =
   | { SustainableHarvestObserved: { individual: number; tick: number } }
   | { IndividualDied: { individual: number; cause: DeathCause; tick: number } }
   | { EraTransitioned: { tick: number } }
-  | { PopulationNamed: { tick: number } };
+  | { PopulationNamed: { tick: number } }
+  | {
+      LeadershipChanged: {
+        previous: number | null;
+        new: number | null;
+        reason: LeadershipChangeReason;
+        tick: number;
+      };
+    };
 
 // `chronicle::PopulationLabel` is also externally tagged: `Default`
 // carries a `RegionId`, which is itself a single-field newtype struct —

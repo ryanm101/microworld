@@ -10,6 +10,7 @@
   import TerrainView from './components/TerrainView.svelte';
   import WorldMapView from './components/WorldMapView.svelte';
   import NewsPanel from './components/NewsPanel.svelte';
+  import KpiPanel from './components/KpiPanel.svelte';
 
   // Config, not hardcoded: set via .env / VITE_* at build time.
   const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080';
@@ -24,7 +25,7 @@
   // from Postgres. Only the active view's components are mounted, so
   // switching to Historic stops the Live polling loop instead of letting
   // it run unseen in the background.
-  type Tab = 'live' | 'historic' | 'news';
+  type Tab = 'live' | 'historic' | 'news' | 'kpis';
   let activeTab = $state<Tab>('live');
 
   let statusResult = $state<ApiResult<WorldStatus>>({ status: 'loading' });
@@ -107,6 +108,15 @@
         >
           News
         </button>
+        <button
+          type="button"
+          class="tab"
+          class:active={activeTab === 'kpis'}
+          aria-current={activeTab === 'kpis'}
+          onclick={() => (activeTab = 'kpis')}
+        >
+          KPIs
+        </button>
       </nav>
     </div>
     <form onsubmit={viewWorld}>
@@ -153,9 +163,13 @@
         individualId={selectedIndividualId}
       />
     </div>
-  {:else}
+  {:else if activeTab === 'news'}
     <div class="panels">
       <NewsPanel {apiBase} worldId={activeWorldId} bind:activeRegionId={newsRegionId} />
+    </div>
+  {:else}
+    <div class="panels">
+      <KpiPanel {apiBase} worldId={activeWorldId} />
     </div>
   {/if}
 </main>

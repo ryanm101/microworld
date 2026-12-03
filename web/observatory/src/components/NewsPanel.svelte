@@ -86,8 +86,16 @@
     Starvation: 'starvation',
     Exhaustion: 'exhaustion',
     Injury: 'an injury',
+    Predation: 'a predator attack',
     OldAge: 'old age',
     Unknown: 'an undetermined cause',
+  };
+
+  const LEADERSHIP_CHANGE_LABEL: Record<string, string> = {
+    FirstElection: 'the population elected its first leader',
+    Rebellion: 'a rebellion deposed the sitting leader',
+    Succession: "the leader died and a successor took power",
+    TermCompleted: "the leader's term ended and a new election was held",
   };
 
   function renderEventSummary(event: ChronicleEvent): string {
@@ -118,7 +126,11 @@
     if ('EraTransitioned' in event) {
       return `Tick ${event.EraTransitioned.tick} — the population's era classification changed`;
     }
-    return `Tick ${event.PopulationNamed.tick} — the population chose a name`;
+    if ('PopulationNamed' in event) {
+      return `Tick ${event.PopulationNamed.tick} — the population chose a name`;
+    }
+    const { reason, tick } = event.LeadershipChanged;
+    return `Tick ${tick} — ${LEADERSHIP_CHANGE_LABEL[reason] ?? reason}`;
   }
 
   onMount(() => {

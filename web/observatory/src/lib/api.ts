@@ -13,6 +13,7 @@ import type {
   Era,
   IndividualDetail,
   IndividualSummary,
+  LeadershipChangeReason,
   Narration,
   Position,
   PopulationLabel,
@@ -223,12 +224,24 @@ const DEATH_CAUSES: readonly DeathCause[] = [
   'Starvation',
   'Exhaustion',
   'Injury',
+  'Predation',
   'OldAge',
   'Unknown',
 ];
 
 function isDeathCause(value: unknown): value is DeathCause {
   return typeof value === 'string' && (DEATH_CAUSES as readonly string[]).includes(value);
+}
+
+const LEADERSHIP_CHANGE_REASONS: readonly LeadershipChangeReason[] = [
+  'FirstElection',
+  'Rebellion',
+  'Succession',
+  'TermCompleted',
+];
+
+function isLeadershipChangeReason(value: unknown): value is LeadershipChangeReason {
+  return typeof value === 'string' && (LEADERSHIP_CHANGE_REASONS as readonly string[]).includes(value);
 }
 
 function isChronicleEvent(value: unknown): value is ChronicleEvent {
@@ -261,6 +274,13 @@ function isChronicleEvent(value: unknown): value is ChronicleEvent {
     case 'EraTransitioned':
     case 'PopulationNamed':
       return typeof payload.tick === 'number';
+    case 'LeadershipChanged':
+      return (
+        (payload.previous === null || typeof payload.previous === 'number') &&
+        (payload.new === null || typeof payload.new === 'number') &&
+        isLeadershipChangeReason(payload.reason) &&
+        typeof payload.tick === 'number'
+      );
     default:
       return false;
   }
