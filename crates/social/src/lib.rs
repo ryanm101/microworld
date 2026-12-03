@@ -11,6 +11,6 @@ mod recognition;
 pub use history::{
     InteractionHistory, InteractionHistoryConfig, InteractionKind, InteractionRecord,
 };
-pub use imitation::imitate;
+pub use imitation::{imitate, imitate_sequence};
 pub use interaction::{inflict_injury, transfer_resources, InjuryError, TransferError};
 pub use recognition::{RecognitionConfig, RecognitionMemory};
