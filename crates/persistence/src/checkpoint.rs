@@ -155,16 +155,17 @@ impl Checkpoint {
     /// self-describing).
     ///
     /// Tries the current [`RegionalPayload`] shape first (management
-    /// state + population + chronicle snapshot — the
-    /// SPEC-discovery-and-chronicle.md gap-closing addition), then
-    /// falls back to [`RegionalPayloadV2`] (the shape before that
-    /// addition: management state + population, no chronicle field),
-    /// then to [`RegionalPayloadV1`] (the pre-Task-D1.2 shape, before
-    /// `IndividualRecord::held_object` existed) if both fail — see
-    /// `RegionalPayloadV1`'s doc comment for why a bare
-    /// `#[serde(default)]` on a new trailing field alone does **not**
-    /// achieve backward compatibility on its own with postcard's wire
-    /// format, unlike a self-describing format such as JSON. Each
+    /// state + population + chronicle snapshot, with
+    /// SPEC-energy-and-nutrition.md's `energy_capacity`-bearing
+    /// `biology::BiologicalState`), then falls back through each older
+    /// generation in turn: [`RegionalPayloadV3`] (same shape, but
+    /// individuals predate `energy_capacity`), [`RegionalPayloadV2`]
+    /// (predates the chronicle field too), then [`RegionalPayloadV1`]
+    /// (the pre-Task-D1.2 shape, before `IndividualRecord::held_object`
+    /// existed either) — see `RegionalPayloadV1`'s doc comment for why a
+    /// bare `#[serde(default)]` on a new trailing field alone does
+    /// **not** achieve backward compatibility on its own with postcard's
+    /// wire format, unlike a self-describing format such as JSON. Each
     /// fallback is safe to attempt here specifically *because*
     /// `Checkpoint::from_bytes` already verified this payload's bytes
     /// against the embedded CRC-32 before this method is ever reached —
@@ -180,11 +181,14 @@ impl Checkpoint {
         if let Ok(payload) = postcard::from_bytes::<RegionalPayload>(&self.payload) {
             return Ok(payload);
         }
-        if let Ok(payload) = postcard::from_bytes::<RegionalPayloadV2>(&self.payload) {
+        if let Ok(payload) = postcard::from_bytes::<RegionalPayloadV3>(&self.payload) {
             return Ok(payload.into());
         }
+        if let Ok(payload) = postcard::from_bytes::<RegionalPayloadV2>(&self.payload) {
+            return Ok(RegionalPayload::from(RegionalPayloadV3::from(payload)));
+        }
         postcard::from_bytes::<RegionalPayloadV1>(&self.payload)
-            .map(|v1| RegionalPayload::from(RegionalPayloadV2::from(v1)))
+            .map(|v1| RegionalPayload::from(RegionalPayloadV3::from(RegionalPayloadV2::from(v1))))
             .map_err(|err| CheckpointError::Decode {
                 message: err.to_string(),
             })
@@ -402,31 +406,93 @@ impl RegionChronicleSnapshot {
     }
 }
 
+/// The exact shape `biology::BiologicalState` had before
+/// SPEC-energy-and-nutrition.md added `energy_capacity` — same fields,
+/// same order, nothing else changed. Exists purely as a decode-time
+/// fallback target: unlike `held_object` (added to `IndividualRecord`,
+/// one level up), `energy_capacity` was added to `BiologicalState`
+/// itself, so every older frozen shim that embeds a `biology` field
+/// (`IndividualRecordV1` below, and the pre-energy-and-nutrition
+/// `IndividualRecordV2`) must embed *this* shape instead of the live
+/// `biology::BiologicalState` type — otherwise those "frozen" shims
+/// would silently inherit `BiologicalState`'s current shape and stop
+/// being faithful decode targets for the genuinely old bytes they
+/// exist to represent. Converts into today's `BiologicalState` via
+/// [`biology::BiologicalState::from_checkpoint_fields`], which exists
+/// specifically for this (its own doc comment explains why the public
+/// mutator API can't do this reconstruction honestly for a retained
+/// corpse). `energy_capacity: 1.0` is the honest default for a
+/// checkpoint written before the field existed at all: every
+/// checkpoint-writing individual that predates this spec was, by
+/// construction, never subject to capacity depletion in the first
+/// place, so "full ceiling" is what their own history actually implies
+/// — not a guess, and not `0.0` (which would misrepresent them as
+/// already starved to death on restore). Never constructed directly by
+/// anything that writes a *new* checkpoint — only `Deserialize`d, as a
+/// decode-time fallback.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BiologicalStateV1 {
+    age_ticks: f32,
+    sex: biology::Sex,
+    health: f32,
+    hunger: f32,
+    thirst: f32,
+    energy: f32,
+    temperature: f32,
+    pain: f32,
+    pleasure: f32,
+    pregnant: bool,
+    alive: bool,
+    carried_resources: f32,
+}
+
+impl From<BiologicalStateV1> for biology::BiologicalState {
+    fn from(old: BiologicalStateV1) -> Self {
+        biology::BiologicalState::from_checkpoint_fields(
+            old.age_ticks,
+            old.sex,
+            old.health,
+            old.hunger,
+            old.thirst,
+            old.energy,
+            old.temperature,
+            old.pain,
+            old.pleasure,
+            old.pregnant,
+            old.alive,
+            old.carried_resources,
+            1.0,
+        )
+    }
+}
+
 /// The exact shape [`IndividualRecord`] had before Task D1.2 added
-/// `held_object` — same fields, same order, nothing else changed.
-/// Exists purely as [`Checkpoint::decode_population`]'s fallback
-/// decode target for a genuinely pre-D1.2 `POPULATION_SCHEMA_VERSION`
-/// checkpoint, since postcard's wire format can't make
-/// `#[serde(default)]` alone handle a missing trailing field the way
-/// a self-describing format could (see [`IndividualRecord::held_object`]'s
-/// doc comment). Never constructed directly by anything that writes a
-/// *new* checkpoint — only `Deserialize`d, as a decode-time fallback.
+/// `held_object` — same fields, same order, nothing else changed
+/// (`biology` has always been [`BiologicalStateV1`] here, not the live
+/// type — see that struct's doc comment). Exists purely as
+/// [`Checkpoint::decode_population`]'s fallback decode target for a
+/// genuinely pre-D1.2 `POPULATION_SCHEMA_VERSION` checkpoint, since
+/// postcard's wire format can't make `#[serde(default)]` alone handle a
+/// missing trailing field the way a self-describing format could (see
+/// [`IndividualRecord::held_object`]'s doc comment). Never constructed
+/// directly by anything that writes a *new* checkpoint — only
+/// `Deserialize`d, as a decode-time fallback.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct IndividualRecordV1 {
     id: IndividualId,
     region: RegionId,
     position: geography::GlobalPosition,
     traits: biology::Traits,
-    biology: biology::BiologicalState,
+    biology: BiologicalStateV1,
     genealogy: Option<reproduction::Genealogy>,
     brain: brain_api::BrainSnapshot,
     associative_memory: memory::AssociativeMemory,
     spatial_memory: memory::SpatialMemory,
 }
 
-impl From<IndividualRecordV1> for IndividualRecord {
+impl From<IndividualRecordV1> for IndividualRecordV2 {
     fn from(old: IndividualRecordV1) -> Self {
-        IndividualRecord {
+        IndividualRecordV2 {
             id: old.id,
             region: old.region,
             position: old.position,
@@ -461,6 +527,46 @@ impl From<RegionalPayloadV1> for RegionalPayloadV2 {
     }
 }
 
+/// The exact shape [`IndividualRecord`] had after Task D1.2 added
+/// `held_object` but before SPEC-energy-and-nutrition.md added
+/// `energy_capacity` to `BiologicalState` — same fields, same order as
+/// today's `IndividualRecord`, except `biology` is
+/// [`BiologicalStateV1`] rather than the live `biology::BiologicalState`
+/// (see that struct's doc comment for why this level needed its own
+/// frozen copy too, not just `IndividualRecordV1`). Never constructed
+/// directly by anything that writes a *new* checkpoint — only
+/// `Deserialize`d, as a decode-time fallback.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct IndividualRecordV2 {
+    id: IndividualId,
+    region: RegionId,
+    position: geography::GlobalPosition,
+    traits: biology::Traits,
+    biology: BiologicalStateV1,
+    genealogy: Option<reproduction::Genealogy>,
+    brain: brain_api::BrainSnapshot,
+    associative_memory: memory::AssociativeMemory,
+    spatial_memory: memory::SpatialMemory,
+    held_object: Option<materials::MaterialProperties>,
+}
+
+impl From<IndividualRecordV2> for IndividualRecord {
+    fn from(old: IndividualRecordV2) -> Self {
+        IndividualRecord {
+            id: old.id,
+            region: old.region,
+            position: old.position,
+            traits: old.traits,
+            biology: old.biology.into(),
+            genealogy: old.genealogy,
+            brain: old.brain,
+            associative_memory: old.associative_memory,
+            spatial_memory: old.spatial_memory,
+            held_object: old.held_object,
+        }
+    }
+}
+
 /// The shape [`RegionalPayload`] had before this task added the
 /// `chronicle` field — same fields, same order, nothing else changed.
 /// Exists purely as [`Checkpoint::decode_population`]'s intermediate
@@ -478,10 +584,10 @@ impl From<RegionalPayloadV1> for RegionalPayloadV2 {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct RegionalPayloadV2 {
     management_state: Vec<u8>,
-    population: Vec<IndividualRecord>,
+    population: Vec<IndividualRecordV2>,
 }
 
-impl From<RegionalPayloadV2> for RegionalPayload {
+impl From<RegionalPayloadV2> for RegionalPayloadV3 {
     fn from(old: RegionalPayloadV2) -> Self {
         // The chronicle snapshot's `PopulationLabel::Default` fallback
         // needs *some* `RegionId` — a pre-chronicle checkpoint's own
@@ -495,10 +601,48 @@ impl From<RegionalPayloadV2> for RegionalPayload {
             .first()
             .map(|record| record.region)
             .unwrap_or(RegionId::new(0));
-        RegionalPayload {
+        RegionalPayloadV3 {
             management_state: old.management_state,
             population: old.population,
             chronicle: RegionChronicleSnapshot::empty(region),
+        }
+    }
+}
+
+/// Today's [`RegionalPayload`] shape (management state + population +
+/// chronicle snapshot), but with every individual's `biology` still
+/// [`BiologicalStateV1`] — i.e. exactly what a real checkpoint written
+/// after chronicle-carrying checkpoints existed but before
+/// SPEC-energy-and-nutrition.md's `energy_capacity` field looks like.
+/// Exists for the identical reason every other `V*` shim in this file
+/// exists: postcard's wire format can't make `#[serde(default)]` alone
+/// handle a missing trailing field. This is very likely the single
+/// most common *real* old-checkpoint shape this project has on disk
+/// today (chronicle-carrying checkpoints have existed far longer than
+/// this spec), so this fallback — not [`RegionalPayloadV2`]/
+/// [`RegionalPayloadV1`] — is the one expected to actually fire in
+/// practice. Never constructed directly by anything that writes a *new*
+/// checkpoint — only `Deserialize`d, as a decode-time fallback.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RegionalPayloadV3 {
+    management_state: Vec<u8>,
+    population: Vec<IndividualRecordV2>,
+    chronicle: RegionChronicleSnapshot,
+}
+
+impl From<RegionalPayloadV3> for RegionalPayload {
+    fn from(old: RegionalPayloadV3) -> Self {
+        // Unlike the V1/V2 steps, `chronicle` is already a real,
+        // already-derived snapshot here (this generation postdates its
+        // introduction) — carried through unchanged, not re-derived.
+        // Only `population`'s per-individual `biology` shape needs
+        // upgrading (`BiologicalStateV1` -> today's live
+        // `biology::BiologicalState`, defaulting `energy_capacity` to
+        // `1.0` — see `BiologicalStateV1`'s doc comment for why).
+        RegionalPayload {
+            management_state: old.management_state,
+            population: old.population.into_iter().map(Into::into).collect(),
+            chronicle: old.chronicle,
         }
     }
 }
@@ -597,6 +741,53 @@ mod tests {
                 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 50_000.0, 0.5,
             ),
             biology: biology::BiologicalState::founder(biology::Sex::Female),
+            genealogy: None,
+            brain: brain_api::BrainSnapshot {
+                architecture: brain_api::BrainArchitecture::Random,
+                payload: Vec::new(),
+            },
+            associative_memory: memory::AssociativeMemory::new(
+                memory::AssociativeMemoryConfig::default(),
+            ),
+            spatial_memory: memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            held_object: None,
+        }
+    }
+
+    /// A founder's exact [`BiologicalStateV1`] field values — same
+    /// baseline `biology::BiologicalState::founder` produces, hand-spelled
+    /// out field-by-field since `BiologicalStateV1` has no `founder`
+    /// constructor of its own (it only exists as a frozen decode
+    /// target, never constructed by real production code).
+    fn sample_biological_state_v1() -> BiologicalStateV1 {
+        BiologicalStateV1 {
+            age_ticks: 0.0,
+            sex: biology::Sex::Female,
+            health: 1.0,
+            hunger: 0.0,
+            thirst: 0.0,
+            energy: 1.0,
+            temperature: 0.5,
+            pain: 0.0,
+            pleasure: 0.0,
+            pregnant: false,
+            alive: true,
+            carried_resources: 0.0,
+        }
+    }
+
+    /// [`IndividualRecordV2`]'s equivalent of [`sample_individual`] —
+    /// same values, but with the pre-`energy_capacity` `biology` shape,
+    /// for tests that need a genuinely old-generation fixture.
+    fn sample_individual_v2(id: u64) -> IndividualRecordV2 {
+        IndividualRecordV2 {
+            id: IndividualId::new(id),
+            region: RegionId::new(1),
+            position: geography::GlobalPosition { x: 3, y: 4 },
+            traits: biology::Traits::new(
+                0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 50_000.0, 0.5,
+            ),
+            biology: sample_biological_state_v1(),
             genealogy: None,
             brain: brain_api::BrainSnapshot {
                 architecture: brain_api::BrainArchitecture::Random,
@@ -770,7 +961,7 @@ mod tests {
     fn a_pre_chronicle_population_checkpoint_still_decodes_with_an_empty_chronicle_snapshot() {
         let old_payload = RegionalPayloadV2 {
             management_state: vec![5, 5, 5],
-            population: vec![sample_individual(9)],
+            population: vec![sample_individual_v2(9)],
         };
         let old_payload_bytes =
             postcard::to_allocvec(&old_payload).expect("old-shape payload always serializes");
@@ -829,7 +1020,7 @@ mod tests {
             traits: biology::Traits::new(
                 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 50_000.0, 0.5,
             ),
-            biology: biology::BiologicalState::founder(biology::Sex::Female),
+            biology: sample_biological_state_v1(),
             genealogy: None,
             brain: brain_api::BrainSnapshot {
                 architecture: brain_api::BrainArchitecture::Random,
@@ -873,6 +1064,59 @@ mod tests {
             "a checkpoint written before held_object existed must default it to None, \
              not error and not misread trailing bytes as this field"
         );
+    }
+
+    /// SPEC-energy-and-nutrition.md's E1.1 backward-compatibility proof,
+    /// the direct analogue of
+    /// `a_pre_held_object_population_checkpoint_still_decodes_with_a_none_held_object`
+    /// one field deeper: a `POPULATION_SCHEMA_VERSION` checkpoint
+    /// written by code that already has `held_object` and the
+    /// `chronicle` field (i.e. the real
+    /// [`RegionalPayloadV3`]/[`IndividualRecordV2`] shape — see those
+    /// types' own doc comments for why this, not
+    /// `RegionalPayloadV1`/`RegionalPayloadV2`, is the realistic
+    /// "actual old checkpoint on disk" shape) but predates
+    /// `energy_capacity` entirely must still decode today, with
+    /// `energy_capacity` defaulting to `1.0` (a full ceiling — the
+    /// honest reading of "never subject to capacity depletion," per
+    /// `BiologicalStateV1`'s own doc comment) rather than erroring or
+    /// misreading trailing bytes as this field. Reuses the *production*
+    /// shim types directly, same discipline as this file's other
+    /// backward-compatibility tests.
+    #[test]
+    fn a_pre_energy_capacity_population_checkpoint_still_decodes_with_a_full_energy_capacity() {
+        let old_payload = RegionalPayloadV3 {
+            management_state: vec![4, 4, 4],
+            population: vec![sample_individual_v2(11)],
+            chronicle: RegionChronicleSnapshot::empty(RegionId::new(1)),
+        };
+        let old_payload_bytes =
+            postcard::to_allocvec(&old_payload).expect("old-shape payload always serializes");
+
+        let old_checkpoint = Checkpoint {
+            schema_version: POPULATION_SCHEMA_VERSION,
+            checkpoint_id: CheckpointId::new(3),
+            world_id: WorldId::new(1),
+            captured_tick: 7,
+            payload: old_payload_bytes,
+        };
+        let bytes = old_checkpoint.to_bytes();
+
+        let decoded = Checkpoint::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.schema_version, POPULATION_SCHEMA_VERSION);
+        let payload = decoded
+            .decode_population()
+            .expect("a pre-energy_capacity checkpoint must still decode cleanly, not error");
+        assert_eq!(payload.management_state, vec![4, 4, 4]);
+        assert_eq!(payload.population.len(), 1);
+        assert_eq!(payload.population[0].id, IndividualId::new(11));
+        assert_eq!(
+            payload.population[0].biology.energy_capacity(),
+            1.0,
+            "a checkpoint written before energy_capacity existed must default it to a full \
+             ceiling, not error and not misread trailing bytes as this field"
+        );
+        assert_eq!(payload.population[0].biology.health(), 1.0);
     }
 
     /// The literal B4.4 acceptance criterion: "a full population

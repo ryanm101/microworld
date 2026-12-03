@@ -6,15 +6,29 @@
 //! documentation — [`DeadIndividualError`] is returned, and callers that
 //! ignore it will find the state genuinely unchanged.
 //!
-//! Hunger/energy reaching an extreme does not *directly* kill —
+//! Hunger reaching an extreme does not *directly* kill —
 //! [`metabolism::apply_metabolic_consequences`] is the explicit
-//! translation of sustained starvation/exhaustion into health damage,
-//! which does. Callers running a tick loop should call it once per
-//! tick per individual; see `docs/mechanics/biology.md`. `temperature`
-//! reaching an extreme is architecturally identical:
+//! translation of sustained hunger into a shrinking
+//! [`BiologicalState::energy_capacity`] ceiling (SPEC-energy-and-
+//! nutrition.md's two-tier model), and *that* reaching exactly `0.0` is
+//! what kills, via [`BiologicalState::adjust_energy_capacity`]'s own
+//! direct death trigger — not a flat per-tick health drain the way
+//! `health` reaching zero from `Injury`/`Predation` is. `energy`
+//! (current stamina, bounded by `energy_capacity`) and momentary
+//! exhaustion no longer have any direct killing power at all: `Rest`
+//! always eventually restores `energy` back up to whatever ceiling
+//! `energy_capacity` currently allows (see
+//! `simulation_core::apply_tick_biology`'s Rest-restoration step), so
+//! the only way `energy` winding down to near-zero becomes fatal is
+//! indirectly, through `energy_capacity` having already collapsed.
+//! Callers running a tick loop should call `apply_metabolic_
+//! consequences` once per tick per individual; see
+//! `docs/mechanics/biology.md`. `temperature` reaching an extreme is
+//! architecturally identical in spirit (still a direct `health` drain,
+//! unaffected by this change):
 //! [`thermal::apply_thermal_consequences`] is the same translation for
-//! sustained hypothermia/hyperthermia, mirroring `metabolism`'s exact
-//! curve shape (see that module's doc comment).
+//! sustained hypothermia/hyperthermia, mirroring `metabolism`'s curve
+//! shape (see that module's doc comment).
 
 mod appearance;
 mod cognitive_cost;
@@ -87,6 +101,32 @@ pub struct BiologicalState {
     /// in this project; if that changes, bump `persistence`'s
     /// `schema_version` the same way B4.4 did for the outer wrapper.
     carried_resources: f32,
+    /// SPEC-energy-and-nutrition.md's food-governed ceiling on
+    /// [`energy`](Self::energy): `0.0..=1.0`, `1.0` for a founder/
+    /// newborn. Unlike `energy` (stamina — drained by activity, restored
+    /// by `Rest`), this is governed by *food*: it depletes slowly on
+    /// sustained hunger (see `metabolism::apply_metabolic_consequences`)
+    /// and is restored by a successful `Ingest`, never by `Rest`.
+    /// `energy` is clamped to `min(energy, energy_capacity)` on every
+    /// write to either field (see [`adjust_energy`](Self::adjust_energy)/
+    /// [`adjust_energy_capacity`](Self::adjust_energy_capacity)), so
+    /// current energy can never exceed the real nutritional ceiling.
+    /// Reaching exactly `0.0` is **fatal**, on that exact tick, the
+    /// instant it happens — unlike `health`, which many independent
+    /// mechanisms can drive to zero, this field has exactly one cause
+    /// (sustained starvation), which is what makes
+    /// `chronicle::infer_death_cause`'s `DeathCause::Starvation`
+    /// unambiguous under this model (see that function's doc comment).
+    ///
+    /// Added after `carried_resources` under the same additive-field
+    /// discipline that field's own doc comment describes — but this
+    /// time real pre-existing checkpoints DO exist, so
+    /// `persistence::checkpoint` actually exercises the versioned-
+    /// fallback path this field's doc comment warns about, rather than
+    /// just documenting the risk. See that crate's `BiologicalStateV1`
+    /// shim and [`BiologicalState::from_checkpoint_fields`] for the
+    /// real fallback-decode reconstruction path.
+    energy_capacity: f32,
 }
 
 impl BiologicalState {
@@ -106,6 +146,63 @@ impl BiologicalState {
             pregnant: false,
             alive: true,
             carried_resources: 0.0,
+            energy_capacity: 1.0,
+        }
+    }
+
+    /// Reconstructs a `BiologicalState` from its exact stored field
+    /// values, bypassing every mutator's dead-individual guard.
+    ///
+    /// This is the one honest way to restore a checkpointed individual's
+    /// exact vitals — including a retained corpse (`alive == false`) —
+    /// which the public mutator API structurally cannot do: every
+    /// mutator refuses to touch a dead individual by design (see this
+    /// module's doc comment), so replaying a dead individual's history
+    /// one `adjust_*` call at a time is not an option once the first
+    /// call sets `alive = false`.
+    ///
+    /// Used only by `persistence`'s backward-compatible checkpoint
+    /// decoding: a checkpoint written before `energy_capacity` existed
+    /// decodes its biological state as a separate, frozen
+    /// `BiologicalStateV1` shim (see that crate's `checkpoint` module),
+    /// then calls this to rebuild today's `BiologicalState` from the
+    /// shim's already-decoded field values plus an honest default for
+    /// the one field that genuinely didn't exist yet
+    /// (`energy_capacity: 1.0` — see that call site's own doc comment
+    /// for why `1.0`, not `0.0` or the live `energy` value, is the
+    /// honest default). Ordinary current-shape (de)serialization never
+    /// calls this — `#[derive(Deserialize)]` already handles that case
+    /// directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_checkpoint_fields(
+        age_ticks: f32,
+        sex: Sex,
+        health: f32,
+        hunger: f32,
+        thirst: f32,
+        energy: f32,
+        temperature: f32,
+        pain: f32,
+        pleasure: f32,
+        pregnant: bool,
+        alive: bool,
+        carried_resources: f32,
+        energy_capacity: f32,
+    ) -> Self {
+        Self {
+            age_ticks,
+            sex,
+            health,
+            hunger,
+            thirst,
+            energy: energy.min(energy_capacity),
+            temperature,
+            pain,
+            pleasure,
+            pregnant,
+            alive,
+            carried_resources,
+            energy_capacity,
         }
     }
 
@@ -157,6 +254,10 @@ impl BiologicalState {
         self.carried_resources
     }
 
+    pub fn energy_capacity(&self) -> f32 {
+        self.energy_capacity
+    }
+
     fn guard(&self) -> Result<(), DeadIndividualError> {
         if self.alive {
             Ok(())
@@ -186,9 +287,47 @@ impl BiologicalState {
         Ok(())
     }
 
+    /// `energy` ("current" stamina) is bounded above by
+    /// [`energy_capacity`](Self::energy_capacity) — the food-governed
+    /// ceiling, not a flat `1.0` — per SPEC-energy-and-nutrition.md:
+    /// resting/activity can move `energy` anywhere within
+    /// `0.0..=energy_capacity`, but can never push it past whatever the
+    /// individual's real nutritional ceiling currently allows, even a
+    /// large positive delta (e.g. a generous `Rest`) given to an
+    /// individual whose capacity has already shrunk from starvation.
     pub fn adjust_energy(&mut self, delta: f32) -> Result<(), DeadIndividualError> {
         self.guard()?;
-        self.energy = (self.energy + delta).clamp(0.0, 1.0);
+        self.energy = (self.energy + delta).clamp(0.0, self.energy_capacity);
+        Ok(())
+    }
+
+    /// Adjust the food-governed `energy_capacity` ceiling itself (see
+    /// that field's doc comment) — distinct from
+    /// [`adjust_energy`](Self::adjust_energy), which only ever moves
+    /// *current* energy within whatever ceiling already exists. Only
+    /// `metabolism::apply_metabolic_consequences` (depletion, from
+    /// sustained hunger) and a successful `Ingest` (restoration) call
+    /// this — `Rest` must never call it, per the spec's explicit "Never"
+    /// clause (conflating the two would silently resurrect the exact
+    /// starvation/exhaustion-ambiguity this model exists to remove).
+    ///
+    /// Re-clamps `energy` down to the new ceiling immediately
+    /// (`energy.min(energy_capacity)`) — a ceiling that just shrank
+    /// below the individual's current energy must take effect
+    /// immediately, not lazily on the next unrelated `energy` write.
+    ///
+    /// Reaching exactly `0.0` kills the individual on this exact call —
+    /// see [`energy_capacity`](Self::energy_capacity)'s doc comment for
+    /// why this is deliberately a direct, second "reaching zero is
+    /// fatal" trigger alongside `health`'s, not something layered on top
+    /// of the `health` pathway.
+    pub fn adjust_energy_capacity(&mut self, delta: f32) -> Result<(), DeadIndividualError> {
+        self.guard()?;
+        self.energy_capacity = (self.energy_capacity + delta).clamp(0.0, 1.0);
+        self.energy = self.energy.min(self.energy_capacity);
+        if self.energy_capacity <= 0.0 {
+            self.alive = false;
+        }
         Ok(())
     }
 
@@ -398,6 +537,105 @@ mod tests {
             state.adjust_carried_resources(1.0),
             Err(DeadIndividualError)
         );
+    }
+
+    #[test]
+    fn a_founder_starts_with_full_energy_capacity() {
+        let state = BiologicalState::founder(Sex::Male);
+        assert_eq!(state.energy_capacity(), 1.0);
+    }
+
+    #[test]
+    fn energy_can_never_exceed_a_reduced_energy_capacity() {
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_energy_capacity(-0.6).unwrap();
+        assert!((state.energy_capacity() - 0.4).abs() < 1e-6);
+        assert!(
+            (state.energy() - 0.4).abs() < 1e-6,
+            "energy must be re-clamped down the instant capacity shrinks below it"
+        );
+
+        // A huge positive delta still can't push energy past the
+        // now-reduced ceiling.
+        state.adjust_energy(100.0).unwrap();
+        assert!((state.energy() - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn energy_capacity_never_exceeds_one_even_with_a_huge_positive_delta() {
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_energy_capacity(100.0).unwrap();
+        assert_eq!(state.energy_capacity(), 1.0);
+    }
+
+    #[test]
+    fn energy_capacity_reaching_exactly_zero_kills_the_individual() {
+        let mut state = BiologicalState::founder(Sex::Female);
+        state.adjust_energy_capacity(-1.0).unwrap();
+        assert_eq!(state.energy_capacity(), 0.0);
+        assert!(
+            !state.is_alive(),
+            "energy_capacity hitting exactly zero must be fatal, on this exact call"
+        );
+    }
+
+    #[test]
+    fn energy_capacity_above_zero_never_kills_even_when_energy_itself_is_zero() {
+        // Decision #2 of SPEC-energy-and-nutrition.md: while capacity is
+        // above zero, current energy reaching zero must not itself be
+        // fatal — only capacity collapsing to exactly zero is.
+        let mut state = BiologicalState::founder(Sex::Male);
+        state.adjust_energy_capacity(-0.9).unwrap();
+        assert!((state.energy_capacity() - 0.1).abs() < 1e-6);
+        state.adjust_energy(-100.0).unwrap();
+        assert_eq!(state.energy(), 0.0);
+        assert!(
+            state.is_alive(),
+            "energy at zero, with capacity still above zero, must not be fatal"
+        );
+    }
+
+    #[test]
+    fn a_dead_individual_rejects_energy_capacity_updates_too() {
+        let mut state = BiologicalState::founder(Sex::Female);
+        state.adjust_health(-1.0).unwrap();
+        assert!(!state.is_alive());
+        assert_eq!(
+            state.adjust_energy_capacity(0.1),
+            Err(DeadIndividualError)
+        );
+    }
+
+    #[test]
+    fn from_checkpoint_fields_reconstructs_every_value_exactly() {
+        let state = BiologicalState::from_checkpoint_fields(
+            42.0, Sex::Female, 0.6, 0.3, 0.2, 0.5, 0.4, 0.1, 0.0, true, false, 7.5, 0.8,
+        );
+        assert_eq!(state.age_ticks(), 42.0);
+        assert_eq!(state.sex(), Sex::Female);
+        assert_eq!(state.health(), 0.6);
+        assert_eq!(state.hunger(), 0.3);
+        assert_eq!(state.thirst(), 0.2);
+        assert_eq!(state.energy(), 0.5);
+        assert_eq!(state.temperature(), 0.4);
+        assert_eq!(state.pain(), 0.1);
+        assert_eq!(state.pleasure(), 0.0);
+        assert!(state.is_pregnant());
+        assert!(!state.is_alive());
+        assert_eq!(state.carried_resources(), 7.5);
+        assert_eq!(state.energy_capacity(), 0.8);
+    }
+
+    #[test]
+    fn from_checkpoint_fields_clamps_energy_to_the_given_capacity() {
+        // A genuinely malformed/impossible input (energy above
+        // capacity) must still come out honest, not silently
+        // incoherent — same discipline every other mutator already
+        // enforces for this exact invariant.
+        let state = BiologicalState::from_checkpoint_fields(
+            0.0, Sex::Male, 1.0, 0.0, 0.0, 0.9, 0.5, 0.0, 0.0, false, true, 0.0, 0.4,
+        );
+        assert_eq!(state.energy(), 0.4);
     }
 
     #[test]

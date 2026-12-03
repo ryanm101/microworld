@@ -17,9 +17,9 @@ discipline (see `held_object`'s own doc comment in
 schema version or add a versioned conversion, don't silently break old
 checkpoints).
 **Acceptance criteria:**
-- [ ] `energy` can never exceed `energy_capacity` after any mutator call
-- [ ] A founder starts at `energy_capacity == 1.0`
-- [ ] Checkpoint read/write round-trips correctly (old-format test still
+- [x] `energy` can never exceed `energy_capacity` after any mutator call
+- [x] A founder starts at `energy_capacity == 1.0`
+- [x] Checkpoint read/write round-trips correctly (old-format test still
       passes via a versioned conversion, same as `held_object`'s)
 **Verification:** `cargo test -p biology -p persistence`
 **Dependencies:** None
@@ -34,13 +34,13 @@ checkpoints).
 `starved` branch — sustained hunger no longer damages health directly,
 it damages the capacity ceiling instead.
 **Acceptance criteria:**
-- [ ] Sustained hunger past onset measurably reduces `energy_capacity`
+- [x] Sustained hunger past onset measurably reduces `energy_capacity`
       over time, not health directly
-- [ ] `energy_capacity` reaching exactly `0.0` triggers death on that
+- [x] `energy_capacity` reaching exactly `0.0` triggers death on that
       tick (via the existing `adjust_energy_capacity`/`is_alive()`
       wiring — reuse the same "any 0.0..=1.0 field reaching its floor
       with a configured kill condition" pattern `health` already uses)
-- [ ] A fresh placeholder constant for the new curve, documented as
+- [x] A fresh placeholder constant for the new curve, documented as
       uncalibrated exactly like every existing one in this file
 **Verification:** `cargo test -p biology`
 **Dependencies:** E1.1
@@ -51,14 +51,14 @@ it damages the capacity ceiling instead.
 (capped at `1.0`), proportional to food consumed — alongside (not
 instead of) its existing `hunger`/`energy` effects.
 **Acceptance criteria:**
-- [ ] A real `Ingest` with real consumed food measurably raises
+- [x] A real `Ingest` with real consumed food measurably raises
       `energy_capacity`, never above `1.0`
 **Verification:** `cargo test -p simulation-core`
 **Dependencies:** E1.2
 **Estimated scope:** S
 
 ### Checkpoint E1
-- [ ] Success Criteria 1, 2 (digest spec) demonstrated
+- [x] Success Criteria 1, 2 (digest spec) demonstrated
 - [ ] Review with human before proceeding to E2
 
 ---

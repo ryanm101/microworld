@@ -1478,6 +1478,25 @@ pub fn apply_tick_biology(
                     );
                 }
                 let _ = biology.adjust_energy(energy_delta);
+                // SPEC-energy-and-nutrition.md Task E1.3: a successful
+                // Ingest also restores the food-governed
+                // `energy_capacity` ceiling — capped at `1.0` by
+                // `adjust_energy_capacity` itself — proportional to
+                // food consumed. Deliberately reuses this exact
+                // `energy_delta` (same cooking bonus/burn penalty and
+                // hunted-tier effort cost already folded in above)
+                // rather than a separately-calibrated value: "restores
+                // alongside its existing hunger/energy effects," per
+                // the spec, not a parallel economy with its own rate.
+                // Clamped to non-negative: a successful Ingest must
+                // never *reduce* the ceiling, even in the
+                // (not-supposed-to-happen, per
+                // BASE_HUNTED_INGEST_EFFORT_COST's own doc comment, but
+                // not proven impossible for every held-object
+                // sharpness/cooking-penalty combination) edge case
+                // where effort cost and a burn penalty combine to drive
+                // this negative.
+                let _ = biology.adjust_energy_capacity(energy_delta.max(0.0));
             }
         }
     }
@@ -2869,6 +2888,78 @@ mod tests {
 
         assert!(bio.hunger() < before.hunger());
         assert!(bio.energy() > before.energy());
+    }
+
+    /// SPEC-energy-and-nutrition.md Success Criterion 2: a real `Ingest`
+    /// measurably recovers `energy_capacity`. Starts from a reduced
+    /// capacity (not the founder default `1.0`, which would make
+    /// restoration unobservable — nothing can go higher than `1.0`
+    /// anyway) so the recovery is directly visible.
+    #[test]
+    fn ingest_at_a_real_food_patch_restores_energy_capacity() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(50, region_id);
+        let (mut food, patch_position) = grid_with_a_guaranteed_patch(&region_map, 50);
+
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_energy_capacity(-0.5).unwrap();
+        let before = bio;
+
+        apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            patch_position,
+            &mut food,
+            &MetabolicConfig::default(),
+            Some(qualifying_held_object()),
+            0.5,
+            0.0,
+            None,
+            0,
+            0,
+        );
+
+        assert!(
+            bio.energy_capacity() > before.energy_capacity(),
+            "a successful Ingest must measurably raise energy_capacity: before {}, after {}",
+            before.energy_capacity(),
+            bio.energy_capacity()
+        );
+    }
+
+    /// Success Criterion 2's explicit "capped at 1.0": an individual
+    /// already at full capacity must stay at exactly `1.0` after a
+    /// successful Ingest, never overflowing past it.
+    #[test]
+    fn ingest_never_pushes_energy_capacity_above_one() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(50, region_id);
+        let (mut food, patch_position) = grid_with_a_guaranteed_patch(&region_map, 50);
+
+        let mut bio = BiologicalState::founder(Sex::Female);
+        assert_eq!(bio.energy_capacity(), 1.0);
+
+        apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            patch_position,
+            &mut food,
+            &MetabolicConfig::default(),
+            Some(qualifying_held_object()),
+            0.5,
+            0.0,
+            None,
+            0,
+            0,
+        );
+
+        assert_eq!(bio.energy_capacity(), 1.0);
     }
 
     #[test]

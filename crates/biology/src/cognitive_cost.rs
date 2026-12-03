@@ -1,16 +1,27 @@
 //! Cognitive energy cost: biological energy drain as a function of
 //! brain complexity (SPEC-cognitive-evolution.md §24.8).
 //!
-//! This drains [`BiologicalState::energy`] — the *same* field
-//! `metabolism::apply_metabolic_consequences` already watches for the
-//! exhaustion threshold. It is an **additional drain on an existing
-//! field**, not a second, parallel health-damage path: a complex
-//! brain doesn't get its own independent way to kill its owner, it
-//! just makes energy run out faster, which composes with exhaustion's
-//! existing health consequence exactly like running/foraging would.
-//! Per the source spec's explicit principle, costs are expressed in
-//! these simulated units only — replacing the physical hardware a
+//! This drains [`BiologicalState::energy`] — the same current-stamina
+//! field `Rest` restores and passive drift already drains. It is an
+//! **additional drain on an existing field**, not a second, parallel
+//! health-damage path: a complex brain doesn't get its own independent
+//! way to kill its owner, it just makes energy run out faster, which
+//! composes with every other energy drain exactly like running/foraging
+//! would. Per the source spec's explicit principle, costs are expressed
+//! in these simulated units only — replacing the physical hardware a
 //! brain happens to run on must not change this number.
+//!
+//! **Under SPEC-energy-and-nutrition.md's two-tier model, this cannot
+//! kill on its own anymore.** `energy` reaching zero is no longer
+//! directly fatal (`metabolism`'s old "exhaustion" branch was retired
+//! entirely — see that module's doc comment); only
+//! [`BiologicalState::energy_capacity`] collapsing to zero is, and
+//! nothing in this module ever touches `energy_capacity`. A brain
+//! expensive enough to keep `energy` pinned at zero indefinitely is
+//! real — `Rest` cannot win against a drain faster than its own
+//! restoration rate — but it is not, by itself, lethal; it only makes
+//! an individual permanently sluggish/low-stamina. See this file's
+//! `sustained_cognitive_cost_alone_no_longer_kills` test.
 
 use crate::BiologicalState;
 
@@ -167,12 +178,13 @@ mod tests {
     }
 
     #[test]
-    fn sustained_cognitive_cost_alone_can_drive_an_individual_to_exhaustion() {
-        // Proves this composes with the EXISTING exhaustion mechanic
-        // (crate::metabolism) rather than needing its own death path:
-        // draining energy via cognition, then running the existing
-        // metabolic-consequence function, is fatal exactly like
-        // draining energy any other way would be.
+    fn sustained_cognitive_cost_alone_no_longer_kills() {
+        // SPEC-energy-and-nutrition.md retired the old "exhaustion"
+        // direct-health-damage branch: draining `energy` to zero via
+        // cognition (with hunger never rising, so `energy_capacity`
+        // never depletes either) must leave the individual alive
+        // indefinitely — only `energy_capacity` reaching zero can kill
+        // now, and nothing in this module touches that field.
         use crate::{apply_metabolic_consequences, MetabolicConfig};
         let mut state = BiologicalState::founder(Sex::Male);
         let cost_config = CognitiveEnergyCostConfig {
@@ -183,9 +195,6 @@ mod tests {
             per_memory_capacity_unit_cost: 0.0,
         };
         let metabolic_config = MetabolicConfig::default();
-        // 20 ticks to drain energy to zero at this cost, then ~667 more
-        // at the exhaustion curve's max-deficit damage rate to kill —
-        // see crate::metabolism's realistic-timescale calibration.
         for _ in 0..1_000 {
             if !state.is_alive() {
                 break;
@@ -194,10 +203,15 @@ mod tests {
             apply_metabolic_consequences(&mut state, &metabolic_config);
         }
         assert!(
-            !state.is_alive(),
-            "a brain expensive enough to drain energy faster than it's \
-             replenished should eventually be fatal via the existing \
-             exhaustion mechanic, not a separate cause of death"
+            state.is_alive(),
+            "cognitive cost alone, with hunger untouched, must never be fatal under \
+             the energy-capacity model"
+        );
+        assert_eq!(state.energy(), 0.0, "energy itself should still have bottomed out");
+        assert_eq!(
+            state.energy_capacity(),
+            1.0,
+            "capacity must be untouched — nothing here ever drains it"
         );
     }
 }
