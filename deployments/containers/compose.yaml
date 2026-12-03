@@ -6,6 +6,14 @@ version: "3.8"
 # resolves hostnames, not just IP literals — see region-node's hostname
 # resolution support).
 #
+# --migration-bind/--migration-peer (port 9002, one above the Raft RPC
+# port 9001): SPEC-colonization-and-migration.md's own, independent
+# transport for cross-region migration payloads (Decision 2 — never
+# shares the Raft channel). Required on every node, same as --bind/
+# --peer; the migration side-channel reports (MigrationReport) piggyback
+# on the existing --peer addresses via a further fixed port offset, so
+# no third address list is needed here.
+#
 # --mqtt-host=host.containers.internal: each node tries to publish
 # telemetry to Mosquitto via Podman's host-gateway DNS name, reaching
 # whatever `deployments/observability/compose.yaml` published on the
@@ -43,6 +51,12 @@ services:
       - --peer=4=region-4:9001
       - --peer=5=region-5:9001
       - --peer=6=region-6:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
@@ -65,6 +79,12 @@ services:
       - --peer=4=region-4:9001
       - --peer=5=region-5:9001
       - --peer=6=region-6:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
@@ -86,6 +106,12 @@ services:
       - --peer=4=region-4:9001
       - --peer=5=region-5:9001
       - --peer=6=region-6:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
@@ -107,6 +133,12 @@ services:
       - --peer=3=region-3:9001
       - --peer=5=region-5:9001
       - --peer=6=region-6:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=5=region-5:9002
+      - --migration-peer=6=region-6:9002
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
@@ -128,6 +160,12 @@ services:
       - --peer=3=region-3:9001
       - --peer=4=region-4:9001
       - --peer=6=region-6:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=6=region-6:9002
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
@@ -149,6 +187,12 @@ services:
       - --peer=3=region-3:9001
       - --peer=4=region-4:9001
       - --peer=5=region-5:9001
+      - --migration-bind=0.0.0.0:9002
+      - --migration-peer=1=region-1:9002
+      - --migration-peer=2=region-2:9002
+      - --migration-peer=3=region-3:9002
+      - --migration-peer=4=region-4:9002
+      - --migration-peer=5=region-5:9002
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
