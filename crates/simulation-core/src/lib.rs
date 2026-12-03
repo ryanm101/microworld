@@ -18,6 +18,7 @@ use biology::{
     ThermalConfig, ThirstConfig,
 };
 use brain_api::{Brain, Experience};
+use evolution::lifetime_conversion::convert_brain;
 use ecology::{
     FireConfig, FireGrid, ForageSignal, ForagingConfig, ForagingGrid, PredatorConfig,
     PredatorGrid, RawMaterialConfig, RawMaterialGrid, ResourceKind,
@@ -3008,6 +3009,15 @@ pub struct TickOutcome {
     /// This tick's dehydration consequence step was what killed this
     /// individual — see [`IngestOutcome::dehydration_fatal`].
     pub dehydration_fatal: bool,
+    /// This individual's brain was just run through
+    /// `evolution::lifetime_conversion::convert_brain` and the result
+    /// installed back into `individual.brain` — see
+    /// [`LIFETIME_BRAIN_CONVERSION_LIFESPAN_FRACTION`]'s doc comment
+    /// for the real trigger and its honestly-scoped live effect (a
+    /// same-architecture snapshot/restore round trip, in this
+    /// `TabularBrain`-only population — never an actual architecture
+    /// change here).
+    pub brain_converted: bool,
 }
 
 /// Looks up a region's runtime state. Every caller of this function
@@ -3083,6 +3093,104 @@ fn resolve_movement(
                 }
                 Err(_) => false,
             }
+        }
+        Err(_) => false,
+    }
+}
+
+/// Fraction of an individual's own inherited `lifespan_ticks` at which
+/// [`apply_lifetime_brain_conversion`] fires once, per individual, per
+/// run (SPEC-cognitive-evolution.md §24.7's
+/// `evolution::lifetime_conversion::convert_brain` — real, tested,
+/// versioned brain-swap machinery that, before this task, had no live
+/// caller anywhere in this workspace's deployable binary). The
+/// midpoint of an individual's own real life is a defensible,
+/// non-arbitrary moment to re-run a brain through its own
+/// snapshot/restore round trip — but *why 0.5 specifically* has no
+/// real backing data (no measurement here suggests a Q-table benefits
+/// from a refresh at any particular life fraction); this is the same
+/// "placeholder, uncalibrated" status as every other tunable constant
+/// in this file (`TOOL_WEAR_PER_USE`, `MINIMUM_HUNTING_SHARPNESS`,
+/// `WOOD_FUEL_PER_IGNITION`).
+///
+/// **What actually happens when this fires, honestly stated:** this
+/// workspace's entire live population (`applications/region-node`) is
+/// `brain_tabular::TabularBrain` — nothing else is ever constructed
+/// anywhere in that binary's real tick loop. Since
+/// [`apply_lifetime_brain_conversion`] always calls `convert_brain`
+/// with `target` set to the individual's own current
+/// `BrainArchitecture` (there is no second live architecture to
+/// convert *to*), every real call this constant ever triggers takes
+/// `convert_brain`'s same-architecture path: a genuine decode/re-encode
+/// of the individual's real Q-table through
+/// `TabularBrain::snapshot`/`from_snapshot`, with every learned value
+/// preserved exactly (`weights_transferred: true`) — real work (the
+/// table is actually serialized and actually re-deserialized), but not
+/// "this individual's architecture evolves," which it never does in
+/// this population. The general cross-architecture path `convert_brain`
+/// also implements is now live-reachable and will perform a real
+/// architecture swap the moment a second architecture ever exists in
+/// live play; today it simply never gets exercised here.
+///
+/// **Checkpoint-restart limitation, accepted:** detected as a
+/// `before`/`after` `age_ticks()` crossing within one tick (see the
+/// call site), not a stored per-individual flag — so an individual
+/// restored from a checkpoint already past this fraction of its own
+/// lifespan never crosses it again in this process and simply never
+/// gets a real lifetime conversion. Narrower, not incorrect: the same
+/// accepted "a restart can only start counting again from where it
+/// resumes" tradeoff `RegionPopulation::pregnancies`/`death_ticks`
+/// already document in `applications/region-node`.
+const LIFETIME_BRAIN_CONVERSION_LIFESPAN_FRACTION: f32 = 0.5;
+
+/// Runs `individual`'s current brain through
+/// `evolution::lifetime_conversion::convert_brain` and installs the
+/// result back into `individual.brain` — the real wiring point
+/// [`LIFETIME_BRAIN_CONVERSION_LIFESPAN_FRACTION`]'s doc comment
+/// describes. `target` is always the individual's own current
+/// architecture, read straight off its own fresh snapshot, since this
+/// population never holds a second architecture to convert *to* — see
+/// that constant's doc comment for the full honesty accounting.
+///
+/// `seed` is the individual's own id — the same deterministic-reseed-
+/// on-restore convention `applications/region-node`'s checkpoint-
+/// restore path (`record_to_individual`) already uses for the
+/// identical `TabularBrain::from_snapshot` call: restoring a brain
+/// never recovers pre-restore RNG state, only deterministic Q-values,
+/// so reusing the same seed on every real milestone an individual ever
+/// crosses is exactly as real/deterministic as a checkpoint restart
+/// already is, not a new category of nondeterminism.
+///
+/// Returns whether the conversion actually happened. `convert_brain`
+/// can only fail here if the individual's own `snapshot()` isn't
+/// decodable by its own tagged architecture's `from_snapshot` — a real
+/// bug in that brain implementation, not a condition this live tick
+/// loop should crash the whole simulation over, so a failure simply
+/// leaves `individual.brain` untouched for this tick.
+///
+/// **Known, accepted limitation:** `convert_brain`'s own
+/// same-architecture path always decodes/constructs with
+/// `TabularConfig::default()` — `convert_brain`'s public signature has
+/// no config-injection parameter, so it cannot be handed this node's
+/// own configured `tabular_config`
+/// (`PopulationConfig::max_q_table_entries`, settable via
+/// `--max-q-table-entries=`). For a node running at the default
+/// capacity (`TabularConfig::default().max_q_table_entries ==
+/// PopulationConfig::default().max_q_table_entries == 500`, the common
+/// case) this is invisible. For a node explicitly configured away from
+/// that default, a converted individual's Q-table capacity bound
+/// silently reverts to 500 from that point in its life onward.
+/// Extending `convert_brain`'s signature to accept a per-architecture
+/// config override is real, separate work this task's narrow "wire the
+/// existing mechanism into one real tick-loop trigger" scope doesn't
+/// justify.
+fn apply_lifetime_brain_conversion(individual: &mut SimIndividual) -> bool {
+    let snapshot = individual.brain.snapshot();
+    let target = snapshot.architecture;
+    match convert_brain(&snapshot, target, individual.id.value()) {
+        Ok((brain, _record)) => {
+            individual.brain = brain;
+            true
         }
         Err(_) => false,
     }
@@ -3256,6 +3364,22 @@ pub fn advance_individual_one_tick(
     }
     let after = individual.biology;
 
+    // Real age-based life-stage milestone (see
+    // `LIFETIME_BRAIN_CONVERSION_LIFESPAN_FRACTION`'s doc comment for
+    // the full honesty accounting): fires at most once per individual,
+    // detected as a crossing between this tick's `before`/`after`
+    // `age_ticks()` rather than a stored per-individual flag, since
+    // `age_ticks` only ever increases by exactly `1.0` per live tick
+    // (see `apply_tick_biology`'s own `advance_age` call) — a crossing
+    // can only ever happen on one real tick in an individual's whole
+    // life. Gated on `after.is_alive()` so a tick that kills the
+    // individual outright never bothers converting a brain that's
+    // about to stop mattering.
+    let milestone = LIFETIME_BRAIN_CONVERSION_LIFESPAN_FRACTION * individual.traits.lifespan_ticks;
+    let crossed_milestone_this_tick = before.age_ticks() < milestone && after.age_ticks() >= milestone;
+    let brain_converted =
+        after.is_alive() && crossed_milestone_this_tick && apply_lifetime_brain_conversion(individual);
+
     let delta = BiologicalDelta::between(&before, &after);
     let reward = calculate_reward(&delta, &RewardWeights::default());
     // Recorded *before* the terminal/non-terminal branch below so
@@ -3295,6 +3419,7 @@ pub fn advance_individual_one_tick(
         cooked: ingest_outcome.cooked,
         burnt: ingest_outcome.burnt,
         dehydration_fatal: ingest_outcome.dehydration_fatal,
+        brain_converted,
     }
 }
 
@@ -7777,5 +7902,216 @@ mod tests {
             (bio.energy_capacity() - 0.4).abs() < 1e-4,
             "capacity itself must be untouched by Rest — only food can raise it"
         );
+    }
+
+    // --- Lifetime brain conversion ---
+
+    /// Direct proof of [`apply_lifetime_brain_conversion`] in isolation,
+    /// against a real, trained `TabularBrain` — the same "drive real
+    /// decide/learn cycles, then prove the round trip preserves them
+    /// byte-for-byte" shape `evolution::lifetime_conversion`'s own
+    /// tests use, just exercised through this crate's real live-tick
+    /// wiring point instead of calling `convert_brain` directly.
+    #[test]
+    fn apply_lifetime_brain_conversion_preserves_every_learned_value_exactly_for_a_real_tabular_brain(
+    ) {
+        let region_id = RegionId::new(0);
+        let mut individual = SimIndividual::new(
+            IndividualId::new(1),
+            region_id,
+            LocalPosition { x: 5, y: 5 },
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            BiologicalState::founder(Sex::Female),
+            Box::new(brain_tabular::TabularBrain::new(
+                1,
+                brain_tabular::TabularConfig::default(),
+            )),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            InteractionHistory::new(InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        // Drive real decide/learn cycles directly against the brain so
+        // there is real, non-default Q-table state to either preserve
+        // or lose — mirrors `lifetime_conversion`'s own
+        // `trained_tabular_snapshot` test fixture.
+        let obs = Observation::zeroed();
+        for _ in 0..20 {
+            let action = individual.brain.decide(&obs);
+            individual.brain.learn(&Experience {
+                observation: obs,
+                action,
+                reward: 1.0,
+                next_observation: obs,
+                next_action: Some(ActionIntent { kind: ActionKind::Rest }),
+                terminal: false,
+            });
+        }
+        let before = individual.brain.snapshot();
+        assert!(
+            !before.payload.is_empty(),
+            "the Q-table must have real learned state before conversion for this test to mean \
+             anything"
+        );
+
+        let converted = apply_lifetime_brain_conversion(&mut individual);
+
+        assert!(
+            converted,
+            "a real individual's own snapshot must always be decodable by its own architecture"
+        );
+        assert_eq!(
+            individual.brain.snapshot().payload,
+            before.payload,
+            "a same-architecture lifetime conversion must preserve every learned Q-value exactly \
+             — this population never holds a second architecture to convert to"
+        );
+    }
+
+    /// Real-tick-loop proof that
+    /// [`LIFETIME_BRAIN_CONVERSION_LIFESPAN_FRACTION`]'s milestone fires
+    /// exactly once, on the exact real tick an individual's own
+    /// `age_ticks` first crosses half its own inherited `lifespan_ticks`
+    /// — not on every tick afterward, and not early.
+    #[test]
+    fn advance_individual_one_tick_fires_the_lifetime_brain_conversion_exactly_once_at_the_real_age_milestone(
+    ) {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 5);
+        let position = first_passable_tile(&regions.get(&region_id).unwrap().map);
+        let lifespan_ticks = 20.0;
+        let traits = biology::Traits::with_lifespan_range(
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            lifespan_ticks,
+            0.5,
+            &biology::LifespanRange {
+                min_ticks: lifespan_ticks,
+                max_ticks: lifespan_ticks,
+            },
+        );
+        let mut individual = SimIndividual::new(
+            IndividualId::new(1),
+            region_id,
+            position,
+            traits,
+            BiologicalState::founder(Sex::Female),
+            Box::new(brain_tabular::TabularBrain::new(
+                3,
+                brain_tabular::TabularConfig::default(),
+            )),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            InteractionHistory::new(InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+
+        // Stops well short of tick 20, where `lifespan_ticks` itself
+        // (20.0) is reached and a real, *expected* old-age death fires
+        // — this test is only about the 0.5-fraction milestone at tick
+        // 10, not about outliving the individual's own full lifespan.
+        let mut converted_ticks = Vec::new();
+        for tick in 1..=15u64 {
+            let outcome = advance_individual_one_tick(
+                &mut individual,
+                &mut regions,
+                &RegionGridLayout::default(),
+                &BoundaryConfig::default(),
+                &MetabolicConfig::default(),
+                tick,
+            );
+            assert!(
+                outcome.alive,
+                "this test's short window on default traits, well short of lifespan_ticks, must \
+                 not see a real death from passive drift alone, tick {tick}"
+            );
+            if outcome.brain_converted {
+                converted_ticks.push(tick);
+            }
+        }
+
+        assert_eq!(
+            converted_ticks,
+            vec![10],
+            "a real age milestone at 0.5 * lifespan_ticks (20.0) must fire exactly once, on the \
+             exact tick age_ticks first reaches 10.0, got {converted_ticks:?}"
+        );
+    }
+
+    /// Honesty check on the documented checkpoint-restart limitation:
+    /// an individual whose `age_ticks` is already past the milestone
+    /// before this run even starts (standing in for a real individual
+    /// restored from a checkpoint after a real restart) never crosses
+    /// it again — the trigger is a real `before`/`after` crossing
+    /// detection, not a stored "have I converted yet" flag, so there is
+    /// genuinely nothing left to cross.
+    #[test]
+    fn an_individual_already_past_the_milestone_before_this_run_never_converts_during_it() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 9);
+        let position = first_passable_tile(&regions.get(&region_id).unwrap().map);
+        let lifespan_ticks = 20.0;
+        let traits = biology::Traits::with_lifespan_range(
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            0.5,
+            lifespan_ticks,
+            0.5,
+            &biology::LifespanRange {
+                min_ticks: lifespan_ticks,
+                max_ticks: lifespan_ticks,
+            },
+        );
+        let mut biology = BiologicalState::founder(Sex::Female);
+        biology
+            .advance_age(15.0, lifespan_ticks)
+            .expect("a living founder's age always advances");
+        let mut individual = SimIndividual::new(
+            IndividualId::new(1),
+            region_id,
+            position,
+            traits,
+            biology,
+            Box::new(brain_tabular::TabularBrain::new(
+                4,
+                brain_tabular::TabularConfig::default(),
+            )),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            InteractionHistory::new(InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+
+        for tick in 1..=4u64 {
+            let outcome = advance_individual_one_tick(
+                &mut individual,
+                &mut regions,
+                &RegionGridLayout::default(),
+                &BoundaryConfig::default(),
+                &MetabolicConfig::default(),
+                tick,
+            );
+            assert!(
+                !outcome.brain_converted,
+                "an individual already past the milestone before this run started must never \
+                 cross it again, tick {tick}"
+            );
+        }
     }
 }

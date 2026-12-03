@@ -2528,6 +2528,7 @@ dependencies = [
  "chronicle",
  "communication",
  "ecology",
+ "evolution",
  "geography",
  "identifiers",
  "materials",

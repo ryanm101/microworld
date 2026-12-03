@@ -5,6 +5,7 @@ version.workspace = true
 
 [dependencies]
 identifiers = { path = "../identifiers" }
+evolution = { path = "../evolution" }
 geography = { path = "../geography" }
 ecology = { path = "../ecology" }
 biology = { path = "../biology" }
