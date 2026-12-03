@@ -87,6 +87,7 @@ mod character;
 mod digest;
 mod era;
 mod events;
+mod leadership;
 mod narrator;
 mod naming;
 
@@ -100,6 +101,9 @@ pub use era::{
     ERA_WINDOW_CAPACITY, REGULAR_TOOL_USE_FRACTION_THRESHOLD,
 };
 pub use character::{measure_social_dynamics, InteractionCounts, SocialDynamics};
+pub use leadership::{
+    ImitationFact, LeadershipWindow, LeadershipWindowConfig, LEADERSHIP_WINDOW_CAPACITY,
+};
 pub use digest::{
     generate_digest, Digest, Period, DAILY_TICKS, MONTHLY_TICKS, WEEKLY_TICKS, YEARLY_TICKS,
 };
