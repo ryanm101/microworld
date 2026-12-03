@@ -106,50 +106,93 @@ pub fn time_of_day_fraction(tick: u64) -> f32 {
 pub const METABOLIC_HUNGER_PER_TICK: f32 = 0.002;
 pub const METABOLIC_ENERGY_PER_TICK: f32 = 0.001;
 
-/// Task N2.2's "shelter's second purpose," the `Rest` half
-/// (`SPEC-nature-predators-and-nightfall.md`; see [`predator_attack_damage`]'s
-/// doc comment for the attack half): the smallest fraction of
-/// [`METABOLIC_ENERGY_PER_TICK`]'s flat passive drain a real `Rest`
-/// taken at night on the most-buffered terrain
-/// (`thermal_buffer_coefficient == 0.0`) still pays. A **documented
-/// placeholder**, same discipline as every other uncalibrated constant
-/// in this file (`THERMAL_DRIFT_BASE_RATE`, `BASE_STRIKE_INJURY_AMOUNT`,
-/// etc.): `0.5` means night-sheltering at best halves the passive drain
-/// `Rest`-ing elsewhere/by day still pays — not a claim about any
-/// measured real metabolic saving. See [`passive_energy_drain`]'s doc
-/// comment for the exact formula this feeds.
-pub const NIGHT_SHELTERED_REST_MIN_ENERGY_DRAIN_FRACTION: f32 = 0.5;
+/// SPEC-energy-and-nutrition.md Task E2.1: how much of a full night's
+/// sheltered `Rest` restoration one tick of real `Rest` contributes, at
+/// the most-buffered terrain (`thermal_buffer_coefficient == 0.0`).
+/// Set to exactly `1.0 / NIGHT_LENGTH_TICKS` so `NIGHT_LENGTH_TICKS`
+/// consecutive sheltered `Rest` ticks restore `energy` from `0.0` all
+/// the way up to `energy_capacity`'s current ceiling exactly (Success
+/// Criterion 3's "a real sheltered Rest over a full simulated night
+/// restores energy to the individual's current energy_capacity"), with
+/// the final tick's own clamp (`BiologicalState::adjust_energy`'s
+/// `.clamp(0.0, energy_capacity)`) absorbing any floating-point
+/// rounding. **Replaces** Task N2.2's old
+/// `NIGHT_SHELTERED_REST_MIN_ENERGY_DRAIN_FRACTION`/
+/// `passive_energy_drain` mechanic (a reduced *drain*) — this spec's
+/// "Never" clause is explicit that `Rest` must actively restore, not
+/// merely drain less, so that mechanic is retired outright, not tuned.
+/// A **documented placeholder** like every other constant in this
+/// file: there is no real caloric-recovery-rate reference this project
+/// has calibrated against; "one full night" is picked purely as the
+/// natural, round unit of measurement for full restoration. Re-measured
+/// against the real `region-node` survival-margin canary
+/// (`a_majority_of_founders_survive_past_the_tick_window_that_previously_
+/// killed_them_all`) after this change — see that test's own call site
+/// for the numbers this value was kept at.
+pub const SHELTERED_REST_RESTORATION_PER_TICK: f32 = 1.0 / NIGHT_LENGTH_TICKS as f32;
 
-/// Real per-tick passive energy drain [`apply_tick_biology`] applies,
-/// before any `Ingest`/thermal/metabolic consequence. [`METABOLIC_ENERGY_PER_TICK`]
-/// for every action except a real `Rest` taken at night
-/// (`is_night(tick)` — Task N1.1), which instead pays a reduced amount
-/// that interpolates between
-/// [`NIGHT_SHELTERED_REST_MIN_ENERGY_DRAIN_FRACTION`] (fully buffered
-/// terrain, `thermal_buffer_coefficient == 0.0`) and the full,
-/// undiscounted rate (fully exposed terrain, `thermal_buffer_coefficient
-/// == 1.0`) — the identical "lower coefficient = better buffered =
-/// smaller effect" direction `apply_tick_biology`'s own thermal-drift
-/// step, and [`predator_attack_damage`], both already use for this
-/// exact coefficient (the spec's own default hypothesis: reuse
-/// `thermal_buffer_coefficient`, don't invent a second number). `Rest`
-/// during the day, or any other action at any time, always pays the
-/// full, undiscounted [`METABOLIC_ENERGY_PER_TICK`] — this never
-/// *increases* drain versus the pre-N2.2 baseline, only reduces it
-/// under the one documented condition the spec actually asks for.
-pub fn passive_energy_drain(
-    action: ActionKind,
-    is_night: bool,
+/// Lower bound of the real per-tick random fraction (of
+/// [`SHELTERED_REST_RESTORATION_PER_TICK`]) an **unsheltered** real
+/// night `Rest` tick restores, at the least-buffered terrain
+/// (`thermal_buffer_coefficient == 1.0`) — Task E2.1. The spec's own
+/// suggested starting band ("half to three-quarters of a full sheltered
+/// refill"), taken directly rather than invented. A **documented
+/// placeholder**, same status as every other uncalibrated constant in
+/// this file.
+pub const UNSHELTERED_REST_RESTORATION_MIN_FRACTION: f32 = 0.5;
+
+/// Upper bound — see [`UNSHELTERED_REST_RESTORATION_MIN_FRACTION`]'s doc
+/// comment. `0.75`, the spec's own suggested band's other edge.
+pub const UNSHELTERED_REST_RESTORATION_MAX_FRACTION: f32 = 0.75;
+
+/// Independent RNG salt mixed into the same `tick`/`position`/
+/// `individual_id` seed shape [`food_burns_near_fire`] uses, so an
+/// unsheltered night `Rest` roll and a same-tick cooking roll for the
+/// same individual never correlate — this crate's own repeated instance
+/// of the "own salt constant, never silently correlate with another
+/// stream" discipline (see [`PREDATOR_RNG_SALT`]'s doc comment).
+const REST_RESTORATION_RNG_SALT: u64 = 0x5245_5354_4E49_4748;
+
+/// Real per-tick `Rest` restoration toward `energy_capacity` — Task
+/// E2.1. Continuously interpolates between
+/// [`SHELTERED_REST_RESTORATION_PER_TICK`] (`thermal_buffer_coefficient
+/// == 0.0`, fully buffered — reaches the full rate exactly, no
+/// randomness) and a real per-tick splitmix64-seeded random fraction of
+/// that same rate, in [`UNSHELTERED_REST_RESTORATION_MIN_FRACTION`,
+/// `UNSHELTERED_REST_RESTORATION_MAX_FRACTION`) (`thermal_buffer_
+/// coefficient == 1.0`, fully exposed) — the same "lower coefficient =
+/// better buffered = bigger effect" direction every other thermal-
+/// buffer-scaled constant in this file already uses
+/// (`passive_energy_drain`'s historical shape, [`predator_attack_damage`],
+/// the thermal-drift step). The randomness comes from the exact same
+/// [`cooking_splitmix64`]/[`cooking_unit_float`] approach
+/// [`food_burns_near_fire`] already established (see that function's
+/// doc comment), seeded independently via [`REST_RESTORATION_RNG_SALT`]
+/// so the two rolls never correlate. Only ever called for a real `Rest`
+/// at night (`is_night(tick) && action == Rest`); see
+/// [`apply_tick_biology`]'s call site.
+fn night_rest_restoration_per_tick(
     thermal_buffer_coefficient: f32,
+    tick: u64,
+    position: LocalPosition,
+    individual_id: u64,
 ) -> f32 {
-    if is_night && matches!(action, ActionKind::Rest) {
-        let coefficient = thermal_buffer_coefficient.clamp(0.0, 1.0);
-        let fraction = NIGHT_SHELTERED_REST_MIN_ENERGY_DRAIN_FRACTION
-            + (1.0 - NIGHT_SHELTERED_REST_MIN_ENERGY_DRAIN_FRACTION) * coefficient;
-        METABOLIC_ENERGY_PER_TICK * fraction
-    } else {
-        METABOLIC_ENERGY_PER_TICK
+    let coefficient = thermal_buffer_coefficient.clamp(0.0, 1.0);
+    if coefficient <= 0.0 {
+        return SHELTERED_REST_RESTORATION_PER_TICK;
     }
+    let mut state = tick
+        ^ (position.x as u64).wrapping_mul(0x1000_0001)
+        ^ (position.y as u64).wrapping_mul(0x2000_0003)
+        ^ individual_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ REST_RESTORATION_RNG_SALT;
+    let random_fraction = UNSHELTERED_REST_RESTORATION_MIN_FRACTION
+        + cooking_unit_float(&mut state)
+            * (UNSHELTERED_REST_RESTORATION_MAX_FRACTION
+                - UNSHELTERED_REST_RESTORATION_MIN_FRACTION);
+    let unsheltered_rate = SHELTERED_REST_RESTORATION_PER_TICK * random_fraction;
+    SHELTERED_REST_RESTORATION_PER_TICK
+        + (unsheltered_rate - SHELTERED_REST_RESTORATION_PER_TICK) * coefficient
 }
 
 /// Base rate at which `BiologicalState.temperature` moves toward a tile's
@@ -1407,14 +1450,19 @@ pub fn apply_tick_biology(
         return IngestOutcome::default();
     }
     let _ = biology.adjust_hunger(METABOLIC_HUNGER_PER_TICK);
-    // Task N2.2: a real Rest taken at night on well-buffered terrain
-    // pays a reduced passive energy drain — see
-    // `passive_energy_drain`'s own doc comment for the exact formula.
-    // Every other action/time-of-day combination is unaffected,
-    // including `Rest` by day.
-    let energy_drain =
-        passive_energy_drain(action.kind, is_night(tick), thermal_buffer_coefficient);
-    let _ = biology.adjust_energy(-energy_drain);
+    // SPEC-energy-and-nutrition.md Task E2.1: a real Rest taken at
+    // night actively restores energy toward energy_capacity — see
+    // `night_rest_restoration_per_tick`'s own doc comment for the exact
+    // formula. Every other action/time-of-day combination (including
+    // Rest by day) pays the ordinary flat passive drain, unaffected by
+    // this change.
+    if is_night(tick) && matches!(action.kind, ActionKind::Rest) {
+        let restoration =
+            night_rest_restoration_per_tick(thermal_buffer_coefficient, tick, position, individual_id);
+        let _ = biology.adjust_energy(restoration);
+    } else {
+        let _ = biology.adjust_energy(-METABOLIC_ENERGY_PER_TICK);
+    }
     // Thermal drift (Task T1.3): body temperature moves toward the real
     // per-tile `ambient_temperature` this tick, at a rate `thermal_
     // buffer_coefficient` modulates — lower coefficient (more buffered
@@ -6143,48 +6191,95 @@ mod tests {
         );
     }
 
-    /// Acceptance criterion: "Resting on well-buffered terrain at night
-    /// measurably reduces passive energy drain versus the same action
-    /// on open terrain or during the day." Direct unit coverage of
-    /// [`passive_energy_drain`]'s formula across all four comparisons
-    /// the acceptance criterion names.
+    /// Success Criterion 3's "a full night restores energy to the
+    /// individual's current energy_capacity": at the most-buffered
+    /// terrain (`thermal_buffer_coefficient == 0.0`), restoration is
+    /// exact and deterministic every tick, never randomized.
     #[test]
-    fn passive_energy_drain_is_reduced_only_for_a_real_rest_at_night_on_well_buffered_terrain() {
-        let forest_coefficient = geography::TerrainType::Forest.thermal_buffer_coefficient();
-        let ice_coefficient = geography::TerrainType::Ice.thermal_buffer_coefficient();
+    fn night_rest_restoration_is_exact_and_deterministic_at_full_shelter() {
+        for tick in [0u64, 7, 100, 9_999] {
+            let restoration = night_rest_restoration_per_tick(
+                0.0,
+                tick,
+                LocalPosition { x: tick as u32 % 50, y: 3 },
+                42,
+            );
+            assert_eq!(restoration, SHELTERED_REST_RESTORATION_PER_TICK);
+        }
+    }
 
-        let night_forest_rest = passive_energy_drain(ActionKind::Rest, true, forest_coefficient);
-        let night_ice_rest = passive_energy_drain(ActionKind::Rest, true, ice_coefficient);
-        let day_forest_rest = passive_energy_drain(ActionKind::Rest, false, forest_coefficient);
-        let night_forest_non_rest = passive_energy_drain(ActionKind::NoOp, true, forest_coefficient);
-
+    /// Success Criterion 3's "a real unsheltered Rest restores
+    /// measurably less, with documented randomness bounds, never
+    /// fully": at the least-buffered terrain
+    /// (`thermal_buffer_coefficient == 1.0`), every single draw must
+    /// land inside the documented band, and repeated draws must not all
+    /// be identical (proving this is genuinely randomized, not a
+    /// disguised flat fraction).
+    #[test]
+    fn night_rest_restoration_is_randomized_and_bounded_at_full_exposure() {
+        let min = SHELTERED_REST_RESTORATION_PER_TICK * UNSHELTERED_REST_RESTORATION_MIN_FRACTION;
+        let max = SHELTERED_REST_RESTORATION_PER_TICK * UNSHELTERED_REST_RESTORATION_MAX_FRACTION;
+        let mut distinct_values = std::collections::HashSet::new();
+        for tick in 0..200u64 {
+            let restoration =
+                night_rest_restoration_per_tick(1.0, tick, LocalPosition { x: 1, y: 1 }, 7);
+            assert!(
+                (min..max).contains(&restoration),
+                "tick {tick}: unsheltered restoration {restoration} outside the documented \
+                 band [{min}, {max})"
+            );
+            assert!(
+                restoration < SHELTERED_REST_RESTORATION_PER_TICK,
+                "unsheltered restoration must never reach the fully-sheltered rate"
+            );
+            distinct_values.insert(restoration.to_bits());
+        }
         assert!(
-            night_forest_rest < night_ice_rest,
-            "night-resting on well-buffered Forest must drain less than night-resting on \
-             exposed Ice: forest {night_forest_rest}, ice {night_ice_rest}"
-        );
-        assert!(
-            night_forest_rest < day_forest_rest,
-            "night-resting on well-buffered terrain must drain less than resting the same \
-             terrain by day: night {night_forest_rest}, day {day_forest_rest}"
-        );
-        assert_eq!(
-            day_forest_rest, METABOLIC_ENERGY_PER_TICK,
-            "Rest by day must still pay the full, undiscounted rate"
-        );
-        assert_eq!(
-            night_forest_non_rest, METABOLIC_ENERGY_PER_TICK,
-            "a non-Rest action at night must still pay the full, undiscounted rate"
+            distinct_values.len() > 1,
+            "200 ticks of unsheltered restoration must not all be identical — this should be \
+             real per-tick randomness, not a disguised flat fraction"
         );
     }
 
-    /// The same real wiring proof `a_real_individual_on_better_buffered_forest_terrain_drifts_more_slowly_than_on_ice`
-    /// (Task T1.3) already established for thermal drift, applied here
-    /// to [`apply_tick_biology`]'s real energy-drain call site — not
-    /// just [`passive_energy_drain`] in isolation.
+    /// Averaged over many ticks (law of large numbers smooths out the
+    /// per-tick randomness on the unsheltered side), well-buffered
+    /// Forest terrain must restore measurably more than exposed Ice
+    /// terrain — the same "lower coefficient = better buffered = bigger
+    /// effect" direction every other thermal-buffer-scaled mechanic in
+    /// this file already has.
     #[test]
-    fn apply_tick_biology_a_real_night_rest_drains_less_energy_on_well_buffered_terrain_than_on_exposed_terrain(
+    fn night_rest_restoration_is_higher_on_average_on_well_buffered_terrain_than_on_exposed_terrain(
     ) {
+        let forest_coefficient = geography::TerrainType::Forest.thermal_buffer_coefficient();
+        let ice_coefficient = geography::TerrainType::Ice.thermal_buffer_coefficient();
+        let samples = 2_000u64;
+        let mean = |coefficient: f32| -> f32 {
+            (0..samples)
+                .map(|tick| {
+                    night_rest_restoration_per_tick(
+                        coefficient,
+                        tick,
+                        LocalPosition { x: 2, y: 2 },
+                        99,
+                    )
+                })
+                .sum::<f32>()
+                / samples as f32
+        };
+        let forest_mean = mean(forest_coefficient);
+        let ice_mean = mean(ice_coefficient);
+        assert!(
+            forest_mean > ice_mean,
+            "well-buffered Forest's average night-Rest restoration ({forest_mean}) must exceed \
+             exposed Ice's ({ice_mean})"
+        );
+    }
+
+    /// A real Rest at any other time of day, or by any non-Rest action,
+    /// is completely unaffected by this mechanic — only pays the
+    /// ordinary flat passive drain, same as before Task E2.1.
+    #[test]
+    fn only_a_real_night_rest_gets_restoration_every_other_combination_still_drains() {
         let region_id = RegionId::new(0);
         let region_map = generate_region(50, region_id);
         let mut empty_food = ForagingGrid::generate(
@@ -6196,11 +6291,13 @@ mod tests {
             50,
         );
         let forest_coefficient = geography::TerrainType::Forest.thermal_buffer_coefficient();
-        let ice_coefficient = geography::TerrainType::Ice.thermal_buffer_coefficient();
 
-        let mut forest_bio = BiologicalState::founder(Sex::Female);
+        // Day Rest: ordinary drain, not restoration.
+        let mut day_rest_bio = BiologicalState::founder(Sex::Female);
+        day_rest_bio.adjust_energy(-0.3).unwrap();
+        let before = day_rest_bio.energy();
         apply_tick_biology(
-            &mut forest_bio,
+            &mut day_rest_bio,
             100_000.0,
             ActionIntent { kind: ActionKind::Rest },
             LocalPosition { x: 0, y: 0 },
@@ -6210,33 +6307,86 @@ mod tests {
             0.5,
             forest_coefficient,
             None,
-            0, // tick 0: a real night tick.
+            DAY_LENGTH_TICKS / 2, // a real day tick.
             0,
         );
-        let mut ice_bio = BiologicalState::founder(Sex::Female);
+        assert!(day_rest_bio.energy() < before, "Rest by day must still drain, not restore");
+
+        // Night, non-Rest action: ordinary drain, not restoration.
+        let mut night_noop_bio = BiologicalState::founder(Sex::Female);
+        night_noop_bio.adjust_energy(-0.3).unwrap();
+        let before = night_noop_bio.energy();
         apply_tick_biology(
-            &mut ice_bio,
+            &mut night_noop_bio,
             100_000.0,
-            ActionIntent { kind: ActionKind::Rest },
+            ActionIntent { kind: ActionKind::NoOp },
             LocalPosition { x: 0, y: 0 },
             &mut empty_food,
             &MetabolicConfig::default(),
             None,
             0.5,
-            ice_coefficient,
+            forest_coefficient,
             None,
-            0,
+            0, // a real night tick.
             0,
         );
-
-        let forest_energy_loss = 1.0 - forest_bio.energy();
-        let ice_energy_loss = 1.0 - ice_bio.energy();
-        assert!(ice_energy_loss > 0.0, "the Ice individual must have taken real passive drain");
         assert!(
-            forest_energy_loss < ice_energy_loss,
-            "a real night Rest on well-buffered Forest terrain must drain less energy through \
-             the real apply_tick_biology call site than the same real night Rest on exposed Ice \
-             terrain: forest {forest_energy_loss}, ice {ice_energy_loss}"
+            night_noop_bio.energy() < before,
+            "a non-Rest action at night must still drain, not restore"
+        );
+    }
+
+    /// Success Criterion 3's third bullet: restoration is capped at
+    /// `energy_capacity`, provable against a starving individual whose
+    /// capacity has already shrunk — a real night Rest cannot bring
+    /// `energy` any higher than that already-reduced ceiling, even
+    /// across many consecutive sheltered-Rest ticks.
+    #[test]
+    fn apply_tick_biology_a_real_night_rest_never_restores_energy_past_a_reduced_capacity() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(50, region_id);
+        let mut empty_food = ForagingGrid::generate(
+            &region_map,
+            &ForagingConfig {
+                placement_probability: 0.0,
+                ..ForagingConfig::default()
+            },
+            50,
+        );
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_energy_capacity(-0.6).unwrap(); // capacity now 0.4
+        bio.adjust_energy(-1.0).unwrap(); // drive current energy down to its floor, 0.0
+
+        for tick in 0..NIGHT_LENGTH_TICKS {
+            apply_tick_biology(
+                &mut bio,
+                100_000.0,
+                ActionIntent { kind: ActionKind::Rest },
+                LocalPosition { x: 0, y: 0 },
+                &mut empty_food,
+                &MetabolicConfig::default(),
+                None,
+                0.5,
+                0.0, // fully sheltered: the fastest possible restoration
+                None,
+                tick,
+                0,
+            );
+            assert!(
+                bio.energy() <= bio.energy_capacity() + 1e-6,
+                "energy must never exceed the reduced energy_capacity, even mid-restoration"
+            );
+        }
+        assert!(
+            (bio.energy() - bio.energy_capacity()).abs() < 1e-4,
+            "many sheltered Rest ticks should fully restore energy up to the reduced ceiling: \
+             energy {}, capacity {}",
+            bio.energy(),
+            bio.energy_capacity()
+        );
+        assert!(
+            (bio.energy_capacity() - 0.4).abs() < 1e-4,
+            "capacity itself must be untouched by Rest — only food can raise it"
         );
     }
 }

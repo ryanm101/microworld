@@ -74,18 +74,18 @@ unsheltered restores at a markedly slower, randomized rate (seeded
 deterministically, same `splitmix64`-style approach
 `food_burns_near_fire` established).
 **Acceptance criteria:**
-- [ ] A real sheltered `Rest` over a full simulated night restores
+- [x] A real sheltered `Rest` over a full simulated night restores
       `energy` to the individual's current `energy_capacity`
-- [ ] A real unsheltered `Rest` restores measurably less, within a
+- [x] A real unsheltered `Rest` restores measurably less, within a
       documented random band, never fully
-- [ ] Restoration is capped at `energy_capacity`, provable against a
+- [x] Restoration is capped at `energy_capacity`, provable against a
       starving individual whose capacity has already shrunk
 **Verification:** `cargo test -p simulation-core`
 **Dependencies:** E1.1
 **Estimated scope:** M
 
 ### Checkpoint E2
-- [ ] Success Criterion 3 demonstrated
+- [x] Success Criterion 3 demonstrated
 - [ ] Review with human before proceeding to E3
 
 ---
