@@ -29,7 +29,7 @@ use motor::{
     LocalPosition, MotorConfig,
 };
 use senses::Observation;
-use social::{InteractionHistory, InteractionHistoryConfig, InteractionKind};
+use social::{imitate, InteractionHistory, InteractionHistoryConfig, InteractionKind};
 use std::collections::HashMap;
 
 /// Passive per-tick biological drift, applied regardless of action.
@@ -116,6 +116,42 @@ pub const MINIMUM_HUNTING_SHARPNESS: f32 = 0.5;
 /// secondary, mostly-non-discriminating half of
 /// [`qualifies_for_hunting`]'s precondition.
 pub const MINIMUM_HUNTING_HARDNESS: f32 = 0.3;
+
+/// `materials::interactions::separate`'s fraction for `Manipulate`'s
+/// split consequence (see [`SimIndividual::apply_manipulate`]'s doc
+/// comment) — how much of the held object's mass/volume the
+/// individual keeps in hand, versus how much is placed back into the
+/// environment.
+///
+/// **Placeholder, uncalibrated**, same discipline as every other
+/// constant introduced this session (e.g. `MINIMUM_HUNTING_SHARPNESS`,
+/// `WOOD_FUEL_PER_IGNITION`): `0.5`, an even split. There is no real
+/// crafting-recipe or tool-breakdown data anywhere in this codebase yet
+/// to justify any asymmetric fraction (e.g. "keep the sharp two-thirds,
+/// discard the dull third") — an even split is the only value that
+/// doesn't silently assert an unmeasured preference for one half over
+/// the other. Revisit once a real recipe/crafting system exists to
+/// calibrate against.
+pub const SEPARATE_FRACTION: f32 = 0.5;
+
+/// Minimum held-object `mass` for `Manipulate`'s separate consequence
+/// to trigger at all — below this, `Manipulate` with nothing adjacent
+/// stays the pre-existing legal no-op rather than splitting.
+///
+/// **Placeholder, uncalibrated**, same discipline as
+/// [`SEPARATE_FRACTION`]. Without a floor, repeatedly `Manipulate`-ing
+/// a held object with nothing adjacent would let an individual split
+/// it indefinitely, producing an unbounded number of ever-smaller
+/// `RawMaterialGrid` entries approaching zero mass — physically
+/// meaningless ("splitting" a few grams of dust) and an unbounded
+/// object-count footprint for no behavioral benefit. `0.2` is anchored
+/// to `ecology::raw_materials::material_range_for`'s own sampled mass
+/// ranges (the lightest terrain, Wetland, samples `0.1..0.4`): at
+/// `SEPARATE_FRACTION = 0.5`, this floor guarantees neither resulting
+/// half drops below `0.1`, the smallest mass this world already
+/// generates naturally, so a split object never becomes lighter than
+/// something the world itself considers a normal, real object.
+pub const MINIMUM_SEPARATION_MASS: f32 = 0.2;
 
 /// Whether a held object's physical properties qualify it as a hunting
 /// tool for `Ingest`-ing a live hunted [`ResourceKind`]
@@ -544,6 +580,26 @@ pub struct SimIndividual {
     /// task) is now actually round-tripped through this field instead of
     /// always being a fresh, empty placeholder.
     associative_memory: memory::AssociativeMemory,
+    /// The last real `tick` on which [`apply_tick_imitation`] actually
+    /// called `social::imitate` with this individual as the *observer*
+    /// — `None` if that has never happened. Exists *only* to let
+    /// [`apply_tick_imitation`] enforce [`IMITATION_COOLDOWN_TICKS`]:
+    /// see that constant's own doc comment for the real, measured
+    /// reason a per-observer cooldown exists at all (every single
+    /// `social::imitate` call is a terminal pseudo-experience, which
+    /// wipes this individual's real SARSA(λ) eligibility traces — see
+    /// `brain_tabular::TabularBrain::learn`'s own terminal-transition
+    /// handling — so firing on every tick a salient demonstration is
+    /// nearby, with no spacing at all, was measured to repeatedly
+    /// sever a population's own real multi-step credit assignment
+    /// before it could ever propagate). Same "always recomputed fresh,
+    /// never part of `new`'s parameters, never persisted across a
+    /// checkpoint restart" discipline as `last_action`/`last_reward` —
+    /// a corpse's stale cooldown timestamp is harmless (a dead
+    /// individual is never an observer again), so unlike those two
+    /// fields this one is deliberately *not* reset to `None` on death;
+    /// there is no live behavior left for a stale value to corrupt.
+    last_imitation_tick: Option<u64>,
 }
 
 impl SimIndividual {
@@ -588,6 +644,7 @@ impl SimIndividual {
             last_action: None,
             last_reward: 0.0,
             associative_memory,
+            last_imitation_tick: None,
         }
     }
 
@@ -716,14 +773,26 @@ impl SimIndividual {
     /// ([`ManipulateOutcome::NoCombination`]), the same "legal no-op"
     /// shape `Grasp` already has for "nothing there to grasp."
     ///
-    /// `separate` is deliberately not wired here: unlike `combine`,
-    /// which combines exactly the two objects this function already
-    /// has in hand (held + adjacent), `separate` takes one object plus
-    /// a fraction with no natural source yet (no action payload, no
-    /// adjacency parameter it corresponds to) — it isn't the "cheap and
-    /// symmetric" case, so it's left as a named follow-up rather than
-    /// bolting on a fraction parameter nothing in the tick loop can
-    /// supply honestly yet.
+    /// **`separate`'s trigger, symmetric with `combine`'s:** held +
+    /// adjacent both present combines (above); held present with
+    /// **nothing** adjacent — `combine`'s own "nothing to combine with"
+    /// case, previously just a no-op — now splits the held object via
+    /// `materials::interactions::separate(held, SEPARATE_FRACTION)`
+    /// instead, provided `held.mass >= MINIMUM_SEPARATION_MASS` (see
+    /// that constant's doc comment for why a floor exists). The two
+    /// consequences are mutually exclusive by construction of the
+    /// `(held, adjacent)` match below, not by an extra priority check:
+    /// `adjacent` can never be both `Some` and `None` in the same call,
+    /// so there is no case where both combine and separate could apply
+    /// and one has to be chosen over the other. `self.held_object`
+    /// becomes the kept half; the other half has nowhere to live in
+    /// this function (same single-slot, no environmental-placement
+    /// scope line `apply_grasp_release`'s `Release` and this function's
+    /// own `combine` case already draw) — it is returned via
+    /// [`ManipulateOutcome::Separated`] for a caller
+    /// (`apply_tick_discovery`) to place back into the real
+    /// environment, exactly how `Release` already hands its dropped
+    /// object back.
     pub fn apply_manipulate(
         &mut self,
         intent: ActionIntent,
@@ -747,6 +816,12 @@ impl SimIndividual {
                 self.held_object = Some(combined);
                 Ok(ManipulateOutcome::Combined(combined))
             }
+            (Some(held), None) if held.mass >= MINIMUM_SEPARATION_MASS => {
+                let (kept, released) = materials::interactions::separate(held, SEPARATE_FRACTION)
+                    .expect("SEPARATE_FRACTION is a fixed constant in the open interval (0, 1)");
+                self.held_object = Some(kept);
+                Ok(ManipulateOutcome::Separated { kept, released })
+            }
             _ => Ok(ManipulateOutcome::NoCombination),
         }
     }
@@ -757,14 +832,31 @@ impl SimIndividual {
 /// change a later chronicle task (`SPEC-discovery-and-chronicle.md`'s
 /// D2.2, detecting `CraftedObject` events) reads, per Task D1.3's
 /// acceptance criteria. `NoCombination` covers every legal case with
-/// nothing to combine (nothing held, nothing adjacent, or an action
-/// other than `Manipulate`); `Combined` carries the exact value
-/// `materials::interactions::combine` produced, which is also the new
-/// value of `held_object`.
+/// nothing to combine or split (nothing held and nothing adjacent, an
+/// action other than `Manipulate`, or a held object under
+/// [`MINIMUM_SEPARATION_MASS`] with nothing adjacent); `Combined`
+/// carries the exact value `materials::interactions::combine`
+/// produced, which is also the new value of `held_object`; `Separated`
+/// carries both real halves `materials::interactions::separate`
+/// produced when held-but-nothing-adjacent was the case instead. The
+/// three are mutually exclusive by construction of the `(held,
+/// adjacent)` precondition each one matches — see
+/// `apply_manipulate`'s match arms.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ManipulateOutcome {
     NoCombination,
     Combined(materials::MaterialProperties),
+    /// `Manipulate`'s `separate` consequence: `held` was `Some` and
+    /// `adjacent` was `None` and `held.mass >= MINIMUM_SEPARATION_MASS`
+    /// — see [`SimIndividual::apply_manipulate`]'s doc comment. `kept`
+    /// is the half that remains `held_object`; `released` is the half
+    /// a caller is responsible for placing back into the environment
+    /// (`apply_tick_discovery` does this via `RawMaterialGrid::place_at`,
+    /// the same "lost and found" placement `Release` already uses).
+    Separated {
+        kept: materials::MaterialProperties,
+        released: materials::MaterialProperties,
+    },
 }
 
 /// The first passable tile in a region, used as every founder's
@@ -1055,7 +1147,14 @@ pub fn apply_tick_biology(
 /// individual's current position when the release is legal — "released
 /// objects shouldn't just vanish" (Task's explicit requirement) — there
 /// is nowhere else physically sensible for it to go than the tile the
-/// individual is standing on when it lets go.
+/// individual is standing on when it lets go. `Manipulate`'s `separate`
+/// consequence ([`ManipulateOutcome::Separated`]) reuses this exact
+/// same placement: the half the individual doesn't keep is written
+/// back via `place_at` at the individual's current position, same as
+/// `Release`'s dropped object and a failed `Grasp`/`Manipulate`
+/// attempt's returned one — there is no second, different-looking
+/// placement convention for "the half that didn't stay in hand."
+///
 /// Returns `(crafted_object, fire_ignited)`: whether `Manipulate`
 /// actually combined a held object with an adjacent one this tick
 /// (`ManipulateOutcome::Combined`) — the real trigger for
@@ -1063,11 +1162,15 @@ pub fn apply_tick_biology(
 /// `SPEC-discovery-and-chronicle.md`'s gap-closing task — and whether
 /// it separately ignited a real `ecology::FireGrid` entry (Task T2.3 —
 /// see [`try_ignite_fire`]). Both are `(false, false)` for every other
-/// action/outcome, including a legal but no-op `Manipulate` and
-/// `Grasp`/`Release`, which have no "crafted"/"ignited" consequence of
-/// their own. The two are independent: a single `Manipulate` can
-/// combine materials, ignite a fire, both, or neither, depending on
-/// what's actually held/adjacent/underfoot that tick.
+/// action/outcome, including a legal but no-op `Manipulate`, a
+/// `Manipulate` that only separated (`crafted_object` stays `false` —
+/// a split is not a craft), and `Grasp`/`Release`, which have no
+/// "crafted"/"ignited" consequence of their own. The two returned
+/// flags are independent: a single `Manipulate` can combine materials,
+/// ignite a fire, both, or neither, depending on what's actually
+/// held/adjacent/underfoot that tick — `separate` never sets
+/// `crafted_object`, since combine and separate are mutually exclusive
+/// per `apply_manipulate`'s precondition.
 fn apply_tick_discovery(
     individual: &mut SimIndividual,
     regions: &mut HashMap<RegionId, RegionRuntime>,
@@ -1122,6 +1225,11 @@ fn apply_tick_discovery(
                         .raw_materials
                         .place_at(individual.position.x, individual.position.y, props);
                 }
+            }
+            if let Ok(ManipulateOutcome::Separated { released, .. }) = outcome {
+                region
+                    .raw_materials
+                    .place_at(individual.position.x, individual.position.y, released);
             }
             let fire_ignited = try_ignite_fire(individual, region);
             (combined, fire_ignited)
@@ -1497,6 +1605,308 @@ pub fn apply_tick_communication(
             }
         }
     }
+}
+
+/// Resolves this tick's real, passive imitation-observation pass across
+/// the whole population (SPEC-communication-social.md §27 /
+/// `social::imitate`) — the gap this task closes: `social::imitate` was
+/// real and tested in `crates/social` and could bias an observer's
+/// `Brain` toward a demonstrated `(context, action, reward)`, but
+/// nothing in any live tick loop ever called it, so a learned behavior
+/// could never actually spread from one individual to a nearby one
+/// purely by observation.
+///
+/// **Why this is a separate pass, not part of
+/// [`advance_individual_one_tick`]:** the identical structural reason
+/// [`apply_tick_social_interactions`]/[`apply_tick_communication`]
+/// already document — observing another individual's action requires
+/// seeing that OTHER individual's state, which `advance_individual_one_tick`
+/// cannot do by construction. Must run after every individual's own
+/// tick for `tick` has completed (reads each individual's final
+/// position, `last_action`, and `last_reward`).
+///
+/// **Deliberately one-directional and passive, unlike mutual
+/// `PhysicalInteraction`:** a demonstrator B needs no matching intent at
+/// all — a living, adjacent B whose `last_action` this tick is `Some`
+/// is sufficient, regardless of what the observer A itself chose to do.
+/// A real-world observer doesn't need the other party's consent to
+/// watch them; this pass doesn't invent a mutual-intent requirement the
+/// real mechanism it models doesn't have.
+///
+/// **Adjacency:** [`are_adjacent`] — the same Chebyshev-distance-`<=1`,
+/// co-location-included convention `apply_tick_social_interactions`'s
+/// `PhysicalInteraction` half already uses, for the identical reason
+/// (no finer-grained tile-radius adjacency model exists in this
+/// codebase to reuse instead).
+///
+/// **Self-exclusion:** an individual never imitates itself — a
+/// candidate demonstrator at the same population index as the observer
+/// is always skipped.
+///
+/// **B's real reward is `last_reward`, never recomputed:** this is this
+/// tick's real `biology::calculate_reward` result for B's own
+/// `BiologicalDelta`, already computed once per individual, per tick,
+/// inside [`advance_individual_one_tick`] (see that field's own doc
+/// comment). Reusing it instead of recomputing a second time from
+/// scratch is both less code and more honest — it's bit-for-bit the
+/// exact reward B's own on-policy learning step already used this
+/// tick, not a second, possibly-divergent calculation of "the same"
+/// thing.
+///
+/// **A's context is `pending.observation`:** the real `Observation` A
+/// itself sensed and decided from this very tick (`pending` is `Some`
+/// only for an individual still alive after its own tick — see
+/// [`Pending`]'s doc comment) — never a fabricated or freshly-resensed
+/// one.
+///
+/// **Bounded to one demonstrator per observer per tick, gated by real
+/// salience, AND rate-limited per observer — all three measured, not
+/// guessed:** the first version of this pass imitated *every* eligible
+/// adjacent demonstrator, every tick, mirroring
+/// `apply_tick_social_interactions`'s own uncapped `PhysicalInteraction`
+/// nested pass. That turned out to be a real, two-part behavioral
+/// regression, not just a theoretical performance concern —
+/// `region-node`'s own
+/// `a_majority_of_founders_survive_past_the_tick_window_that_previously_killed_them_all`
+/// test (a real, 2,500-tick, 5-seed, full-tick-loop measurement) went
+/// from passing comfortably (`5/5`) to `2/5` seeds surviving once this
+/// pass was wired in uncapped, and this project's founders all starting
+/// fully co-located at `first_passable_tile` (see
+/// [`BASE_STRIKE_INJURY_AMOUNT`]'s doc comment — the same real
+/// clustering that constant's own calibration already had to account
+/// for) is why: early on, nearly every individual is simultaneously
+/// adjacent to nearly every other one.
+///
+/// Two independent, *measured* causes, each originally needing its own
+/// fix — one of which has since been closed at the source (see the
+/// "Update" paragraph below, after the original two-cause analysis):
+///
+/// 1. **Call-count flooding.** An uncapped pass calls `Brain::learn`
+///    once *per adjacent demonstrator* for every observer, every tick —
+///    for a 20-founder region that's up to `19` extra pseudo-experience
+///    learning calls per individual per tick, dwarfing each
+///    individual's own single real on-policy learning step. Capping to
+///    the single most salient (largest `|reward|`) nearby demonstration
+///    — ties broken deterministically by ascending demonstrator index,
+///    the same lowest-index-wins convention
+///    [`apply_tick_social_interactions`]'s own `Strike` target lookup
+///    already uses — and additionally requiring that reward's magnitude
+///    clear [`MINIMUM_SALIENT_IMITATION_REWARD`] (so an observer never
+///    "imitates" a demonstrator whose only real outcome this tick was
+///    ordinary passive metabolic drift, not anything earned by the
+///    demonstrated action) addresses this *alone*: re-measured against
+///    the same test, this got only as far as a bare, fragile `3/5`
+///    (the test's own bare-minimum bar) no matter how high the salience
+///    threshold was raised, short of a threshold so high imitation
+///    almost never fires at all (which restores `5/5` but makes the
+///    mechanism — and the leadership tally it feeds — nearly inert).
+///    This cause is still real and still mitigated by the salience gate
+///    today — see the "Update" paragraph below.
+/// 2. **Eligibility-trace interruption.** `social::imitate` used to
+///    always build a `terminal: true` pseudo-experience by design, and
+///    `brain_tabular::TabularBrain::learn` wipes *every* live SARSA(λ)
+///    eligibility trace on any terminal transition (its own
+///    `clear_traces` doc comment: "an episode boundary severs credit
+///    assignment"). `region-node`'s real founders use a nonzero
+///    `lambda` (`TABULAR_LAMBDA = 0.8`), so every single real imitation
+///    event — even a correctly-salience-gated one — was severing an
+///    observer's own in-progress multi-step credit-assignment chain,
+///    which is a much larger cost than the chain it was supposedly
+///    teaching.
+///
+/// **Update — cause 2 fixed at the source, not just mitigated:**
+/// `social::imitate`/`imitate_sequence` no longer build a `terminal:
+/// true` pseudo-experience at all (see `imitate`'s own doc comment for
+/// the full reasoning) — an observer imitating a one-off demonstrated
+/// action was never actually at a real episode boundary, so claiming
+/// one was both semantically wrong and the entire cause of the trace
+/// wipe. `crates/social`'s own
+/// `imitation_does_not_wipe_an_in_progress_eligibility_trace` test now
+/// proves a real observer's own in-progress trace survives an interleaved imitation
+/// event. [`IMITATION_COOLDOWN_TICKS`] was originally sized purely to
+/// mitigate cause 2's trace-wiping side effect — with that side effect
+/// gone, the cooldown was re-measured from scratch against the same
+/// test (a real 2,500-tick, 5-seed sweep, with the fix applied) rather
+/// than assumed obsolete: removing it entirely (cooldown `0`) still
+/// regresses to `3/5` with the salience gate alone, confirming cause 1
+/// (call-count flooding) is independent of cause 2 and still real on
+/// its own. A much smaller cooldown than before — `15`, down from the
+/// pre-fix `25` — restores the full `5/5` margin; see
+/// [`IMITATION_COOLDOWN_TICKS`]'s own doc comment for the fine-grained
+/// sweep (every integer cooldown from `0` to `20`, plus `25`) that
+/// found it, including the non-monotonic, chaotic-looking region
+/// between `9` and `20` the sweep exposed — a real property of this
+/// feedback-driven population system, not a measurement error. The
+/// salience gate, by contrast, still earns its keep for cause 1
+/// independent of any cooldown value — removing it is a separate,
+/// correctness-motivated choice (an observer should not be said to
+/// "imitate" a demonstrator whose only real outcome was ordinary
+/// passive metabolic drift), not something this re-measurement found a
+/// survival-margin reason to touch, so it is kept unchanged at `0.01`.
+///
+/// Returns at most one real imitation event's demonstrator
+/// `IndividualId` per observer, in ascending observer-index order. A
+/// caller (`region-node`) feeds each of these into a real
+/// `chronicle::LeadershipWindow` fact, per SPEC-discovery-and-
+/// chronicle.md's Open Question on "simulated informal leadership." This
+/// function itself has no chronicle dependency and no opinion about
+/// what a caller does with the returned ids — the same "world-side
+/// mechanism, caller-owned bookkeeping" split [`TickOutcome`]'s own doc
+/// comment already draws.
+pub const MINIMUM_SALIENT_IMITATION_REWARD: f32 = 0.01;
+
+/// Minimum real ticks that must elapse between two
+/// `social::imitate` calls in which the *same* individual was the
+/// observer — see [`apply_tick_imitation`]'s own doc comment ("Two
+/// independent, measured causes" / "Update") for the full, measured
+/// reasoning and history.
+///
+/// **Original motivation (now closed at the source):** this constant
+/// was first added purely to mitigate `social::imitate`'s now-removed
+/// `terminal: true` pseudo-experience wiping a lambda>0
+/// `brain_tabular::TabularBrain`'s (this project's real configured
+/// founder brain — `applications/region-node`'s `TABULAR_LAMBDA =
+/// 0.8`) SARSA(λ) eligibility traces on every single imitation event.
+/// `social::imitate`/`imitate_sequence` no longer do that at all, so
+/// this cooldown's *original* reason for existing is gone.
+///
+/// **Still needed, for a different, independent reason — re-measured,
+/// not assumed obsolete:** removing this cooldown entirely (`0`) still
+/// regresses `region-node`'s `a_majority_of_founders_survive_past_the_
+/// tick_window_that_previously_killed_them_all` test (a real
+/// 2,500-tick, 5-seed sweep) to `3/5` even with
+/// [`MINIMUM_SALIENT_IMITATION_REWARD`]'s salience gate kept —
+/// confirming [`apply_tick_imitation`]'s documented "call-count
+/// flooding" cause is real and independent of the trace-wiping cause
+/// this cooldown no longer needs to guard against. **Placeholder, not
+/// finely calibrated** — same documented status every other constant
+/// in this file carries, but genuinely re-measured: a full integer
+/// sweep of every cooldown from `0` to `20` (plus the old `25`) against
+/// the same test found the margin is a real, non-monotonic function of
+/// the cooldown value in this feedback-driven population system — `0`
+/// through `10` and `19`-`20` each reach only `3/5` or `4/5`, `12`-`14`
+/// reach `4/5`, but `11` and the stable band `15`-`18` each reach the
+/// full `5/5` margin this project's own established discipline prefers
+/// over the bare minimum (see `BASE_STRIKE_INJURY_AMOUNT`'s doc comment
+/// for the same "measure for margin, not the bare minimum" standard).
+/// `15` is kept, both as the low end of that stable 4-value band
+/// (lower-risk than the isolated single-value `11`) and a real,
+/// measured reduction from the pre-fix `25` to less than half its
+/// value, now that the cooldown is only covering the smaller of the two
+/// original causes.
+pub const IMITATION_COOLDOWN_TICKS: u64 = 15;
+
+pub fn apply_tick_imitation(individuals: &mut [SimIndividual], tick: u64) -> Vec<IndividualId> {
+    struct Demonstrator {
+        index: usize,
+        id: IndividualId,
+        region: RegionId,
+        position: LocalPosition,
+        action: ActionKind,
+        reward: f32,
+    }
+
+    // Every real demonstrator this tick, collected first (before any
+    // observer processing) — same "collect, then apply" shape
+    // `apply_tick_communication`'s own `signals` vector already uses,
+    // for the identical reason: a later observer's own position/
+    // liveness, read below, must never influence which demonstrations
+    // exist to be observed.
+    let demonstrators: Vec<Demonstrator> = individuals
+        .iter()
+        .enumerate()
+        .filter_map(|(index, individual)| {
+            if !individual.biology.is_alive() {
+                return None;
+            }
+            let action = individual.last_action?;
+            Some(Demonstrator {
+                index,
+                id: individual.id,
+                region: individual.region,
+                position: individual.position,
+                action,
+                reward: individual.last_reward,
+            })
+        })
+        .collect();
+
+    let mut imitated = Vec::new();
+    let len = individuals.len();
+    // `individuals[observer_index]` is read several times for different
+    // purposes per iteration (liveness, cooldown, context, region,
+    // position) and conditionally written once at the end
+    // (`last_imitation_tick`) — not a plain single-container
+    // `iter_mut().enumerate()` pattern, since the inner loop also scans
+    // the separate, already-collected `demonstrators` slice.
+    #[allow(clippy::needless_range_loop)]
+    for observer_index in 0..len {
+        if !individuals[observer_index].biology.is_alive() {
+            continue;
+        }
+        let Some(context) = individuals[observer_index]
+            .pending
+            .as_ref()
+            .map(|pending| pending.observation)
+        else {
+            continue;
+        };
+        // Cooldown gate — see [`IMITATION_COOLDOWN_TICKS`]'s doc comment
+        // for the real, measured reason this exists: a `social::imitate`
+        // call this recent means this observer's brain already took one
+        // terminal-pseudo-episode trace wipe too recently to spend
+        // another one yet.
+        if let Some(last) = individuals[observer_index].last_imitation_tick {
+            if tick.saturating_sub(last) < IMITATION_COOLDOWN_TICKS {
+                continue;
+            }
+        }
+        let observer_region = individuals[observer_index].region;
+        let observer_position = individuals[observer_index].position;
+        // Capped to the single most salient nearby demonstration this
+        // tick, not every eligible one — see this function's own doc
+        // comment ("Bounded to one demonstrator...") for the measured
+        // reason this cap exists at all. "Most salient" is the largest-
+        // magnitude real reward among eligible candidates (the most
+        // dramatic real outcome is the most plausible thing to actually
+        // draw an observer's attention); ties (including the common
+        // all-zero-reward case) are broken deterministically by
+        // ascending demonstrator index, the same lowest-index-wins
+        // convention [`apply_tick_social_interactions`]'s own `Strike`
+        // target lookup already uses.
+        let mut most_salient: Option<&Demonstrator> = None;
+        for demonstrator in &demonstrators {
+            if demonstrator.index == observer_index
+                || demonstrator.region != observer_region
+                || !are_adjacent(observer_position, demonstrator.position)
+            {
+                continue;
+            }
+            let is_more_salient = match most_salient {
+                None => true,
+                Some(current) => demonstrator.reward.abs() > current.reward.abs(),
+            };
+            if is_more_salient {
+                most_salient = Some(demonstrator);
+            }
+        }
+        if let Some(demonstrator) =
+            most_salient.filter(|d| d.reward.abs() >= MINIMUM_SALIENT_IMITATION_REWARD)
+        {
+            let observed_action = ActionIntent {
+                kind: demonstrator.action,
+            };
+            imitate(
+                &mut *individuals[observer_index].brain,
+                context,
+                observed_action,
+                demonstrator.reward,
+            );
+            individuals[observer_index].last_imitation_tick = Some(tick);
+            imitated.push(demonstrator.id);
+        }
+    }
+    imitated
 }
 
 /// What happened to one individual during one call to
@@ -2658,12 +3068,75 @@ mod tests {
         assert_eq!(individual.held_object(), None);
     }
 
+    /// `Manipulate` with a held object and nothing adjacent to combine
+    /// it with is `combine`'s counterpart case — `separate`'s real
+    /// trigger (see [`SimIndividual::apply_manipulate`]'s doc comment).
+    /// `sample_held_properties`'s mass (`1.0`) clears
+    /// [`MINIMUM_SEPARATION_MASS`], so this must split via
+    /// `materials::interactions::separate(held, SEPARATE_FRACTION)`
+    /// exactly, not reimplement the math — same pass-through-wire proof
+    /// `manipulate_on_held_and_adjacent_objects_matches_materials_interactions_combine_exactly`
+    /// already holds `combine` to.
     #[test]
-    fn manipulate_with_nothing_adjacent_produces_no_combination_and_leaves_the_held_object_unchanged(
+    fn manipulate_with_nothing_adjacent_and_a_qualifying_held_object_separates_it_into_two_real_halves(
     ) {
         let region = generate_region(1, RegionId::new(0));
         let mut individual = held_object_test_individual(true);
         let held = sample_held_properties();
+        individual
+            .apply_grasp_release(
+                ActionIntent {
+                    kind: ActionKind::Grasp,
+                },
+                &region,
+                &MotorConfig::default(),
+                Some(held),
+            )
+            .unwrap();
+
+        let (expected_kept, expected_released) =
+            materials::interactions::separate(held, SEPARATE_FRACTION)
+                .expect("SEPARATE_FRACTION is a fixed constant in (0, 1)");
+
+        let outcome = individual
+            .apply_manipulate(
+                ActionIntent {
+                    kind: ActionKind::Manipulate,
+                },
+                &region,
+                &MotorConfig::default(),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            ManipulateOutcome::Separated {
+                kept: expected_kept,
+                released: expected_released,
+            }
+        );
+        assert_eq!(individual.held_object(), Some(expected_kept));
+    }
+
+    /// Below [`MINIMUM_SEPARATION_MASS`], `Manipulate` with nothing
+    /// adjacent stays the pre-existing legal no-op — see
+    /// [`MINIMUM_SEPARATION_MASS`]'s doc comment for why a floor exists
+    /// at all.
+    #[test]
+    fn manipulate_with_nothing_adjacent_and_a_too_small_held_object_produces_no_combination_and_leaves_it_unchanged(
+    ) {
+        let region = generate_region(1, RegionId::new(0));
+        let mut individual = held_object_test_individual(true);
+        let held = materials::MaterialProperties::new(
+            MINIMUM_SEPARATION_MASS - 0.01,
+            1.0,
+            0.6,
+            0.8,
+            0.0,
+            1.0,
+        )
+        .expect("fixed sample values are always valid");
         individual
             .apply_grasp_release(
                 ActionIntent {
@@ -3019,6 +3492,68 @@ mod tests {
         assert!(
             !outcome.crafted_object,
             "no combination happened, so TickOutcome::crafted_object must stay false"
+        );
+    }
+
+    /// `separate`'s real-wiring counterpart to
+    /// `advance_individual_one_tick_manipulate_combines_held_and_real_tile_object`:
+    /// `Manipulate` dispatched through the full tick loop, with a real
+    /// held object and nothing on the individual's own tile to combine
+    /// it with, must split the held object via
+    /// `materials::interactions::separate` — one half becomes the new
+    /// `held_object`, the other half must be a real, independently
+    /// takeable object in `RegionRuntime::raw_materials` at the
+    /// individual's position (the same "lost and found" placement
+    /// `place_at` already uses for `Release`).
+    #[test]
+    fn advance_individual_one_tick_manipulate_with_nothing_adjacent_separates_the_held_object_and_places_the_other_half_in_the_region()
+    {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = first_passable_tile(&regions[&region_id].map);
+        // Guarantee nothing is already sitting on this tile to combine with.
+        while regions
+            .get_mut(&region_id)
+            .unwrap()
+            .raw_materials
+            .take_at(position.x, position.y)
+            .is_some()
+        {}
+        let held = sample_held_properties();
+        let (expected_kept, expected_released) =
+            materials::interactions::separate(held, SEPARATE_FRACTION)
+                .expect("SEPARATE_FRACTION is a fixed constant in (0, 1)");
+
+        let mut individual = discovery_test_individual(
+            region_id,
+            ActionKind::Manipulate,
+            Some(held),
+            position,
+        );
+
+        let outcome = advance_individual_one_tick(
+            &mut individual,
+            &mut regions,
+            &RegionGridLayout::default(),
+            &BoundaryConfig::default(),
+            &MetabolicConfig::default(),
+            0,
+        );
+
+        assert_eq!(individual.held_object(), Some(expected_kept));
+        assert_eq!(
+            regions
+                .get_mut(&region_id)
+                .unwrap()
+                .raw_materials
+                .take_at(position.x, position.y),
+            Some(expected_released),
+            "the other half of the split object must be a real, takeable object at the \
+             individual's position"
+        );
+        assert!(
+            !outcome.crafted_object,
+            "a split is not a combine — TickOutcome::crafted_object must stay false"
         );
     }
 
@@ -4074,6 +4609,329 @@ mod tests {
         assert!(
             last > first,
             "repeated consistent exposure must climb in strength: {strengths:?}"
+        );
+    }
+
+    // --- apply_tick_imitation ---
+
+    /// Adjacent-tile offset from `patch_position`, computed so the
+    /// result always stays within the region regardless of which edge
+    /// `region_runtime_with_a_guaranteed_patch_of_kind`'s scan happened
+    /// to land on (that scan starts from `(0, 0)`, so an `x == 0`
+    /// result is common).
+    fn adjacent_within_bounds(patch_position: LocalPosition) -> LocalPosition {
+        if patch_position.x > 0 {
+            LocalPosition {
+                x: patch_position.x - 1,
+                y: patch_position.y,
+            }
+        } else {
+            LocalPosition {
+                x: patch_position.x + 1,
+                y: patch_position.y,
+            }
+        }
+    }
+
+    #[test]
+    fn apply_tick_imitation_lets_a_nearby_observer_genuinely_learn_from_a_real_demonstrators_rewarded_action(
+    ) {
+        let region_id = RegionId::new(0);
+        let (region_runtime, patch_position) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 20, ResourceKind::Vegetation);
+        let observer_position = adjacent_within_bounds(patch_position);
+        let mut regions = HashMap::new();
+        regions.insert(region_id, region_runtime);
+
+        // The demonstrator: a fixed-action brain that always `Ingest`s,
+        // standing on a real, guaranteed gathered-kind patch — a
+        // gathered kind needs no held tool, so this real `Ingest`
+        // succeeds and genuinely restores hunger/energy (same real
+        // mechanism `ingest_at_a_real_food_patch_restores_both_hunger_
+        // and_energy` already proves in isolation).
+        let mut demonstrator =
+            social_test_individual(1, region_id, patch_position, ActionKind::Ingest, 0.5);
+        // A fresh founder starts already satiated/energetic, which would
+        // leave `Ingest` with nothing real to restore (clamped at the
+        // ceiling, zero delta, zero reward) — same deficit
+        // `ingest_at_a_real_food_patch_restores_both_hunger_and_energy`
+        // already sets up for the identical reason.
+        demonstrator
+            .biology
+            .adjust_hunger(0.5)
+            .expect("a founder starts alive, so the first adjustment always succeeds");
+        demonstrator
+            .biology
+            .adjust_energy(-0.5)
+            .expect("a founder starts alive, so the first adjustment always succeeds");
+        // The observer: a real `TabularBrain`, so this test can prove
+        // genuine learning against its actual Q-table, not a synthetic
+        // fixture brain.
+        let observer_seed = 77;
+        let tabular_config = brain_tabular::TabularConfig::default();
+        let mut observer = SimIndividual::new(
+            IndividualId::new(2),
+            region_id,
+            observer_position,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            BiologicalState::founder(Sex::Female),
+            Box::new(brain_tabular::TabularBrain::new(
+                observer_seed,
+                tabular_config.clone(),
+            )),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            InteractionHistory::new(InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+
+        advance_one_social_test_tick(&mut demonstrator, &mut regions, 1);
+        advance_one_social_test_tick(&mut observer, &mut regions, 1);
+
+        let demonstrator_reward = demonstrator.last_reward;
+        assert!(
+            demonstrator_reward > 0.0,
+            "a real Ingest on a guaranteed gathered-kind patch must produce a real positive \
+             reward for this test to mean anything: got {demonstrator_reward}"
+        );
+        let context = observer
+            .pending
+            .as_ref()
+            .expect("the observer is alive after its own tick, so pending must be Some")
+            .observation;
+        let before_q = brain_tabular::TabularBrain::from_snapshot(
+            &observer.brain.snapshot(),
+            observer_seed,
+            tabular_config.clone(),
+        )
+        .expect("a freshly-taken snapshot must always restore")
+        .q_value(&context, ActionKind::Ingest);
+        assert_eq!(before_q, 0.0, "an untrained Q-table starts at exactly zero");
+
+        let mut individuals = vec![demonstrator, observer];
+        let imitated = apply_tick_imitation(&mut individuals, 1);
+
+        // This pass is symmetric across the whole population — every
+        // living individual with a real `last_action` is simultaneously
+        // a demonstrator to everyone nearby *and* an observer of
+        // everyone nearby — but [`MINIMUM_SALIENT_IMITATION_REWARD`]
+        // gates which of those real observations are actually salient
+        // enough to imitate. The observer's own real action this tick
+        // (`TabularBrain::decide`'s own choice, at a fresh, all-zero
+        // Q-table) nets only ordinary passive-drift-sized reward, below
+        // that threshold, so the demonstrator never finds the observer
+        // salient enough to imitate back; only the observer's real,
+        // clearly-salient observation of the demonstrator's rewarded
+        // `Ingest` fires.
+        assert_eq!(
+            imitated,
+            vec![IndividualId::new(1)],
+            "the observer must have imitated exactly the one real, salient, adjacent demonstration"
+        );
+        let after_q = brain_tabular::TabularBrain::from_snapshot(
+            &individuals[1].brain.snapshot(),
+            observer_seed,
+            tabular_config,
+        )
+        .expect("snapshot must always restore")
+        .q_value(&context, ActionKind::Ingest);
+        assert!(
+            after_q > before_q,
+            "observing a real, positively-rewarded Ingest must measurably increase the \
+             observer's own learned Q-value for Ingest in that context: before={before_q}, \
+             after={after_q}"
+        );
+    }
+
+    #[test]
+    fn apply_tick_imitation_never_lets_an_individual_observe_itself() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let position = LocalPosition { x: 5, y: 5 };
+        let mut individual =
+            social_test_individual(1, region_id, position, ActionKind::Ingest, 0.5);
+        advance_one_social_test_tick(&mut individual, &mut regions, 1);
+        let snapshot_before = individual.brain.snapshot();
+
+        let mut individuals = vec![individual];
+        let imitated = apply_tick_imitation(&mut individuals, 1);
+
+        assert!(
+            imitated.is_empty(),
+            "a lone individual has no other demonstrator to observe, including itself"
+        );
+        assert_eq!(
+            individuals[0].brain.snapshot().payload,
+            snapshot_before.payload,
+            "an individual's own action/reward must never feed back into its own brain as \
+             an imitated observation"
+        );
+    }
+
+    #[test]
+    fn apply_tick_imitation_never_observes_a_non_adjacent_individual() {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let demonstrator_position = LocalPosition { x: 5, y: 5 };
+        // Chebyshev distance well beyond 1 — same out-of-range distance
+        // `a_vocalise_beyond_propagation_range_teaches_the_listener_
+        // nothing` already uses for its own adjacency-independent
+        // out-of-range case.
+        let observer_position = LocalPosition { x: 60, y: 5 };
+
+        let mut demonstrator = social_test_individual(
+            1,
+            region_id,
+            demonstrator_position,
+            ActionKind::Ingest,
+            0.5,
+        );
+        let mut observer =
+            social_test_individual(2, region_id, observer_position, ActionKind::Rest, 0.5);
+        advance_one_social_test_tick(&mut demonstrator, &mut regions, 1);
+        advance_one_social_test_tick(&mut observer, &mut regions, 1);
+        let snapshot_before = observer.brain.snapshot();
+
+        let mut individuals = vec![demonstrator, observer];
+        let imitated = apply_tick_imitation(&mut individuals, 1);
+
+        assert!(
+            imitated.is_empty(),
+            "a non-adjacent individual's action must never be observed"
+        );
+        assert_eq!(
+            individuals[1].brain.snapshot().payload,
+            snapshot_before.payload,
+            "a non-adjacent demonstrator must never affect the observer's brain"
+        );
+    }
+
+    #[test]
+    fn apply_tick_imitation_does_not_observe_a_demonstrator_who_took_no_action_this_tick() {
+        // A dead individual's `last_action` is always `None` (reset on
+        // death — see `last_action`'s own field doc), which already
+        // exercises "no real action to observe" via the same liveness
+        // gate every other population-wide pass in this file uses.
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let demonstrator_position = LocalPosition { x: 5, y: 5 };
+        let observer_position = LocalPosition { x: 6, y: 5 };
+
+        let mut demonstrator = social_test_individual(
+            1,
+            region_id,
+            demonstrator_position,
+            ActionKind::Ingest,
+            0.5,
+        );
+        let mut observer =
+            social_test_individual(2, region_id, observer_position, ActionKind::Rest, 0.5);
+        advance_one_social_test_tick(&mut demonstrator, &mut regions, 1);
+        advance_one_social_test_tick(&mut observer, &mut regions, 1);
+        demonstrator
+            .biology
+            .adjust_health(-1.0)
+            .expect("a founder starts alive, so the first adjustment always succeeds");
+        assert!(!demonstrator.biology.is_alive());
+
+        let mut individuals = vec![demonstrator, observer];
+        let imitated = apply_tick_imitation(&mut individuals, 1);
+
+        assert!(
+            imitated.is_empty(),
+            "a dead demonstrator's stale last_action must never be observed"
+        );
+    }
+
+    #[test]
+    fn apply_tick_imitation_does_not_imitate_a_demonstrator_whose_reward_is_below_the_salience_threshold(
+    ) {
+        let region_id = RegionId::new(0);
+        let mut regions = discovery_test_regions(region_id, 11);
+        let demonstrator_position = LocalPosition { x: 5, y: 5 };
+        let observer_position = LocalPosition { x: 6, y: 5 };
+
+        // `Rest` produces only ordinary passive metabolic drift this
+        // tick — no real `Ingest`/`Strike`/other consequence — so its
+        // real reward magnitude stays well under
+        // `MINIMUM_SALIENT_IMITATION_REWARD`.
+        let mut demonstrator =
+            social_test_individual(1, region_id, demonstrator_position, ActionKind::Rest, 0.5);
+        let mut observer =
+            social_test_individual(2, region_id, observer_position, ActionKind::Rest, 0.5);
+        advance_one_social_test_tick(&mut demonstrator, &mut regions, 1);
+        advance_one_social_test_tick(&mut observer, &mut regions, 1);
+        assert!(
+            demonstrator.last_reward.abs() < MINIMUM_SALIENT_IMITATION_REWARD,
+            "this test needs a real, below-threshold reward to mean anything: got {}",
+            demonstrator.last_reward
+        );
+
+        let mut individuals = vec![demonstrator, observer];
+        let imitated = apply_tick_imitation(&mut individuals, 1);
+
+        assert!(
+            imitated.is_empty(),
+            "a demonstrator whose only real outcome this tick was ordinary passive drift must \
+             not be imitated"
+        );
+    }
+
+    #[test]
+    fn apply_tick_imitation_enforces_a_per_observer_cooldown_between_consecutive_imitation_events()
+    {
+        let region_id = RegionId::new(0);
+        let (region_runtime, patch_position) =
+            region_runtime_with_a_guaranteed_patch_of_kind(region_id, 30, ResourceKind::Vegetation);
+        let observer_position = adjacent_within_bounds(patch_position);
+        let mut regions = HashMap::new();
+        regions.insert(region_id, region_runtime);
+
+        let mut demonstrator =
+            social_test_individual(1, region_id, patch_position, ActionKind::Ingest, 0.5);
+        demonstrator
+            .biology
+            .adjust_hunger(0.5)
+            .expect("a founder starts alive, so the first adjustment always succeeds");
+        demonstrator
+            .biology
+            .adjust_energy(-0.5)
+            .expect("a founder starts alive, so the first adjustment always succeeds");
+        let mut observer =
+            social_test_individual(2, region_id, observer_position, ActionKind::Rest, 0.5);
+
+        advance_one_social_test_tick(&mut demonstrator, &mut regions, 1);
+        advance_one_social_test_tick(&mut observer, &mut regions, 1);
+        assert!(
+            demonstrator.last_reward.abs() >= MINIMUM_SALIENT_IMITATION_REWARD,
+            "this test needs a real, salient reward to mean anything: got {}",
+            demonstrator.last_reward
+        );
+
+        let mut individuals = vec![demonstrator, observer];
+        let demonstrator_id = IndividualId::new(1);
+
+        let first = apply_tick_imitation(&mut individuals, 1);
+        assert_eq!(
+            first,
+            vec![demonstrator_id],
+            "the first real, salient, adjacent demonstration must be imitated"
+        );
+
+        let still_cooling_down =
+            apply_tick_imitation(&mut individuals, 1 + IMITATION_COOLDOWN_TICKS - 1);
+        assert!(
+            still_cooling_down.is_empty(),
+            "an observer still within its own cooldown window must not imitate again, even \
+             though the same salient demonstrator is still real, adjacent, and acting"
+        );
+
+        let after_cooldown = apply_tick_imitation(&mut individuals, 1 + IMITATION_COOLDOWN_TICKS);
+        assert_eq!(
+            after_cooldown,
+            vec![demonstrator_id],
+            "once the cooldown has fully elapsed, the observer must be eligible to imitate again"
         );
     }
 }

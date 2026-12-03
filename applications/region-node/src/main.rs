@@ -421,6 +421,31 @@ impl Default for PopulationConfig {
     }
 }
 
+/// `brain_tabular::TabularConfig::lambda` for every founder/newborn
+/// spawned by this binary's live population — SARSA(λ) eligibility
+/// traces, so a multi-step setup chain with zero reward at every
+/// intermediate step (tool-assisted hunting, vocalisation/
+/// communication, fire-starting) can have its terminal payoff
+/// strengthen the earlier steps in a single `learn()` call, instead of
+/// requiring flat epsilon-greedy exploration to revisit the exact same
+/// discretized state sequence enough times for plain one-step SARSA to
+/// ever propagate it back (see `docs/mechanics/brain.md`'s SARSA(λ)
+/// section).
+///
+/// **Placeholder, uncalibrated** against any real region-node
+/// experiment — same discipline as this project's other recent
+/// uncalibrated-constant additions (e.g. `simulation-core`'s thermal
+/// constants). `0.8` is picked from the standard SARSA(λ) literature
+/// range (0.7-0.9 is the usual starting band quoted for control tasks)
+/// rather than from anything measured in this codebase; it trades off
+/// fast backward credit propagation (closer to `1.0`) against bounded
+/// variance/trace lifetime (closer to `0.0`). Deliberately *not*
+/// applied to `experiment-runner`'s own, independently-calibrated
+/// `TabularConfig` constructions (`cognitive_evolution_experiment.rs`)
+/// — those stay at `lambda = 0.0` until someone explicitly re-runs
+/// their experiments with this turned on.
+const TABULAR_LAMBDA: f32 = 0.8;
+
 /// `next_newborn_id`'s base offset (`region*1_000_000 + 500_000`) —
 /// founders occupy `region*1_000_000 .. +founders_per_region`, so this
 /// is also the ceiling `founders_per_region` must stay under (see
@@ -454,6 +479,7 @@ impl PopulationConfig {
     fn tabular_config(self) -> brain_tabular::TabularConfig {
         brain_tabular::TabularConfig {
             max_q_table_entries: self.max_q_table_entries,
+            lambda: TABULAR_LAMBDA,
             ..Default::default()
         }
     }
@@ -666,6 +692,20 @@ struct RegionPopulation {
     /// its "Detection architecture" section) — this is that policy,
     /// not something `detect_events` itself does.
     milestones_recorded: MilestoneFlags,
+    /// SPEC-discovery-and-chronicle.md's Open Question on "simulated
+    /// informal leadership": `chronicle::LeadershipWindow` existed with
+    /// real unit tests, but nothing fed it real per-tick data until
+    /// this task wired `simulation_core::apply_tick_imitation` (a real
+    /// `social::imitate` call, previously never reached by any live
+    /// tick loop) into this binary's own tick loop. Fed one real
+    /// `chronicle::ImitationFact` per real imitation event
+    /// `apply_tick_imitation` actually reports — see `advance_one_tick`'s
+    /// feeding call site. Same "this binary owns the bookkeeping, the
+    /// library crate only computes it" split, and the same not-
+    /// persisted-across-a-restart acceptance already documented for
+    /// `era_window`/`naming_window` above (a restart's rolling window
+    /// restarts empty; narrower, not incorrect).
+    leadership_window: chronicle::LeadershipWindow,
 }
 
 /// See `RegionPopulation::milestones_recorded`'s doc comment.
@@ -726,6 +766,7 @@ impl RegionPopulation {
             era_window: chronicle::ResourceUsageWindow::with_default_capacity(),
             naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
             milestones_recorded: MilestoneFlags::default(),
+            leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
         }
     }
 
@@ -827,7 +868,24 @@ impl RegionPopulation {
             &propagation_config,
             tick,
         );
-        // Fourth: real, caller-assembled chronicle::IndividualSnapshots for
+        // Fourth: real, passive imitation-observation — SPEC-discovery-
+        // and-chronicle.md's Open Question on "simulated informal
+        // leadership": `social::imitate` existed and was real/tested,
+        // and `simulation_core::apply_tick_imitation` is the identical
+        // kind of gap the two passes above already closed, now closed
+        // for observational learning. Must run after every individual's
+        // own tick (needs final positions/`last_action`/`last_reward`),
+        // same as the two passes above. Every real imitation event this
+        // call reports is fed into `leadership_window` as a real
+        // `chronicle::ImitationFact` — the only data that window is ever
+        // allowed to see (see `chronicle::leadership`'s module doc,
+        // "Read-only, measurement-only": this never feeds back into
+        // `calculate_reward`, action legality, or anything else).
+        for demonstrator in simulation_core::apply_tick_imitation(&mut self.individuals, tick) {
+            self.leadership_window
+                .record(chronicle::ImitationFact { demonstrator });
+        }
+        // Fifth: real, caller-assembled chronicle::IndividualSnapshots for
         // this tick — SPEC-discovery-and-chronicle.md's gap-closing task:
         // `chronicle::detect_events` existed with real detection logic
         // and real unit tests (Task D2.2), but nothing in this live tick
@@ -1383,6 +1441,7 @@ impl RegionPopulation {
             era_window: chronicle::ResourceUsageWindow::with_default_capacity(),
             naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
             milestones_recorded: MilestoneFlags::default(),
+            leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
         })
     }
 }
@@ -3318,6 +3377,7 @@ mod tests {
             era_window: chronicle::ResourceUsageWindow::with_default_capacity(),
             naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
             milestones_recorded: MilestoneFlags::default(),
+            leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
         }
     }
 
@@ -3348,6 +3408,7 @@ mod tests {
             era_window: chronicle::ResourceUsageWindow::with_default_capacity(),
             naming_window: chronicle::SelfNamingWindow::with_default_capacity(),
             milestones_recorded: MilestoneFlags::default(),
+            leadership_window: chronicle::LeadershipWindow::with_default_capacity(),
         }
     }
 
