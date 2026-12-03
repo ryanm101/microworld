@@ -37,6 +37,7 @@ mod metabolism;
 mod processing;
 mod reward;
 mod thermal;
+mod thirst;
 mod traits;
 
 pub use appearance::{derive_appearance_signature, AppearanceSignature, APPEARANCE_SIGNATURE_DIM};
@@ -48,6 +49,7 @@ pub use metabolism::{apply_metabolic_consequences, DeficitCurve, MetabolicConfig
 pub use processing::apply_processing_cost;
 pub use reward::{calculate_reward, BiologicalDelta, RewardWeights, REWARD_MODEL_VERSION};
 pub use thermal::{apply_thermal_consequences, ThermalConfig};
+pub use thirst::{apply_thirst_consequences, ThirstConfig};
 pub use traits::{LifespanRange, Traits};
 
 /// An individual's biological sex.
