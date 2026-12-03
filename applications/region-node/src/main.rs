@@ -590,21 +590,33 @@ fn should_ack_region(
 }
 
 /// SPEC-colonization-and-migration.md Task M1.1: inserts a terrain-only
-/// `RegionRuntime` for every direct neighbour of `home_region`, per
-/// `migration::RegionGridLayout`'s adjacency rule — a true grid edge in
-/// a given direction simply has no neighbour and is skipped, the same
-/// "nothing to cross into" case `migration::boundary`'s own doc comment
-/// describes. `or_insert_with` is a defensive no-op guard, not load-
-/// bearing: `home_region` is never adjacent to itself, and `regions`
-/// starts with only `home_region` already in it, so every neighbour
-/// insert here is always fresh in practice — but cheap to make robust
-/// against double-calling this function regardless.
+/// `RegionRuntime` for every direct land-adjacent neighbour of
+/// `home_region`, per `migration::WorldTopology`'s land-adjacency rule
+/// (SPEC-world-topology-and-seafaring.md Decision 1 — this used to be
+/// `migration::RegionGridLayout`'s grid-math adjacency rule; the live
+/// deployment still runs `WorldTopology::flat_six_region_grid()`, which
+/// answers every region/direction identically, so this function's real
+/// behavior is unchanged) — a true edge in a given direction simply has
+/// no neighbour and is skipped, the same "nothing to cross into" case
+/// `migration::boundary`'s own doc comment describes. `or_insert_with`
+/// is a defensive no-op guard, not load-bearing: `home_region` is never
+/// adjacent to itself, and `regions` starts with only `home_region`
+/// already in it, so every neighbour insert here is always fresh in
+/// practice — but cheap to make robust against double-calling this
+/// function regardless.
+///
+/// Water neighbours are deliberately not populated here: the live
+/// deployment's own topology has none (see above), and this spec's own
+/// Deployment Scope is explicit that pre-seeding a maritime neighbour's
+/// terrain across a real distributed cluster is separate, out-of-scope
+/// operational work, not something this dev-convenience function needs
+/// to anticipate.
 fn insert_neighbor_terrain(
     regions: &mut HashMap<identifiers::RegionId, simulation_core::RegionRuntime>,
     world_seed: u64,
     home_region: identifiers::RegionId,
 ) {
-    let layout = migration::RegionGridLayout::default();
+    let layout = migration::WorldTopology::flat_six_region_grid();
     for direction in [
         motor::Direction::North,
         motor::Direction::South,
@@ -883,7 +895,7 @@ impl RegionPopulation {
             // has.
             region.fire.advance_all();
         }
-        let layout = migration::RegionGridLayout::default();
+        let layout = migration::WorldTopology::flat_six_region_grid();
         let boundary_config = migration::BoundaryConfig::default();
         let metabolic_config = biology::MetabolicConfig::default();
         // SPEC-communication-social.md's gap-closing task: real `Vocalise`

@@ -27,7 +27,7 @@ use ecology::{ForageSignal, ForagingConfig, ForagingGrid};
 use genome::MutationConfig;
 use geography::{generate_region, RegionMap, REGION_SIZE};
 use identifiers::{IndividualId, RegionId};
-use migration::{attempt_boundary_crossing, BoundaryConfig, RegionGridLayout};
+use migration::{attempt_boundary_crossing, BoundaryConfig, WorldTopology};
 use motor::{evaluate_action, ActionError, ActionKind, LocalPosition};
 use reproduction::{can_conceive, give_birth, FertilityConfig, Pregnancy};
 use senses::Observation;
@@ -409,7 +409,7 @@ pub fn run_and_measure(
     region_count: u64,
     founders_per_region: u32,
 ) -> RunMetrics {
-    let layout = RegionGridLayout::default();
+    let layout = WorldTopology::flat_six_region_grid();
     let boundary_config = BoundaryConfig::default();
     let fertility_config = FertilityConfig::default();
     let mutation_config = MutationConfig::default();
@@ -912,7 +912,7 @@ mod tests {
             WIRING_CHECK_TICKS,
             6,
             10,
-        ); // 6 regions: RegionGridLayout::default() hardcodes a fixed 6-region/3-column topology regardless of region_count, so fewer regions risks a "neighbor region must exist" panic the moment any individual reaches an edge the layout believes has a neighbor that was never created (a real, pre-existing limitation, out of scope here).
+        ); // 6 regions: WorldTopology::flat_six_region_grid() hardcodes a fixed 6-region/3-column topology (SPEC-world-topology-and-seafaring.md's equivalence baseline for RegionGridLayout::default()) regardless of region_count, so fewer regions risks a "neighbor region must exist" panic the moment any individual reaches an edge the layout believes has a neighbor that was never created (a real, pre-existing limitation, out of scope here).
         assert!(
             metrics.deaths > 0,
             "expected at least one death from starvation/exhaustion within {} ticks \
