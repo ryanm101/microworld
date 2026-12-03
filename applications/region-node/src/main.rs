@@ -78,6 +78,20 @@ struct Args {
     node_id: u64,
     bind: SocketAddr,
     peers: Vec<(u64, String)>,
+    /// SPEC-colonization-and-migration.md Decision 2: migration gets
+    /// its own transport channel, never shares Raft's
+    /// `NetworkShared`/`ReliableChannel` instance — modifying
+    /// `consensus::network::NetworkShared::pump_once`'s drop-on-parse-
+    /// failure behavior to multiplex two message families on one
+    /// channel would be a real risk to an already-working, safety-
+    /// critical Raft network path. Required, mirroring `--bind` (no
+    /// sensible derived default — see this binary's module doc for the
+    /// exact flag shape).
+    migration_bind: SocketAddr,
+    /// Mirrors `peers` exactly, for the migration channel's own port —
+    /// see `migration_bind`'s doc comment for why this can't just
+    /// reuse `peers`/`--peer`'s own addresses untouched.
+    migration_peers: Vec<(u64, String)>,
     voters: Vec<u64>,
     learners: Vec<u64>,
     storage_dir: String,
@@ -123,6 +137,8 @@ fn parse_args() -> Args {
     let mut node_id = None;
     let mut bind = None;
     let mut peers = Vec::new();
+    let mut migration_bind = None;
+    let mut migration_peers = Vec::new();
     let mut voters = Vec::new();
     let mut learners = Vec::new();
     let mut storage_dir = None;
@@ -173,6 +189,13 @@ fn parse_args() -> Args {
         } else if let Some(v) = arg.strip_prefix("--peer=") {
             let (id, addr) = v.split_once('=').expect("--peer must be ID=HOST:PORT");
             peers.push((id.parse().expect("peer id must be a u64"), addr.to_string()));
+        } else if let Some(v) = arg.strip_prefix("--migration-bind=") {
+            migration_bind = Some(v.parse().expect("--migration-bind must be HOST:PORT"));
+        } else if let Some(v) = arg.strip_prefix("--migration-peer=") {
+            let (id, addr) = v
+                .split_once('=')
+                .expect("--migration-peer must be ID=HOST:PORT");
+            migration_peers.push((id.parse().expect("peer id must be a u64"), addr.to_string()));
         } else if let Some(v) = arg.strip_prefix("--voters=") {
             voters = v.split(',').map(|s| s.parse().unwrap()).collect();
         } else if let Some(v) = arg.strip_prefix("--learners=") {
@@ -188,6 +211,8 @@ fn parse_args() -> Args {
         node_id: node_id.expect("--node-id is required"),
         bind: bind.expect("--bind is required"),
         peers,
+        migration_bind: migration_bind.expect("--migration-bind is required"),
+        migration_peers,
         voters,
         learners,
         storage_dir: storage_dir.expect("--storage-dir is required"),
@@ -564,18 +589,61 @@ fn should_ack_region(
     received_reports.get(&region_id) == Some(&authorized_tick)
 }
 
+/// SPEC-colonization-and-migration.md Task M1.1: inserts a terrain-only
+/// `RegionRuntime` for every direct neighbour of `home_region`, per
+/// `migration::RegionGridLayout`'s adjacency rule — a true grid edge in
+/// a given direction simply has no neighbour and is skipped, the same
+/// "nothing to cross into" case `migration::boundary`'s own doc comment
+/// describes. `or_insert_with` is a defensive no-op guard, not load-
+/// bearing: `home_region` is never adjacent to itself, and `regions`
+/// starts with only `home_region` already in it, so every neighbour
+/// insert here is always fresh in practice — but cheap to make robust
+/// against double-calling this function regardless.
+fn insert_neighbor_terrain(
+    regions: &mut HashMap<identifiers::RegionId, simulation_core::RegionRuntime>,
+    world_seed: u64,
+    home_region: identifiers::RegionId,
+) {
+    let layout = migration::RegionGridLayout::default();
+    for direction in [
+        motor::Direction::North,
+        motor::Direction::South,
+        motor::Direction::East,
+        motor::Direction::West,
+    ] {
+        if let Some(neighbor) = layout.neighbor(home_region, direction) {
+            regions
+                .entry(neighbor)
+                .or_insert_with(|| simulation_core::RegionRuntime::generate(world_seed, neighbor));
+        }
+    }
+}
+
 /// One region's real, in-process population plus the terrain/foraging
 /// state it lives on — the actual simulation workload this node's
 /// tick-acknowledgement now genuinely waits on, instead of synthesizing
 /// an ack with nothing behind it.
 ///
-/// `regions` always holds exactly this node's own region — it's shaped
-/// as the `HashMap` `simulation_core`'s tick orchestration expects (so
-/// a neighbour region could be added later once cross-region migration
-/// is wired up) rather than because this node currently has more than
-/// one entry in it.
+/// SPEC-colonization-and-migration.md's Task M1.1: `regions` now also
+/// holds a terrain-only entry for every direct neighbour of
+/// `home_region` (up to four), regenerated locally and purely from
+/// `(world_seed, neighbour_id)` — the same deterministic function the
+/// neighbour's own node would use for itself. This is what lets
+/// `migration::attempt_boundary_crossing` (called from
+/// `simulation_core::resolve_movement`) ever see a real destination
+/// map instead of always treating every neighbour as absent. No live
+/// population ever crosses the network to populate these entries —
+/// only terrain, which is why this is a cheap, purely-local fix and
+/// not a new dependency on the neighbour's own process being up.
 struct RegionPopulation {
     regions: HashMap<identifiers::RegionId, simulation_core::RegionRuntime>,
+    /// This node's own region — distinct from `regions.keys()` now that
+    /// `regions` also holds neighbour terrain entries (see `regions`'s
+    /// own doc comment above): anything that means "this node's
+    /// region," not "any region this node happens to hold terrain
+    /// for" (e.g. `handle_births`'s newborn placement), must read this
+    /// field, never `regions.keys().next()`.
+    home_region: identifiers::RegionId,
     individuals: Vec<simulation_core::SimIndividual>,
     /// The highest authorized tick this node has actually finished
     /// advancing its own population through.
@@ -757,8 +825,10 @@ impl RegionPopulation {
         );
         let mut regions = HashMap::new();
         regions.insert(region_id, runtime);
+        insert_neighbor_terrain(&mut regions, world_seed, region_id);
         Self {
             regions,
+            home_region: region_id,
             individuals,
             last_completed_tick: None,
             pregnancies: HashMap::new(),
@@ -834,14 +904,36 @@ impl RegionPopulation {
         let mut tick_bookkeeping = Vec::with_capacity(self.individuals.len());
         for individual in &mut self.individuals {
             let was_alive_before_this_tick = individual.biology.is_alive();
-            let outcome = simulation_core::advance_individual_one_tick(
-                individual,
-                &mut self.regions,
-                &layout,
-                &boundary_config,
-                &metabolic_config,
-                tick,
-            );
+            // SPEC-colonization-and-migration.md Task M3.1: an
+            // individual whose `.region` no longer equals
+            // `home_region` already crossed a real boundary (via
+            // `resolve_movement`'s existing migration flip, now
+            // reachable because Task M1.1 gave this node real
+            // neighbour terrain) on some earlier tick, but the
+            // distributed migration transaction transferring it away
+            // from here hasn't finalised yet — exactly the "source
+            // region stops acting for this individual" freeze
+            // `ManagementCommand::FreezeMigrationSource`'s own doc
+            // comment describes. Advancing it again here would mean
+            // two region-node processes both simulating the same
+            // individual during the transfer window; `drive_migrations`
+            // (called from `main`, after this function returns) is
+            // what actually progresses its transfer, not this pass.
+            let outcome = if individual.region != self.home_region {
+                simulation_core::TickOutcome {
+                    alive: was_alive_before_this_tick,
+                    ..simulation_core::TickOutcome::default()
+                }
+            } else {
+                simulation_core::advance_individual_one_tick(
+                    individual,
+                    &mut self.regions,
+                    &layout,
+                    &boundary_config,
+                    &metabolic_config,
+                    tick,
+                )
+            };
             tick_bookkeeping.push((was_alive_before_this_tick, outcome));
         }
         // Second: resolve this tick's real `Strike`/`PhysicalInteraction`
@@ -1121,7 +1213,14 @@ impl RegionPopulation {
                 // `detect_events` ever extended to produce one, it would
                 // be a real per-occurrence fact, not a one-time
                 // milestone.
-                | chronicle::Event::LeadershipChanged { .. } => false,
+                | chronicle::Event::LeadershipChanged { .. }
+                // Same reasoning: `detect_events` never produces this
+                // either — a real `IndividualMigrated` is recorded
+                // directly from `drive_migrations`'s own migration-
+                // destination path, the same "caller resolved it,
+                // chronicle only records it" shape `LeadershipChanged`
+                // already established above.
+                | chronicle::Event::IndividualMigrated { .. } => false,
             };
             if !already_recorded_once {
                 self.event_log.record(event);
@@ -1251,11 +1350,11 @@ impl RegionPopulation {
         let fertility_config = reproduction::FertilityConfig::default();
         let mutation_config = genome::MutationConfig::default();
         let lifespan_range = biology::LifespanRange::default();
-        let region_id = *self
-            .regions
-            .keys()
-            .next()
-            .expect("a region-node always has exactly its own region");
+        // Must be `self.home_region`, not `self.regions.keys().next()`:
+        // `regions` now also holds neighbour terrain entries (Task
+        // M1.1), so "the first key" is no longer reliably this node's
+        // own region.
+        let region_id = self.home_region;
 
         // A mother who died mid-gestation does not give birth, and her
         // pregnancy can never complete — remove it here rather than
@@ -1359,6 +1458,15 @@ impl RegionPopulation {
         }
     }
 
+    /// Counts every living individual this node currently holds in
+    /// memory, including one mid-transfer (`.region != self.home_region`,
+    /// already locally crossed but not yet `SourceFinalised` — see
+    /// `advance_one_tick`'s migration-freeze comment). A deliberate,
+    /// accepted simplification: the in-flight window between a local
+    /// crossing and finalisation is normally short, so letting it
+    /// briefly count against `carrying_capacity` here is a narrow,
+    /// documented overcount, not a correctness bug worth extra
+    /// bookkeeping to close.
     fn living_count(&self) -> usize {
         self.individuals
             .iter()
@@ -1520,6 +1628,7 @@ impl RegionPopulation {
         }
         let mut regions = HashMap::new();
         regions.insert(region_id, runtime);
+        insert_neighbor_terrain(&mut regions, world_seed, region_id);
         let newborn_base = region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64;
         // A restored checkpoint may already contain newborns from
         // before the restart — start past whichever is higher so a
@@ -1531,6 +1640,7 @@ impl RegionPopulation {
             .map_or(newborn_base, |highest| highest.max(newborn_base) + 1);
         Some(Self {
             regions,
+            home_region: region_id,
             individuals,
             last_completed_tick: Some(checkpoint.captured_tick),
             pregnancies: HashMap::new(),
@@ -1723,6 +1833,402 @@ fn record_to_individual(
         // associative memory is persisted rather than reset.
         record.associative_memory.clone(),
     ))
+}
+
+/// The UDP port this node's migration-transaction side-channel reports
+/// (`MigrationReport`) are sent/received on — the same fixed-offset-
+/// from-the-Raft-port scheme `report_port` already uses for
+/// `RegionTickReport`, just a different offset so the two side-channels
+/// never collide on the same host/container.
+fn migration_report_port(raft_port: u16) -> u16 {
+    raft_port.saturating_add(2000)
+}
+
+/// A deterministic, per-episode id for one migration transaction.
+/// `consensus::ManagementState::apply_request_migration` rejects a
+/// transaction id reused with different `(individual, source,
+/// destination)` parameters, so reusing just `individual_id` directly
+/// would permanently block that same individual from ever migrating a
+/// *second* time (e.g. region 0->1 now, then 1->2 later) — this XORs
+/// both region ids into bit ranges `individual_id` can never reach
+/// (this binary's own `region*1_000_000 + ...` scheme — see
+/// `NEWBORN_ID_BASE_OFFSET`'s doc comment — keeps every individual id
+/// comfortably under 2^40) to disambiguate episodes while staying
+/// fully deterministic (recomputable after a restart with no stored
+/// transaction-id table of its own — see `drive_migrations`'s restart-
+/// safety reasoning).
+///
+/// Placeholder, not hardened against a hash collision at real scale:
+/// this project's per-region population sizes (tens to low hundreds)
+/// make that irrelevant in practice, unlike the disjoint-bit-range
+/// property above, which is exact, not probabilistic.
+fn migration_transaction_id(
+    individual_id: identifiers::IndividualId,
+    source_region: identifiers::RegionId,
+    destination_region: identifiers::RegionId,
+) -> u64 {
+    individual_id.value() ^ (source_region.value() << 40) ^ (destination_region.value() << 52)
+}
+
+/// Evidence only the node that owns it can see — either "I have a real
+/// individual that just crossed into a neighbour" or "real payload
+/// bytes for this transaction have actually landed on my own migration
+/// channel" — that the current Raft leader needs in order to submit
+/// the next replicated migration command on this evidence's behalf.
+/// See `drive_migrations`'s own doc comment for why this side-channel
+/// is required at all. Same best-effort, safe-to-resend-every-pass,
+/// plain-UDP delivery contract `RegionTickReport` already uses: every
+/// variant here is idempotent at the consensus layer (see
+/// `consensus::ManagementState::apply_request_migration`/
+/// `advance_migration`), so a duplicate or late report is a harmless
+/// no-op, never double-counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum MigrationReport {
+    /// From the source region: open (or idempotently re-confirm) this
+    /// transaction and freeze the source side.
+    Intent {
+        transaction_id: u64,
+        individual_id: u64,
+        source_region: u64,
+        destination_region: u64,
+    },
+    /// From the destination region: real payload bytes for this exact
+    /// transaction have been reassembled on my own migration channel —
+    /// prepare/commit/activate.
+    Ready { transaction_id: u64 },
+}
+
+/// Submits the replicated command(s) `report` represents. Only ever
+/// safe to call from whichever node is currently Raft leader — see
+/// `drive_migrations`'s own doc comment; callers of this function are
+/// expected to have already checked that themselves (`route_migration_evidence`
+/// does, exactly once, immediately before calling this).
+async fn apply_migration_report(raft: &Raft<consensus::TypeConfig>, report: MigrationReport) {
+    match report {
+        MigrationReport::Intent {
+            transaction_id,
+            individual_id,
+            source_region,
+            destination_region,
+        } => {
+            let _ = migration::issue_migration_command(
+                raft,
+                consensus::ManagementCommand::RequestMigration {
+                    transaction_id,
+                    individual_id,
+                    source_region,
+                    destination_region,
+                },
+            )
+            .await;
+            let _ = migration::issue_migration_command(
+                raft,
+                consensus::ManagementCommand::FreezeMigrationSource { transaction_id },
+            )
+            .await;
+        }
+        MigrationReport::Ready { transaction_id } => {
+            let _ = migration::issue_migration_command(
+                raft,
+                consensus::ManagementCommand::PrepareMigrationDestination { transaction_id },
+            )
+            .await;
+            let _ = migration::issue_migration_command(
+                raft,
+                consensus::ManagementCommand::CommitMigration { transaction_id },
+            )
+            .await;
+            let _ = migration::issue_migration_command(
+                raft,
+                consensus::ManagementCommand::ActivateMigrationDestination { transaction_id },
+            )
+            .await;
+        }
+    }
+}
+
+/// Routes one piece of locally-owned migration evidence to wherever it
+/// can actually be acted on: applied directly, right here, if this
+/// node happens to already be the current Raft leader (the common
+/// case whenever a region's own node is also leader — no network hop
+/// needed), otherwise sent over the best-effort side-channel to
+/// whoever is. Mirrors `main`'s existing `RegionTickReport` submission
+/// exactly (`if leader_id == args.node_id { apply locally } else {
+/// send a report }` — see that call site's own comment on why
+/// `AckTick` submission is centralized to the leader the same way).
+async fn route_migration_evidence(
+    raft: &Raft<consensus::TypeConfig>,
+    node_id: u64,
+    socket: &UdpSocket,
+    peer_addrs: &HashMap<u64, SocketAddr>,
+    report: MigrationReport,
+) {
+    let Some(leader_id) = raft.metrics().borrow().current_leader else {
+        return; // no leader yet: nothing can be submitted anywhere right now.
+    };
+    if leader_id == node_id {
+        apply_migration_report(raft, report).await;
+        return;
+    }
+    let Some(addr) = peer_addrs.get(&leader_id) else {
+        return;
+    };
+    if let Ok(bytes) = postcard::to_allocvec(&report) {
+        let _ = socket.send_to(&bytes, addr);
+    }
+}
+
+/// SPEC-colonization-and-migration.md's production wiring: advances
+/// every migration transaction this region participates in (as source
+/// or destination) by whatever step current evidence allows, once per
+/// main-loop pass.
+///
+/// Deliberately does **not** call
+/// `migration::MigrationCoordinator::drive_source`/`drive_destination`
+/// directly, even though wiring those exact functions in is this
+/// spec's whole point — a single-process call to either one assumes
+/// its caller can both submit replicated commands (`raft.client_write`)
+/// *and* own the source/destination's physical migration-channel
+/// identity. This project's own `Raft` setup makes that combination
+/// impossible in general: `raft.client_write` on a follower's own
+/// handle always fails with `ForwardToLeader` (confirmed empirically
+/// against this exact network stack while building this function —
+/// see `main`'s pre-existing `AckTick` submission comment for the
+/// first place this was found), and a migration's source/destination
+/// region is essentially never the current leader (and, for the one
+/// learner region in the deployed topology, can structurally *never*
+/// be, since a learner never becomes leader at all). So this function
+/// re-sequences the identical `ManagementCommand` steps
+/// `MigrationCoordinator` itself issues — reusing
+/// `migration::issue_migration_command` directly, never reimplementing
+/// the FSM — across whichever node actually holds each piece of
+/// evidence: the source/destination node for channel-level evidence
+/// (local, no leader requirement), and the current leader for command
+/// submission (via `route_migration_evidence`'s side-channel). The
+/// FSM, the transport, and the payload encoding this drives are all
+/// unmodified; only *which process calls `issue_migration_command`
+/// when* differs from the single-caller shape `drive_source`/
+/// `drive_destination` assume. `crates/migration/tests/` still proves
+/// those two functions correct directly, in a harness that can satisfy
+/// their single-caller assumption (M4.2) — this function is the
+/// separate, necessary adaptation for a real multi-process deployment,
+/// not a replacement for that proof.
+///
+/// Restart-safety (Success Criterion 4) falls out of this design for
+/// free rather than needing new persistence: a source's "pending
+/// outgoing transaction" bookkeeping *is* `individual.region !=
+/// home_region` on an individual already sitting in
+/// `population.individuals` — exactly the data `population_checkpoint_bytes`/
+/// `try_restore_from_bytes` already round-trip — so a restarted source
+/// simply re-derives the same transaction id from the same (still
+/// present, still foreign-region) individual and keeps reporting
+/// `Intent`/resending the payload, no differently than before the
+/// restart. A restarted destination that hasn't pushed the arrived
+/// individual into its own population yet re-derives the same
+/// incoming transaction from replicated state and keeps watching its
+/// (freshly rebound) migration channel for the same `(source_node,
+/// transaction_id)` pair — the source, not yet finalised, is still
+/// retrying delivery.
+#[allow(clippy::too_many_arguments)]
+async fn drive_migrations(
+    population: &mut RegionPopulation,
+    raft: &Raft<consensus::TypeConfig>,
+    migration_channel: &mut ReliableChannel<UdpTransport>,
+    management_state: &consensus::ManagementState,
+    node_id: u64,
+    migration_report_socket: &UdpSocket,
+    migration_report_peer_addrs: &HashMap<u64, SocketAddr>,
+    tabular_config: brain_tabular::TabularConfig,
+) {
+    let is_leader = raft.metrics().borrow().current_leader == Some(node_id);
+
+    // Drain this node's own inbound side-channel reports — harmless to
+    // do even while not leader (same reasoning `main`'s `RegionTickReport`
+    // drain already documents): a report meant for a now-stale leader
+    // is simply dropped, and its sender will keep resending until it
+    // reaches whoever actually is leader.
+    let mut report_buf = [0u8; 128];
+    let mut inbound_reports = Vec::new();
+    while let Ok((len, _from)) = migration_report_socket.recv_from(&mut report_buf) {
+        if let Ok(report) = postcard::from_bytes::<MigrationReport>(&report_buf[..len]) {
+            inbound_reports.push(report);
+        }
+    }
+    if is_leader {
+        for report in inbound_reports {
+            apply_migration_report(raft, report).await;
+        }
+        // Autonomous: `FinalizeMigrationSource` needs no process-local
+        // channel evidence at all, only replicated state already
+        // visible here (`DestinationActivated`) — so the leader
+        // advances every outstanding transaction this far without
+        // waiting on any report.
+        let ready_to_finalize: Vec<u64> = management_state
+            .migrations
+            .iter()
+            .filter(|(_, tx)| {
+                tx.state == consensus::MigrationTransactionState::DestinationActivated
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for transaction_id in ready_to_finalize {
+            let _ = migration::issue_migration_command(
+                raft,
+                consensus::ManagementCommand::FinalizeMigrationSource { transaction_id },
+            )
+            .await;
+        }
+    }
+
+    // Outgoing: every individual this node already locally flipped
+    // into a neighbour's region (Task M3.1's freeze in
+    // `advance_one_tick`) but hasn't finalised away from here yet.
+    let outgoing: Vec<(identifiers::IndividualId, identifiers::RegionId)> = population
+        .individuals
+        .iter()
+        .filter(|i| i.region != population.home_region)
+        .map(|i| (i.id, i.region))
+        .collect();
+    for (individual_id, destination_region) in outgoing {
+        let transaction_id =
+            migration_transaction_id(individual_id, population.home_region, destination_region);
+        let destination_node = identifiers::NodeId::new(destination_region.value());
+
+        route_migration_evidence(
+            raft,
+            node_id,
+            migration_report_socket,
+            migration_report_peer_addrs,
+            MigrationReport::Intent {
+                transaction_id,
+                individual_id: individual_id.value(),
+                source_region: population.home_region.value(),
+                destination_region: destination_region.value(),
+            },
+        )
+        .await;
+
+        // Send/retry the real payload directly — pure channel work,
+        // independent of leadership: the destination's own channel
+        // buffers it until replicated state (driven above/elsewhere)
+        // has caught up, regardless of when it physically arrives.
+        if !migration_channel.has_pending_outbound(destination_node, transaction_id) {
+            if let Some(individual) = population.individuals.iter().find(|i| i.id == individual_id)
+            {
+                let record = individual_to_record(destination_region, individual);
+                if let Ok(payload) = postcard::to_allocvec(&record) {
+                    migration_channel.send(destination_node, transaction_id, &payload);
+                }
+            }
+        }
+
+        if management_state
+            .migrations
+            .get(&transaction_id)
+            .is_some_and(|tx| tx.state == consensus::MigrationTransactionState::SourceFinalised)
+        {
+            population.individuals.retain(|i| i.id != individual_id);
+        }
+    }
+
+    // Incoming: every replicated transaction destined here. The
+    // spec's own Open Question answer phrases this as "whose state
+    // isn't yet SourceFinalised" — true for `MigrationCoordinator::
+    // drive_destination`'s own atomic design, where Activate and
+    // extraction happen in the same call, so SourceFinalised can only
+    // ever be reached *after* extraction already occurred. This
+    // function's necessarily-split design (see its own doc comment)
+    // breaks that assumption: the autonomous Finalize step just above
+    // fires as soon as DestinationActivated is replicated, regardless
+    // of whether *this* node has gotten around to extracting yet —
+    // genuinely racing ahead of extraction is fine per
+    // `migration::coordinator`'s own documented invariant ("both
+    // briefly hold it" between activation and finalisation), but
+    // filtering out `SourceFinalised` here would mean a transaction
+    // that races past extraction's window is never looked at again,
+    // permanently stranding its payload in `migration_channel`'s
+    // inbound queue. So every transaction destined here is scanned
+    // unconditionally; the `has_matching_inbound` check right below
+    // is what actually makes an already-extracted (or wrong-state)
+    // transaction a cheap no-op, not this filter.
+    let incoming: Vec<(u64, identifiers::RegionId)> = management_state
+        .migrations
+        .iter()
+        .filter(|(_, tx)| tx.destination_region == population.home_region.value())
+        .map(|(id, tx)| (*id, identifiers::RegionId::new(tx.source_region)))
+        .collect();
+    for (transaction_id, source_region) in incoming {
+        let source_node = identifiers::NodeId::new(source_region.value());
+        if !migration_channel.has_matching_inbound(source_node, transaction_id) {
+            continue;
+        }
+        route_migration_evidence(
+            raft,
+            node_id,
+            migration_report_socket,
+            migration_report_peer_addrs,
+            MigrationReport::Ready { transaction_id },
+        )
+        .await;
+
+        let already_activated = management_state
+            .migrations
+            .get(&transaction_id)
+            .is_some_and(|tx| tx.state == consensus::MigrationTransactionState::DestinationActivated);
+        if !already_activated {
+            continue;
+        }
+        let Some(delivered) = migration_channel.try_receive_matching(source_node, transaction_id)
+        else {
+            continue;
+        };
+        accept_migrant(
+            population,
+            &delivered.payload,
+            source_region,
+            management_state.authorized_tick,
+            tabular_config.clone(),
+        );
+    }
+}
+
+/// Decodes a real migration payload and, if it decodes cleanly, admits
+/// it into `population` — split out of `drive_migrations` so this,
+/// the one effectful step Success Criteria 2/3/5 actually care about,
+/// is directly unit-testable without needing a real `Raft`/
+/// `ReliableChannel` stack. Returns whether the migrant was actually
+/// admitted (`false` only for a payload that fails to decode at all,
+/// which should never happen for a payload this project's own
+/// `individual_to_record`/postcard produced, but is handled as a
+/// no-op rather than a panic regardless — the transport layer's own
+/// "corrupt/foreign bytes: drop" convention, see `consensus::network::
+/// NetworkShared::pump_once`).
+fn accept_migrant(
+    population: &mut RegionPopulation,
+    payload: &[u8],
+    source_region: identifiers::RegionId,
+    tick: u64,
+    tabular_config: brain_tabular::TabularConfig,
+) -> bool {
+    let Ok(record) = postcard::from_bytes::<persistence::IndividualRecord>(payload) else {
+        return false;
+    };
+    let Some(individual) = record_to_individual(&record, tabular_config) else {
+        return false;
+    };
+    // Decision 1 (SPEC-colonization-and-migration.md): deliberately no
+    // `carrying_capacity` check here — migration arrivals are never
+    // gated by it, unlike births (`handle_conception`/`handle_births`).
+    // "Capacity pressure sorts it out afterward" means the already-
+    // existing emergent foraging/starvation dynamic, not a new
+    // mortality mechanic.
+    population.event_log.record(chronicle::Event::IndividualMigrated {
+        individual: individual.id,
+        source_region,
+        tick,
+    });
+    population.individuals.push(individual);
+    true
 }
 
 /// Reads, increments, and durably persists a per-node incarnation
@@ -1985,6 +2491,44 @@ async fn main() {
         udp.local_addr()
     );
 
+    // SPEC-colonization-and-migration.md Decision 2: migration's own
+    // transport, fully independent of the Raft `UdpTransport`/
+    // `ReliableChannel`/`NetworkShared` stack above — see
+    // `Args::migration_bind`'s doc comment.
+    let mut migration_udp =
+        UdpTransport::bind(args.migration_bind).expect("failed to bind migration UDP socket");
+    for (peer_id, addr_spec) in &args.migration_peers {
+        migration_udp.register_peer(NodeId::new(*peer_id), resolve_peer_addr(addr_spec));
+    }
+    println!(
+        "region-node {} migration channel listening on {}",
+        args.node_id,
+        migration_udp.local_addr()
+    );
+
+    // A second, dedicated best-effort side-channel, this time for
+    // `MigrationReport`s (see that type's own doc comment) — same
+    // shape as `report_socket`/`RegionTickReport` just above, same
+    // reason: a replicated command can only ever be submitted by
+    // whichever node is currently Raft leader, which a migration's own
+    // source/destination region generally is not.
+    let migration_report_socket = UdpSocket::bind(SocketAddr::new(
+        args.bind.ip(),
+        migration_report_port(args.bind.port()),
+    ))
+    .expect("failed to bind migration-report UDP socket");
+    migration_report_socket
+        .set_nonblocking(true)
+        .expect("failed to make migration-report socket non-blocking");
+    let mut migration_report_peer_addrs = HashMap::new();
+    for (peer_id, addr_spec) in &args.peers {
+        let base = resolve_peer_addr(addr_spec);
+        migration_report_peer_addrs.insert(
+            *peer_id,
+            SocketAddr::new(base.ip(), migration_report_port(base.port())),
+        );
+    }
+
     let mut incarnation_storage = FilesystemStorage::new(&args.storage_dir);
     let incarnation = next_durable_incarnation(&mut incarnation_storage);
     println!(
@@ -2008,6 +2552,24 @@ async fn main() {
     );
     let shared = NetworkShared::new(channel);
     let factory = GenesisNetworkFactory::new(shared.clone());
+
+    // Same `incarnation`/fencing identity as the Raft channel above —
+    // both represent the same physical process instance, just on a
+    // different port; there is no reason for migration to track a
+    // second, independent incarnation counter.
+    let mut migration_channel = ReliableChannel::new(
+        node_id,
+        migration_udp,
+        WorldId::new(1),
+        incarnation,
+        ReliableChannelConfig {
+            max_fragment_size: 1024,
+            retry_interval_ticks: 50,
+            inbound_queue_capacity: 256,
+            dedup_cache_capacity: 2048,
+            max_retries: 100,
+        },
+    );
 
     let storage_path = std::path::Path::new(&args.storage_dir).join("consensus.log");
     let storage = GenesisStorage::open_durable(&storage_path)
@@ -2170,6 +2732,30 @@ async fn main() {
                 received_reports.insert(report.region_id, report.tick);
             }
         }
+
+        // Drives the migration channel's own retry/reassembly clock
+        // (same role `consensus::network::run_pump`'s spawned task
+        // plays for the Raft channel — here inline instead of spawned,
+        // since `drive_migrations` right below needs synchronous
+        // mutable access to this exact channel anyway) and then
+        // advances every in-flight migration transaction this region
+        // participates in by one step — unconditional, not gated on
+        // `state.lifecycle`, so a transaction already in flight keeps
+        // being retried/progressed even if the world is currently
+        // paused/checkpointing.
+        migration_channel.poll_transport();
+        migration_channel.advance(1);
+        drive_migrations(
+            &mut population,
+            &raft,
+            &mut migration_channel,
+            &state,
+            args.node_id,
+            &migration_report_socket,
+            &migration_report_peer_addrs,
+            population_config.tabular_config(),
+        )
+        .await;
 
         // Actually advance this region's real population through the
         // tick the cluster has authorized, then tell whoever is leader
@@ -2352,16 +2938,24 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_telemetry_sink, emit_telemetry, individual_to_record, mqtt_sink_config,
+        accept_migrant, build_telemetry_sink, drive_migrations, emit_telemetry,
+        individual_to_record, migration_report_port, migration_transaction_id, mqtt_sink_config,
         next_durable_incarnation, population_checkpoint_bytes, prune_old_snapshots,
         record_to_individual, replay_snapshot_path, report_port, resolve_peer_addr,
         resolve_peer_addr_with_timeout, should_ack_region, strongest_signal_outcome_strength,
         write_replay_snapshot, MilestoneFlags, PopulationConfig, RegionPopulation,
         RegionTickReport, FOUNDERS_PER_REGION, NEWBORN_ID_BASE_OFFSET,
     };
-    use platforms_linux::FilesystemStorage;
+    use consensus::{GenesisNetworkFactory, GenesisStorage, NetworkShared};
+    use identifiers::{IncarnationId, NodeId, WorldId};
+    use openraft::storage::Adaptor;
+    use openraft::{BasicNode, Config, Raft};
+    use platforms_linux::{FilesystemStorage, UdpTransport};
     use std::collections::HashMap;
+    use std::net::{SocketAddr, UdpSocket};
+    use std::sync::Arc;
     use std::time::Duration;
+    use transport::{ReliableChannel, ReliableChannelConfig};
 
     #[test]
     fn next_durable_incarnation_starts_at_one_for_a_brand_new_storage_dir() {
@@ -2609,6 +3203,7 @@ mod tests {
             regions.insert(region_id, runtime);
             let mut population = RegionPopulation {
                 regions,
+                home_region: region_id,
                 individuals,
                 last_completed_tick: None,
                 pregnancies: HashMap::new(),
@@ -2834,6 +3429,97 @@ mod tests {
         assert_eq!(
             a.individuals.iter().map(|i| i.id).collect::<Vec<_>>(),
             b.individuals.iter().map(|i| i.id).collect::<Vec<_>>()
+        );
+    }
+
+    /// SPEC-colonization-and-migration.md Task M1.1's acceptance
+    /// criterion, verbatim: a real region-node, given only its own
+    /// config, can produce the exact same terrain for region N that
+    /// region N's own process produces for itself.
+    #[test]
+    fn a_bootstrapped_region_populations_neighbor_terrain_matches_the_neighbors_own_bootstrap() {
+        let world_seed = 99;
+        // Region 0's east neighbor is region 1 (default 3-wide layout —
+        // see `migration::boundary`'s own layout tests).
+        let region_0 = RegionPopulation::bootstrap(world_seed, 0);
+        let region_1 = RegionPopulation::bootstrap(world_seed, 1);
+
+        let region_0s_view_of_region_1 = region_0
+            .regions
+            .get(&identifiers::RegionId::new(1))
+            .expect("region 0 must hold a terrain-only entry for its east neighbor, region 1");
+        let region_1s_own_terrain = region_1
+            .regions
+            .get(&identifiers::RegionId::new(1))
+            .expect("region 1 always holds its own terrain");
+
+        for y in 0..geography::REGION_SIZE {
+            for x in 0..geography::REGION_SIZE {
+                assert_eq!(
+                    region_0s_view_of_region_1.map.tile_at(x, y),
+                    region_1s_own_terrain.map.tile_at(x, y),
+                    "region 0's locally-regenerated view of region 1's terrain at ({x},{y}) \
+                     must match region 1's own terrain exactly"
+                );
+            }
+        }
+    }
+
+    /// The rightmost/bottom region in the default 3x2 layout has no
+    /// east/south neighbor at all — `insert_neighbor_terrain` must not
+    /// invent one.
+    #[test]
+    fn a_region_at_the_grid_edge_has_no_terrain_entry_for_a_nonexistent_neighbor() {
+        let population = RegionPopulation::bootstrap(1, 5); // bottom-right of a 3x2 grid
+        assert_eq!(
+            population.regions.len(),
+            // Region 5: has a west neighbor (4) and a north neighbor
+            // (2), no east or south neighbor — plus itself.
+            3,
+            "region 5 should hold exactly itself + its two real neighbors, got {:?}",
+            population.regions.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn migration_report_port_is_the_raft_port_offset_by_two_thousand() {
+        assert_eq!(migration_report_port(9001), 11001);
+    }
+
+    #[test]
+    fn migration_report_port_saturates_instead_of_overflowing_near_the_top_of_the_range() {
+        assert_eq!(migration_report_port(u16::MAX), u16::MAX);
+    }
+
+    #[test]
+    fn migration_transaction_id_disambiguates_two_episodes_for_the_same_individual() {
+        let individual = identifiers::IndividualId::new(42);
+        let first = migration_transaction_id(
+            individual,
+            identifiers::RegionId::new(0),
+            identifiers::RegionId::new(1),
+        );
+        let second = migration_transaction_id(
+            individual,
+            identifiers::RegionId::new(1),
+            identifiers::RegionId::new(2),
+        );
+        assert_ne!(
+            first, second,
+            "two distinct migration episodes for the same individual must not collide, or the \
+             second would be silently rejected by consensus::ManagementState::apply_request_migration"
+        );
+    }
+
+    #[test]
+    fn migration_transaction_id_is_deterministic() {
+        let individual = identifiers::IndividualId::new(7);
+        let source = identifiers::RegionId::new(2);
+        let destination = identifiers::RegionId::new(3);
+        assert_eq!(
+            migration_transaction_id(individual, source, destination),
+            migration_transaction_id(individual, source, destination),
+            "must be recomputable identically after a restart with no stored transaction-id table"
         );
     }
 
@@ -3598,6 +4284,7 @@ mod tests {
         regions.insert(region_id, runtime);
         RegionPopulation {
             regions,
+            home_region: region_id,
             individuals: vec![individual],
             last_completed_tick: None,
             pregnancies: HashMap::new(),
@@ -3616,6 +4303,470 @@ mod tests {
         }
     }
 
+    /// SPEC-colonization-and-migration.md Task M3.1's acceptance
+    /// criterion: a real individual standing at the true edge of its
+    /// region, walking toward a real neighbor it now has terrain for
+    /// (Task M1.1), actually crosses — `resolve_movement`'s own
+    /// existing migration logic, previously unreachable here because
+    /// `regions` never held anything but `home_region`. Also proves
+    /// the freeze half of Task M3.1: once crossed, a second
+    /// `advance_one_tick` must not move or re-process the individual
+    /// again (`drive_migrations`, not `advance_one_tick`, owns it now).
+    #[test]
+    fn an_individual_at_the_true_edge_crosses_into_a_real_neighbor_once_it_has_terrain() {
+        let world_seed = 99;
+        let home_region = identifiers::RegionId::new(0);
+        let neighbor_region = identifiers::RegionId::new(1); // region 0's east neighbor
+        let runtime = simulation_core::RegionRuntime::generate(world_seed, home_region);
+        let neighbor_runtime = simulation_core::RegionRuntime::generate(world_seed, neighbor_region);
+
+        // Find a y where both the source's east edge and the
+        // destination's matching west edge are passable, so the
+        // crossing actually succeeds rather than being legally
+        // rejected — mirrors `migration::boundary`'s own test helper
+        // for the identical reason.
+        let y = (0..geography::REGION_SIZE)
+            .find(|&y| {
+                runtime
+                    .map
+                    .tile_at(geography::REGION_SIZE - 1, y)
+                    .terrain
+                    .is_passable()
+                    && neighbor_runtime.map.tile_at(0, y).terrain.is_passable()
+            })
+            .expect("a generated region should have at least one passable crossing point");
+
+        let walker = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            home_region,
+            motor::LocalPosition {
+                x: geography::REGION_SIZE - 1,
+                y,
+            },
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::Move(motor::Direction::East))),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        let mut population = single_individual_population(home_region, runtime, walker);
+        super::insert_neighbor_terrain(&mut population.regions, world_seed, home_region);
+
+        population.advance_one_tick(1);
+        assert_eq!(
+            population.individuals[0].region, neighbor_region,
+            "a legal crossing must flip the individual's region, exactly as it already does for \
+             same-process multi-region callers"
+        );
+        assert_eq!(population.individuals[0].position.x, 0);
+        let frozen_position = population.individuals[0].position;
+
+        population.advance_one_tick(2);
+        assert_eq!(
+            population.individuals[0].region, neighbor_region,
+            "a frozen (already-crossed, not yet finalised) individual must not be advanced again \
+             by this node"
+        );
+        assert_eq!(
+            population.individuals[0].position, frozen_position,
+            "a frozen individual's AlwaysAct(Move(East)) brain must never get the chance to act \
+             again here — advance_one_tick must skip it entirely, not just block the move"
+        );
+    }
+
+    /// Builds a real migration payload exactly the way `drive_migrations`
+    /// does for a real outgoing individual — `individual_to_record` +
+    /// `postcard`, Task M4.1's chosen encoding, reused directly rather
+    /// than invented a second time for this test.
+    fn sample_migration_payload(
+        destination_region: identifiers::RegionId,
+        individual: &simulation_core::SimIndividual,
+    ) -> Vec<u8> {
+        postcard::to_allocvec(&individual_to_record(destination_region, individual))
+            .expect("IndividualRecord always serializes")
+    }
+
+    /// Uses a real `brain_tabular::TabularBrain`, not the fixed-action
+    /// `AlwaysAct` test double: `record_to_individual` (the real
+    /// decode side of the migration payload — see
+    /// `sample_migration_payload`) only supports
+    /// `BrainArchitecture::Tabular`, matching this binary's real
+    /// founder/newborn population exactly (`AlwaysAct::snapshot`
+    /// deliberately reports `BrainArchitecture::Random`, which is
+    /// correctly rejected — see `record_to_individual`'s own doc
+    /// comment on returning `None` rather than guessing).
+    fn sample_migrating_individual(
+        id: u64,
+        source_region: identifiers::RegionId,
+    ) -> simulation_core::SimIndividual {
+        simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(id),
+            source_region,
+            motor::LocalPosition { x: 3, y: 4 },
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(brain_tabular::TabularBrain::new(
+                id,
+                PopulationConfig::default().tabular_config(),
+            )),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        )
+    }
+
+    /// Task M4.1's acceptance criterion: a real `SimIndividual`'s full
+    /// state round-trips through the real migration payload encoding
+    /// unchanged.
+    #[test]
+    fn a_real_individuals_full_state_round_trips_through_the_migration_payload_encoding() {
+        let destination_region = identifiers::RegionId::new(1);
+        let individual = sample_migrating_individual(42, identifiers::RegionId::new(0));
+        let before = individual_to_record(destination_region, &individual);
+        let payload = sample_migration_payload(destination_region, &individual);
+
+        let decoded: persistence::IndividualRecord = postcard::from_bytes(&payload).unwrap();
+        // `IndividualRecord` has no `PartialEq` — compare via its own
+        // canonical serialized bytes instead, which is exact and
+        // doesn't need one.
+        assert_eq!(
+            postcard::to_allocvec(&before).unwrap(),
+            postcard::to_allocvec(&decoded).unwrap(),
+            "a real individual's full record must round-trip byte-for-byte through the real \
+             migration payload encoding"
+        );
+    }
+
+    /// Success Criterion 3 / Task M5.1, proven directly against real
+    /// `RegionPopulation` state: a destination already at or above
+    /// `carrying_capacity` still accepts a real migrant.
+    #[test]
+    fn accept_migrant_admits_a_migrant_even_when_already_at_carrying_capacity() {
+        let destination_region = identifiers::RegionId::new(1);
+        let resident = sample_migrating_individual(1, destination_region);
+        let runtime = simulation_core::RegionRuntime::generate(1, destination_region);
+        let mut population = single_individual_population(destination_region, runtime, resident);
+        population.carrying_capacity = 1; // already full with just the resident
+        assert_eq!(population.living_count(), 1);
+
+        let migrant = sample_migrating_individual(2, identifiers::RegionId::new(0));
+        let payload = sample_migration_payload(destination_region, &migrant);
+        let tabular_config = PopulationConfig::default().tabular_config();
+
+        let admitted = accept_migrant(
+            &mut population,
+            &payload,
+            identifiers::RegionId::new(0),
+            7,
+            tabular_config,
+        );
+
+        assert!(admitted, "a well-formed migration payload must decode and be admitted");
+        assert_eq!(
+            population.living_count(),
+            2,
+            "a migrant must be admitted even though the destination was already at \
+             carrying_capacity — Decision 1's documented asymmetry with births"
+        );
+    }
+
+    /// Success Criterion 5, proven directly: a real completed
+    /// migration produces a real `Event::IndividualMigrated` in the
+    /// destination's event log.
+    #[test]
+    fn accept_migrant_records_a_real_individual_migrated_event() {
+        let destination_region = identifiers::RegionId::new(1);
+        let resident = sample_migrating_individual(1, destination_region);
+        let runtime = simulation_core::RegionRuntime::generate(1, destination_region);
+        let mut population = single_individual_population(destination_region, runtime, resident);
+
+        let source_region = identifiers::RegionId::new(0);
+        let migrant = sample_migrating_individual(2, source_region);
+        let payload = sample_migration_payload(destination_region, &migrant);
+        let tabular_config = PopulationConfig::default().tabular_config();
+
+        accept_migrant(&mut population, &payload, source_region, 42, tabular_config);
+
+        let events = population.event_log.events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                chronicle::Event::IndividualMigrated {
+                    individual,
+                    source_region: recorded_source,
+                    tick: 42,
+                } if *individual == identifiers::IndividualId::new(2)
+                    && *recorded_source == source_region
+            )),
+            "a real completed migration must produce a real Event::IndividualMigrated, got {events:?}"
+        );
+    }
+
+    fn e2e_channel_config() -> ReliableChannelConfig {
+        ReliableChannelConfig {
+            max_fragment_size: 1024,
+            retry_interval_ticks: 2,
+            inbound_queue_capacity: 64,
+            dedup_cache_capacity: 512,
+            max_retries: 50,
+        }
+    }
+
+    fn e2e_raft_config() -> Arc<Config> {
+        Arc::new(
+            Config {
+                heartbeat_interval: 20,
+                election_timeout_min: 60,
+                election_timeout_max: 120,
+                ..Default::default()
+            }
+            .validate()
+            .expect("test config must be valid"),
+        )
+    }
+
+    /// One real region-node's worth of live state for the end-to-end
+    /// test below — real `Raft`, real loopback `UdpTransport`/
+    /// `ReliableChannel` for both the migration payload channel and
+    /// the migration-report side-channel, exactly the same
+    /// construction `main` itself does. Bound to port 0 (OS-assigned)
+    /// throughout, so this test is safe to run concurrently with every
+    /// other `cargo test` process.
+    struct E2eNode {
+        raft: Raft<consensus::TypeConfig>,
+        storage: GenesisStorage,
+        migration_channel: ReliableChannel<UdpTransport>,
+        migration_report_socket: UdpSocket,
+        _raft_shutdown: tokio::sync::oneshot::Sender<()>,
+    }
+
+    /// Two-phase construction (bind-then-connect), the same ordering
+    /// problem `main`'s own `--peer=`/`--migration-peer=` CLI parsing
+    /// sidesteps by taking the peer's address as a string up front:
+    /// here, both nodes' sockets must already be bound (so their real
+    /// ephemeral ports are known) before either side can register the
+    /// other as a peer.
+    async fn spawn_e2e_node(
+        node_id: u64,
+        peer_id: u64,
+        peer_raft_addr: SocketAddr,
+        peer_migration_addr: SocketAddr,
+        raft_udp: UdpTransport,
+        migration_udp: UdpTransport,
+    ) -> E2eNode {
+        let mut raft_udp = raft_udp;
+        raft_udp.register_peer(NodeId::new(peer_id), peer_raft_addr);
+        let channel = ReliableChannel::new(
+            NodeId::new(node_id),
+            raft_udp,
+            WorldId::new(1),
+            IncarnationId::new(1),
+            e2e_channel_config(),
+        );
+        let shared = NetworkShared::new(channel);
+        let factory = GenesisNetworkFactory::new(shared.clone());
+        let storage = GenesisStorage::new_in_memory();
+        let (log_store, state_machine) = Adaptor::new(storage.clone());
+        let raft = Raft::new(node_id, e2e_raft_config(), factory, log_store, state_machine)
+            .await
+            .expect("raft construction should not fail");
+        shared.attach_local_raft(raft.clone());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(super::run_pump(shared, shutdown_rx));
+
+        let mut migration_udp = migration_udp;
+        migration_udp.register_peer(NodeId::new(peer_id), peer_migration_addr);
+        let migration_channel = ReliableChannel::new(
+            NodeId::new(node_id),
+            migration_udp,
+            WorldId::new(1),
+            IncarnationId::new(1),
+            e2e_channel_config(),
+        );
+
+        let migration_report_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        migration_report_socket.set_nonblocking(true).unwrap();
+
+        E2eNode {
+            raft,
+            storage,
+            migration_channel,
+            migration_report_socket,
+            _raft_shutdown: shutdown_tx,
+        }
+    }
+
+    /// End-to-end proof of this spec's Success Criteria 1-3 and 5,
+    /// driven through the *actual production function*
+    /// (`drive_migrations`), not a hand-simplified stand-in: two real
+    /// region-node processes' worth of state (real `Raft` members of
+    /// one real 2-voter cluster, real loopback `UdpTransport`/
+    /// `ReliableChannel` for both the migration payload channel and
+    /// the migration-report side-channel) each running their own
+    /// `drive_migrations` loop concurrently — exactly like two real
+    /// `region-node` binaries would, minus the outer `main` loop's
+    /// unrelated tick-barrier/telemetry/signal-handling concerns. This
+    /// is what actually proves the leader-gated side-channel
+    /// (`MigrationReport`/`route_migration_evidence`/
+    /// `apply_migration_report`) — this task's one genuinely new,
+    /// previously-untested mechanism — not just the lower-level FSM
+    /// `crates/migration/tests/` already proves in isolation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drive_migrations_moves_a_real_individual_between_two_real_nodes_end_to_end() {
+        let a_raft_udp = UdpTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let a_raft_addr = a_raft_udp.local_addr();
+        let a_migration_udp = UdpTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let a_migration_addr = a_migration_udp.local_addr();
+        let b_raft_udp = UdpTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let b_raft_addr = b_raft_udp.local_addr();
+        let b_migration_udp = UdpTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let b_migration_addr = b_migration_udp.local_addr();
+
+        let mut node_a = spawn_e2e_node(1, 2, b_raft_addr, b_migration_addr, a_raft_udp, a_migration_udp)
+            .await;
+        let mut node_b = spawn_e2e_node(2, 1, a_raft_addr, a_migration_addr, b_raft_udp, b_migration_udp)
+            .await;
+        let mut report_peer_addrs_a = HashMap::new();
+        report_peer_addrs_a.insert(2u64, node_b.migration_report_socket.local_addr().unwrap());
+        let mut report_peer_addrs_b = HashMap::new();
+        report_peer_addrs_b.insert(1u64, node_a.migration_report_socket.local_addr().unwrap());
+
+        let mut members = std::collections::BTreeMap::new();
+        members.insert(1u64, BasicNode::default());
+        members.insert(2u64, BasicNode::default());
+        node_a
+            .raft
+            .initialize(members)
+            .await
+            .expect("initialize should succeed");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if node_a.raft.metrics().borrow().current_leader.is_some() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a 2-voter cluster must elect a leader");
+
+        // Region 0 (node 1) is the source, with one real individual
+        // already placed at the true east edge with a fixed
+        // Move(East) brain — the same controlled-brain technique
+        // `an_individual_at_the_true_edge_crosses_into_a_real_neighbor_once_it_has_terrain`
+        // already uses. Region 1 (node 2) is the destination, deliberately
+        // bootstrapped with zero founders and the default (zero)
+        // `carrying_capacity` — already *at* capacity before the
+        // migrant ever arrives, directly covering Success Criterion 3
+        // in the same pass.
+        let zero_founders = PopulationConfig {
+            founders_per_region: 0,
+            max_q_table_entries: PopulationConfig::default().max_q_table_entries,
+        };
+        let mut population_a =
+            RegionPopulation::bootstrap_with_config(99, 1, zero_founders);
+        let mut population_b =
+            RegionPopulation::bootstrap_with_config(99, 2, zero_founders);
+        assert_eq!(population_b.carrying_capacity, 0, "destination starts already at capacity");
+
+        let tabular_config = zero_founders.tabular_config();
+
+        // Task M3.1 (the local crossing itself, via `resolve_movement`'s
+        // existing migration flip once terrain exists) is already
+        // proven directly against `advance_one_tick` by
+        // `an_individual_at_the_true_edge_crosses_into_a_real_neighbor_once_it_has_terrain`
+        // above — this test's job is the *distributed* half: proving
+        // `drive_migrations` actually moves a real individual the rest
+        // of the way once it's already crossed. So the walker starts
+        // already in exactly the state Task M3.1 leaves one in: region
+        // 2 (destination), `.region != home_region` — a real
+        // `brain_tabular::TabularBrain` (not `AlwaysAct`, whose
+        // `snapshot()` deliberately reports `BrainArchitecture::Random`
+        // — see `record_to_individual`'s own doc comment on why that's
+        // correctly rejected at decode time, not a bug this test should
+        // route around).
+        let walker = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1_000_042),
+            identifiers::RegionId::new(2),
+            motor::LocalPosition { x: 0, y: 5 },
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(brain_tabular::TabularBrain::new(1_000_042, tabular_config.clone())),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        population_a.individuals.push(walker);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            node_a.migration_channel.poll_transport();
+            node_a.migration_channel.advance(1);
+            node_b.migration_channel.poll_transport();
+            node_b.migration_channel.advance(1);
+
+            let state_a = node_a.storage.management_state();
+            drive_migrations(
+                &mut population_a,
+                &node_a.raft,
+                &mut node_a.migration_channel,
+                &state_a,
+                1,
+                &node_a.migration_report_socket,
+                &report_peer_addrs_a,
+                tabular_config.clone(),
+            )
+            .await;
+
+            let state_b = node_b.storage.management_state();
+            drive_migrations(
+                &mut population_b,
+                &node_b.raft,
+                &mut node_b.migration_channel,
+                &state_b,
+                2,
+                &node_b.migration_report_socket,
+                &report_peer_addrs_b,
+                tabular_config.clone(),
+            )
+            .await;
+
+            if population_a.individuals.is_empty() && population_b.individuals.len() == 1 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "migration did not complete in time: source has {} individuals, \
+                     destination has {}",
+                    population_a.individuals.len(),
+                    population_b.individuals.len()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(
+            population_b.individuals[0].id,
+            identifiers::IndividualId::new(1_000_042),
+            "the exact same individual must arrive, not a different/fabricated one"
+        );
+        assert!(
+            population_b
+                .event_log
+                .events()
+                .iter()
+                .any(|e| matches!(e, chronicle::Event::IndividualMigrated { .. })),
+            "Success Criterion 5: a real completed migration must produce a real chronicle event"
+        );
+    }
+
     /// Like [`single_individual_population`], but for the `Strike`/
     /// `PhysicalInteraction` tests below, which need *two* controlled
     /// individuals in the same region at once (both actions require
@@ -3630,6 +4781,7 @@ mod tests {
         regions.insert(region_id, runtime);
         RegionPopulation {
             regions,
+            home_region: region_id,
             individuals,
             last_completed_tick: None,
             pregnancies: HashMap::new(),
