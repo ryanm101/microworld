@@ -3699,6 +3699,91 @@ mod tests {
         );
     }
 
+    /// SPEC-energy-and-nutrition.md Success Criterion 5, end to end
+    /// through a real tick: a real individual with real foraged surplus
+    /// (`carried_resources`, the same field Task E4.1's real `Ingest`
+    /// overflow deposits into) can, through a real `PhysicalInteraction`
+    /// against a real starving neighbor (`energy_capacity` driven down
+    /// near zero beforehand, simulating sustained prior hunger), measurably
+    /// restore that neighbor's `energy_capacity` — the real mechanical
+    /// proof that "would sharing have saved them" is no longer merely
+    /// hypothetical. Unlike the pre-existing `mutual_physical_
+    /// interaction_through_a_real_tick...` test above (where the
+    /// receiver starts at a full, unneedy `energy_capacity`, so nothing
+    /// is actually absorbed — see `apply_tick_social_interactions`'s own
+    /// E4.2 comment for why that's the correct, conservation-respecting
+    /// behavior, not a bug), this test's receiver has a real deficit to
+    /// absorb into.
+    #[test]
+    fn a_real_starving_neighbor_is_measurably_saved_by_a_real_physical_interaction_through_a_real_tick(
+    ) {
+        let region_id = identifiers::RegionId::new(1);
+        let runtime = simulation_core::RegionRuntime::generate(1, region_id);
+        let position_a = motor::LocalPosition { x: 5, y: 5 };
+        let position_b = motor::LocalPosition { x: 6, y: 5 };
+
+        let mut giver = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(1),
+            region_id,
+            position_a,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Female),
+            Box::new(AlwaysAct(motor::ActionKind::PhysicalInteraction)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        // Real foraged surplus — the same quantity a real Ingest beyond
+        // immediate need (Task E4.1) would have deposited.
+        giver
+            .biology
+            .adjust_carried_resources(10.0)
+            .expect("adjusting a living founder's carried resources always succeeds");
+
+        let mut starving_neighbor = simulation_core::SimIndividual::new(
+            identifiers::IndividualId::new(2),
+            region_id,
+            position_b,
+            biology::Traits::new(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 100_000.0, 0.5),
+            biology::BiologicalState::founder(biology::Sex::Male),
+            Box::new(AlwaysAct(motor::ActionKind::PhysicalInteraction)),
+            None,
+            memory::SpatialMemory::new(memory::SpatialMemoryConfig::default()),
+            None,
+            social::InteractionHistory::new(social::InteractionHistoryConfig::default()),
+            memory::AssociativeMemory::new(memory::AssociativeMemoryConfig::default()),
+        );
+        // A real, sustained-prior-hunger deficit: capacity driven down
+        // close to zero, same as real sustained starvation would leave
+        // it at the moment just before the fatal tick.
+        starving_neighbor
+            .biology
+            .adjust_energy_capacity(-0.95)
+            .expect("adjusting a living founder's energy_capacity always succeeds");
+        let capacity_before = starving_neighbor.biology.energy_capacity();
+        assert!(capacity_before < 0.1, "fixture must start genuinely near starvation");
+
+        let mut population =
+            multi_individual_population(region_id, runtime, vec![giver, starving_neighbor]);
+
+        population.advance_one_tick(1);
+
+        let capacity_after = population.individuals[1].biology.energy_capacity();
+        assert!(
+            capacity_after > capacity_before,
+            "a real PhysicalInteraction with a real surplus-carrying neighbor must measurably \
+             restore the starving individual's energy_capacity: before {capacity_before}, \
+             after {capacity_after}"
+        );
+        assert!(
+            population.individuals[1].biology.is_alive(),
+            "the whole point: real sharing must be able to prevent a starvation death that \
+             would otherwise have been reached"
+        );
+    }
+
     /// Same real-patch scan `simulation_core`'s own `apply_tick_
     /// imitation` tests use internally (not reachable from this crate,
     /// since it's private to that crate's test module) — reimplemented

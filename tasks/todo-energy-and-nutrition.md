@@ -127,9 +127,9 @@ never populated in live play — see spec's "Origin" section). Define
 threshold means the rest is surplus) — placeholder, not calibrated,
 same discipline as everywhere else.
 **Acceptance criteria:**
-- [ ] A real `Ingest` beyond immediate need measurably increases
+- [x] A real `Ingest` beyond immediate need measurably increases
       `carried_resources`
-- [ ] An `Ingest` that doesn't exceed immediate need deposits nothing
+- [x] An `Ingest` that doesn't exceed immediate need deposits nothing
 **Verification:** `cargo test -p simulation-core`
 **Dependencies:** E1.3
 **Estimated scope:** M
@@ -140,10 +140,10 @@ same discipline as everywhere else.
 (exact trigger — automatic on receipt, or requires a receiver action —
 resolved in Plan phase, document the choice).
 **Acceptance criteria:**
-- [ ] A real `social::transfer_resources` call followed by the
+- [x] A real `social::transfer_resources` call followed by the
       receiver's real conversion measurably restores their
       `energy_capacity`
-- [ ] End-to-end: a real starving individual saved by a real nearby
+- [x] End-to-end: a real starving individual saved by a real nearby
       individual's real surplus, through a real tick — not asserted by
       inspection
 **Verification:** `cargo test -p social -p simulation-core -p region-node`
@@ -151,7 +151,7 @@ resolved in Plan phase, document the choice).
 **Estimated scope:** M
 
 ### Checkpoint E4
-- [ ] Success Criterion 5 demonstrated end-to-end
+- [x] Success Criterion 5 demonstrated end-to-end
 - [ ] Review with human before proceeding to E5
 
 ---

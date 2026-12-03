@@ -1544,7 +1544,42 @@ pub fn apply_tick_biology(
                 // sharpness/cooking-penalty combination) edge case
                 // where effort cost and a burn penalty combine to drive
                 // this negative.
-                let _ = biology.adjust_energy_capacity(energy_delta.max(0.0));
+                let capacity_gain = energy_delta.max(0.0);
+                let capacity_before = biology.energy_capacity();
+                let _ = biology.adjust_energy_capacity(capacity_gain);
+                // SPEC-energy-and-nutrition.md Task E4.1: "immediate
+                // need," defined concretely, is restoring this
+                // individual's own `energy_capacity` back up to its
+                // `1.0` ceiling. Whatever this Ingest's gross capacity
+                // restoration would have overflowed past that ceiling —
+                // real nutritional value this individual's own body
+                // genuinely could not use, since `adjust_energy_capacity`
+                // clamps it away — is the one concrete, documented
+                // definition of surplus this task uses: `max(0,
+                // (capacity_before + capacity_gain) - 1.0)`. This is
+                // deliberately *not* "anything beyond relieving current
+                // hunger": that alternative (surplus = consumed minus
+                // hunger-before-this-tick) would make a founder's very
+                // first bite — eaten while hunger is still near `0.0`,
+                // long before it has rebuilt any real deficit — count as
+                // ~100% surplus, instantly handing away food a brand new
+                // individual hasn't even had a chance to need yet. Under
+                // this rule, a founder at full capacity (the common early
+                // case) still deposits something (their meal was
+                // genuinely wasted on their own ceiling), but the
+                // *magnitude* is bounded by one Ingest's small capacity-
+                // restoration value (a few hundredths, per
+                // `BASE_HUNTED_INGEST_EFFORT_COST`'s own doc comment on
+                // typical per-Ingest energy payoffs) rather than the
+                // gross consumed-food quantity — never the dramatic
+                // "hoard the whole first bite" outcome the task's
+                // acceptance criteria warn against. An individual whose
+                // capacity was already below `1.0` before this Ingest,
+                // and whose restoration doesn't push them past it,
+                // deposits exactly `0.0` — a real, reachable, documented
+                // zero case.
+                let surplus = (capacity_before + capacity_gain - 1.0).max(0.0);
+                let _ = biology.adjust_carried_resources(surplus);
             }
         }
     }
@@ -1934,6 +1969,48 @@ pub fn apply_tick_social_interactions(individuals: &mut [SimIndividual], tick: u
                         InteractionKind::ResourceTransfer { amount: actual },
                         tick,
                     );
+                    // SPEC-energy-and-nutrition.md Task E4.2: the real
+                    // consequence that makes sharing actually prevent
+                    // starvation. `giver`'s surplus was deposited in
+                    // exactly the same units `energy_capacity`-overflow
+                    // uses (see `apply_tick_biology`'s Task E4.1 comment
+                    // — this is the same quantity, just carried instead
+                    // of wasted), so converting it 1:1 on receipt needs
+                    // no new unit/rate of its own.
+                    //
+                    // **Trigger: automatic on receipt, not a separate
+                    // receiver action.** This codebase has no
+                    // `ActionKind` for "consume my stockpile," and
+                    // E5.1's own architectural guardrail is explicit
+                    // that this task must not add one — every other
+                    // biological consequence in this crate (Ingest's
+                    // hunger/energy/capacity effects, a Strike's
+                    // injury) is likewise an automatic, un-gated
+                    // consequence of the action that caused it, not a
+                    // second action the receiver must separately
+                    // choose to "activate." A real `PhysicalInteraction`
+                    // is already the deliberate, mutually-chosen act;
+                    // requiring a second one to actually benefit from
+                    // what was just received would make receiving food
+                    // from a neighbor strictly worse than eating it
+                    // yourself, undermining the entire point of this
+                    // spec's cooperative-sharing half.
+                    //
+                    // Only the portion the receiver's own ceiling can
+                    // actually absorb is converted/consumed —
+                    // `adjust_energy_capacity` would silently clamp any
+                    // excess away regardless, but computing the real
+                    // absorbed amount here means an already-well-fed
+                    // receiver's unneeded remainder stays as their own
+                    // real `carried_resources` (available to give away
+                    // again) rather than being wastefully destroyed.
+                    // This mirrors Task E4.1's own overflow handling on
+                    // the giving side exactly: nothing is ever
+                    // conjured or discarded, only moved.
+                    let capacity_before = receiver.biology.energy_capacity();
+                    let absorbed = actual.min((1.0 - capacity_before).max(0.0));
+                    let _ = receiver.biology.adjust_energy_capacity(absorbed);
+                    let _ = receiver.biology.adjust_carried_resources(-absorbed);
                 }
             }
         }
@@ -3008,6 +3085,90 @@ mod tests {
         );
 
         assert_eq!(bio.energy_capacity(), 1.0);
+    }
+
+    /// SPEC-energy-and-nutrition.md Task E4.1: an Ingest beyond
+    /// "immediate need" (defined as: this individual's own
+    /// `energy_capacity` was already at its `1.0` ceiling, so the
+    /// restoration this Ingest would have produced has nowhere of its
+    /// own to go) measurably deposits that overflow into
+    /// `carried_resources`.
+    #[test]
+    fn ingest_at_full_capacity_deposits_real_surplus_into_carried_resources() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(50, region_id);
+        let (mut food, patch_position) = grid_with_a_guaranteed_patch(&region_map, 50);
+
+        let mut bio = BiologicalState::founder(Sex::Female);
+        assert_eq!(bio.energy_capacity(), 1.0);
+        assert_eq!(bio.carried_resources(), 0.0);
+
+        apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            patch_position,
+            &mut food,
+            &MetabolicConfig::default(),
+            Some(qualifying_held_object()),
+            0.5,
+            0.0,
+            None,
+            0,
+            0,
+        );
+
+        assert!(
+            bio.carried_resources() > 0.0,
+            "an Ingest at full capacity must deposit a real surplus, got {}",
+            bio.carried_resources()
+        );
+        assert_eq!(
+            bio.energy_capacity(),
+            1.0,
+            "the individual's own capacity must still be capped at 1.0, not exceeded"
+        );
+    }
+
+    /// Task E4.1's other acceptance criterion: an Ingest that doesn't
+    /// exceed immediate need (capacity was already below `1.0` and the
+    /// restoration doesn't push it past the ceiling) deposits nothing —
+    /// a real, reachable zero case, not merely "less."
+    #[test]
+    fn ingest_below_full_capacity_deposits_no_surplus() {
+        let region_id = RegionId::new(0);
+        let region_map = generate_region(50, region_id);
+        let (mut food, patch_position) = grid_with_a_guaranteed_patch(&region_map, 50);
+
+        let mut bio = BiologicalState::founder(Sex::Female);
+        bio.adjust_energy_capacity(-0.5).unwrap(); // real deficit to absorb the restoration
+
+        apply_tick_biology(
+            &mut bio,
+            100_000.0,
+            ActionIntent {
+                kind: ActionKind::Ingest,
+            },
+            patch_position,
+            &mut food,
+            &MetabolicConfig::default(),
+            Some(qualifying_held_object()),
+            0.5,
+            0.0,
+            None,
+            0,
+            0,
+        );
+
+        assert_eq!(
+            bio.carried_resources(),
+            0.0,
+            "an Ingest that stays within this individual's own capacity deficit must deposit \
+             nothing"
+        );
+        assert!(bio.energy_capacity() > 0.5, "capacity itself must still have risen");
     }
 
     #[test]
