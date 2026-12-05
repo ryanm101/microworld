@@ -171,19 +171,51 @@ pub fn recombine(a: &Genome, b: &Genome, seed: u64) -> Genome {
     Genome::from_genes(child)
 }
 
+/// Index of the one gene (`lifespan_ticks`) stored as a raw absolute
+/// tick count rather than normalized to `0.0..=1.0` like every other
+/// gene — see [`mutate`]'s own doc comment for why this needs special
+/// handling.
+const LIFESPAN_GENE_INDEX: usize = 9;
+
 /// Random mutation, applied independently per gene. Deterministic given
 /// `seed`. A gene that mutates is perturbed by a uniform amount in
 /// `±config.max_perturbation`; genes are otherwise left exactly as-is
 /// (not merely "close to" unchanged).
-pub fn mutate(genome: &Genome, config: &MutationConfig, seed: u64) -> Genome {
+///
+/// `lifespan_ticks` is the one exception: every other gene lives in
+/// `0.0..=1.0`, so a flat `±config.max_perturbation` (itself a
+/// `0.0..=1.0`-scale value) is a meaningful perturbation for all of
+/// them — but `lifespan_ticks` is a raw absolute tick count, currently
+/// in the low millions under a human-scale `LifespanRange`. A found-
+/// in-production bug: applying the same flat `±0.1`-ish perturbation to
+/// a multi-million-tick value is smaller than an `f32`'s own precision
+/// at that magnitude (the gap between representable `f32` values near
+/// 3.1 million is 0.25, *larger* than a typical `max_perturbation` like
+/// `0.1`-`0.2`) — the perturbation would round to either exactly zero
+/// or overshoot its own stated bound, and either way carries no real
+/// signal. This gene's perturbation is instead scaled by
+/// `lifespan_range`'s own span, so `max_perturbation` means the same
+/// *relative* thing for every gene regardless of its absolute scale.
+pub fn mutate(
+    genome: &Genome,
+    config: &MutationConfig,
+    lifespan_range: &LifespanRange,
+    seed: u64,
+) -> Genome {
     let mut state = seed;
     let genes = genome.genes();
+    let lifespan_span = lifespan_range.max_ticks - lifespan_range.min_ticks;
     let mut mutated = [0.0f32; GENE_COUNT];
     for i in 0..GENE_COUNT {
         let decision_draw = splitmix64(&mut state);
         let perturbation_draw = splitmix64(&mut state);
+        let scale = if i == LIFESPAN_GENE_INDEX {
+            config.max_perturbation * lifespan_span
+        } else {
+            config.max_perturbation
+        };
         mutated[i] = if unit_f32(decision_draw) < config.mutation_rate {
-            genes[i] + signed_unit_f32(perturbation_draw) * config.max_perturbation
+            genes[i] + signed_unit_f32(perturbation_draw) * scale
         } else {
             genes[i]
         };
@@ -270,8 +302,8 @@ mod tests {
     fn mutation_is_deterministic_given_the_same_seed() {
         let genome = Genome::from_traits(&sample_traits(0.5));
         let config = MutationConfig::default();
-        let m1 = mutate(&genome, &config, 42);
-        let m2 = mutate(&genome, &config, 42);
+        let m1 = mutate(&genome, &config, &LifespanRange::default(), 42);
+        let m2 = mutate(&genome, &config, &LifespanRange::default(), 42);
         assert_eq!(m1, m2);
     }
 
@@ -283,11 +315,52 @@ mod tests {
             max_perturbation: 10.0, // deliberately huge — rate=0 must still block it
         };
         for seed in 0..50 {
-            let mutated = mutate(&genome, &config, seed);
+            let mutated = mutate(&genome, &config, &LifespanRange::default(), seed);
             assert_eq!(
                 mutated, genome,
                 "a zero mutation rate must leave every gene untouched, \
                  regardless of how large max_perturbation is"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lifespan_genes_perturbation_scale_is_a_real_live_knob() {
+        // A wide range must let the lifespan gene actually drift by a
+        // large absolute amount (proving it's scaled, not silently
+        // clamped to the same flat bound every other gene uses); a
+        // zero-width range must pin it exactly, the same "real, live
+        // knob" proof this crate's other range-sensitive tests already
+        // use.
+        let genome = Genome::from_traits(&sample_traits(0.5));
+        let config = MutationConfig {
+            mutation_rate: 1.0,
+            max_perturbation: 0.2,
+        };
+        let wide = LifespanRange {
+            min_ticks: 0.0,
+            max_ticks: 10_000_000.0,
+        };
+        let any_large_drift = (0..50u64).any(|seed| {
+            let mutated = mutate(&genome, &config, &wide, seed);
+            (mutated.lifespan_ticks - genome.lifespan_ticks).abs() > 1.0
+        });
+        assert!(
+            any_large_drift,
+            "a wide lifespan range must let the lifespan gene drift by more than a flat \
+             0.2 at least once across 50 seeds"
+        );
+
+        let zero_width = LifespanRange {
+            min_ticks: 4_000_000.0,
+            max_ticks: 4_000_000.0,
+        };
+        for seed in 0..20 {
+            let mutated = mutate(&genome, &config, &zero_width, seed);
+            assert_eq!(
+                mutated.lifespan_ticks, genome.lifespan_ticks,
+                "a zero-width lifespan range must pin the lifespan gene exactly, even when \
+                 mutation_rate is 1.0"
             );
         }
     }
@@ -299,12 +372,27 @@ mod tests {
             mutation_rate: 1.0, // force every gene to mutate, worst case
             max_perturbation: 0.2,
         };
+        let lifespan_range = LifespanRange::default();
+        // The lifespan gene's own bound is scaled by the range's span
+        // (see `mutate`'s own doc comment for why) — every other gene
+        // stays on the flat, `0.0..=1.0`-scale bound.
+        let lifespan_bound = 0.2 * (lifespan_range.max_ticks - lifespan_range.min_ticks);
         for seed in 0..200 {
-            let mutated = mutate(&genome, &config, seed);
-            for (original, changed) in genome.genes().iter().zip(mutated.genes().iter()) {
+            let mutated = mutate(&genome, &config, &lifespan_range, seed);
+            for (idx, (original, changed)) in genome
+                .genes()
+                .iter()
+                .zip(mutated.genes().iter())
+                .enumerate()
+            {
+                let bound = if idx == LIFESPAN_GENE_INDEX {
+                    lifespan_bound
+                } else {
+                    0.2
+                };
                 assert!(
-                    (changed - original).abs() <= 0.2 + f32::EPSILON,
-                    "gene drifted by {} which exceeds max_perturbation",
+                    (changed - original).abs() <= bound + f32::EPSILON,
+                    "gene {idx} drifted by {} which exceeds its max_perturbation bound {bound}",
                     (changed - original).abs()
                 );
             }
@@ -323,7 +411,7 @@ mod tests {
             max_perturbation: 50.0,
         };
         for seed in 0..100 {
-            let mutated = mutate(&genome, &config, seed);
+            let mutated = mutate(&genome, &config, &LifespanRange::default(), seed);
             let traits = mutated.to_traits(&LifespanRange::default());
             assert!((0.0..=1.0).contains(&traits.strength));
             assert!((0.0..=1.0).contains(&traits.endurance));
@@ -347,7 +435,12 @@ mod tests {
         let a = Genome::from_traits(&sample_traits(0.2));
         let b = Genome::from_traits(&sample_traits(0.8));
         let child = recombine(&a, &b, 9);
-        let mutated = mutate(&child, &MutationConfig::default(), 99);
+        let mutated = mutate(
+            &child,
+            &MutationConfig::default(),
+            &LifespanRange::default(),
+            99,
+        );
         let bytes = postcard::to_allocvec(&mutated).unwrap();
         let decoded: Genome = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(mutated, decoded);
