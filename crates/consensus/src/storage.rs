@@ -20,6 +20,21 @@ type NodeId = u64;
 struct Inner {
     vote: Option<Vote<NodeId>>,
     log: BTreeMap<u64, Entry<TypeConfig>>,
+    /// Must be restored from the durable file on `open_durable` (via
+    /// `DurableRecord::Applied`'s own field of the same name), never
+    /// just reset to `None` — a real bug this comment replaces:
+    /// `compact_durable_file` genuinely removes every log entry at or
+    /// below the purge point from both `log` and the on-disk file, but
+    /// until this was persisted and restored, a restart threw this
+    /// field away and reopened with `None` regardless, so
+    /// `get_log_state()` reported "nothing has ever been purged" to
+    /// openraft while the log's own earliest entry was *not* index 0 —
+    /// openraft's own defensive storage check (correctly) treats that
+    /// combination as corruption (`LogIndexNotFound { want: 0, got:
+    /// None }`) and refuses to construct a `Raft` at all. Confirmed as
+    /// the real cause of a live cluster crash-looping on every single
+    /// restart once compaction had run at least once, not a disk-level
+    /// corruption or an interrupted-write issue.
     last_purged_log_id: Option<LogId<NodeId>>,
     last_applied_log: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, openraft::BasicNode>,
@@ -116,6 +131,10 @@ enum DurableRecord {
         last_applied_log: Option<LogId<NodeId>>,
         last_membership: StoredMembership<NodeId, openraft::BasicNode>,
         state_machine: Box<ManagementState>,
+        /// `Inner::last_purged_log_id` at the time this record was
+        /// written — see that field's own doc comment for why this
+        /// must be restored on replay, not just reset to `None`.
+        last_purged_log_id: Option<LogId<NodeId>>,
     },
 }
 
@@ -170,6 +189,7 @@ impl GenesisStorage {
         let mut last_applied_log = None;
         let mut last_membership = StoredMembership::default();
         let mut state_machine = ManagementState::default();
+        let mut last_purged_log_id = None;
 
         if path.exists() {
             let bytes = fs::read(&path)?;
@@ -224,10 +244,12 @@ impl GenesisStorage {
                         last_applied_log: applied_log,
                         last_membership: membership,
                         state_machine: sm,
+                        last_purged_log_id: purged,
                     } => {
                         last_applied_log = applied_log;
                         last_membership = membership;
                         state_machine = *sm;
+                        last_purged_log_id = purged;
                     }
                 }
             }
@@ -244,7 +266,7 @@ impl GenesisStorage {
             inner: Arc::new(Mutex::new(Inner {
                 vote,
                 log,
-                last_purged_log_id: None,
+                last_purged_log_id,
                 last_applied_log,
                 last_membership,
                 state_machine,
@@ -325,6 +347,7 @@ impl GenesisStorage {
             last_applied_log: inner.last_applied_log,
             last_membership: inner.last_membership.clone(),
             state_machine: Box::new(inner.state_machine.clone()),
+            last_purged_log_id: inner.last_purged_log_id,
         })?);
         for entry in inner.log.values() {
             buffer.extend(Self::encode_durable_record(&DurableRecord::Entry(entry.clone()))?);
@@ -547,6 +570,7 @@ impl RaftStorage<TypeConfig> for GenesisStorage {
                 last_applied_log: inner.last_applied_log,
                 last_membership: inner.last_membership.clone(),
                 state_machine: Box::new(inner.state_machine.clone()),
+                last_purged_log_id: inner.last_purged_log_id,
             };
             Self::append_durable_record(&mut inner, &record).map_err(storage_io_error)?;
         }
@@ -705,6 +729,60 @@ mod tests {
         assert_eq!(restarted.read_vote().await.unwrap(), Some(vote(2, 1)));
         assert!(restarted.try_get_log_entries(1..=3).await.unwrap().is_empty());
         assert_eq!(restarted.try_get_log_entries(4..=5).await.unwrap().len(), 2);
+    }
+
+    /// Regression guard for a real production incident: a node that
+    /// restarts after at least one purge/compaction cycle must report a
+    /// `get_log_state()` that openraft's own defensive storage check
+    /// accepts — specifically, `last_purged_log_id` must survive the
+    /// restart, not silently reset to `None` while the log's earliest
+    /// surviving entry is still above index 0. Before this was fixed,
+    /// every restart after any purge hit `Raft::new()`'s defensive
+    /// `LogIndexNotFound { want: 0, got: None }` panic unconditionally —
+    /// confirmed live on a 10-node deployment, where it took down the
+    /// entire cluster (one node's crash cascaded into every other
+    /// node's peer-resolution failing in turn).
+    #[tokio::test]
+    async fn last_purged_log_id_survives_a_restart_so_get_log_state_stays_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consensus.durable");
+        {
+            let mut store = GenesisStorage::open_durable(&path).unwrap();
+            for index in 1..=5u64 {
+                let entry = Entry {
+                    log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
+                    payload: EntryPayload::Normal(ManagementCommand::SetWorldIdentity {
+                        world_id: index,
+                    }),
+                };
+                store.append_to_log(vec![entry]).await.unwrap();
+            }
+            store
+                .purge_logs_upto(LogId::new(CommittedLeaderId::new(1, 1), 3))
+                .await
+                .unwrap();
+        } // dropped — simulates the process exiting right after compaction.
+
+        let mut restarted = GenesisStorage::open_durable(&path).unwrap();
+        let state = restarted.get_log_state().await.unwrap();
+        assert_eq!(
+            state.last_purged_log_id,
+            Some(LogId::new(CommittedLeaderId::new(1, 1), 3)),
+            "last_purged_log_id must be restored from the durable file, not reset to None"
+        );
+        // The real defensive invariant openraft checks: if the log's
+        // earliest surviving entry isn't index 0, last_purged_log_id
+        // must explain why — never both "nothing purged" and "index 0
+        // missing" at once.
+        assert!(
+            restarted.try_get_log_entries(0..=0).await.unwrap().is_empty(),
+            "index 0 was purged, so it must not appear as a live entry"
+        );
+        assert!(
+            state.last_purged_log_id.is_some(),
+            "a missing index 0 with no purge record is exactly the inconsistency that made \
+             Raft::new() panic in production"
+        );
     }
 
     /// Regression guard for the actual production bug (37MB on one node
