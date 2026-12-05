@@ -609,9 +609,16 @@ pub struct TerrainGrid {
     pub tiles: Vec<TerrainTile>,
 }
 
-fn terrain_grid_for(region_id: u64, seed: u64) -> TerrainGrid {
+fn terrain_grid_for(region_id: u64, seed: u64, topology: &str) -> TerrainGrid {
     let region = identifiers::RegionId::new(region_id);
-    let map = geography::generate_region(seed, region);
+    let origin = resolved_region_origin(topology, region);
+    let map = geography::generate_region_at(
+        seed,
+        region,
+        origin,
+        &geography::NoiseConfig::default(),
+        &geography::TerrainThresholds::default(),
+    );
     let mut tiles = Vec::with_capacity((geography::REGION_SIZE * geography::REGION_SIZE) as usize);
     for local_y in 0..geography::REGION_SIZE {
         for local_x in 0..geography::REGION_SIZE {
@@ -635,11 +642,12 @@ fn terrain_grid_for(region_id: u64, seed: u64) -> TerrainGrid {
 async fn get_terrain(
     Path((world_id_raw, region_id_raw)): Path<(String, String)>,
     axum::extract::Query(params): axum::extract::Query<TerrainParams>,
+    State(state): State<ReplayState>,
 ) -> Result<Json<TerrainGrid>, ApiError> {
     let _world_id = parse_u64(&world_id_raw, "world_id")?;
     let region_id = parse_u64(&region_id_raw, "region_id")?;
     let seed = params.seed.unwrap_or(DEFAULT_TERRAIN_SEED);
-    Ok(Json(terrain_grid_for(region_id, seed)))
+    Ok(Json(terrain_grid_for(region_id, seed, &state.topology)))
 }
 
 #[cfg(test)]
@@ -648,8 +656,8 @@ mod tests {
 
     #[test]
     fn terrain_grid_is_deterministic_given_the_same_seed_and_region() {
-        let a = terrain_grid_for(2, 42);
-        let b = terrain_grid_for(2, 42);
+        let a = terrain_grid_for(2, 42, "flat6");
+        let b = terrain_grid_for(2, 42, "flat6");
         assert_eq!(a.tiles.len(), b.tiles.len());
         for (ta, tb) in a.tiles.iter().zip(b.tiles.iter()) {
             assert_eq!(ta.x, tb.x);
@@ -661,7 +669,7 @@ mod tests {
 
     #[test]
     fn terrain_grid_has_the_full_region_size_and_real_variation() {
-        let grid = terrain_grid_for(0, 7);
+        let grid = terrain_grid_for(0, 7, "flat6");
         assert_eq!(
             grid.tiles.len(),
             (geography::REGION_SIZE * geography::REGION_SIZE) as usize
@@ -686,11 +694,45 @@ mod tests {
 
     #[test]
     fn terrain_grid_differs_for_different_seeds() {
-        let a = terrain_grid_for(0, 1);
-        let b = terrain_grid_for(0, 2);
+        let a = terrain_grid_for(0, 1, "flat6");
+        let b = terrain_grid_for(0, 2, "flat6");
         assert_ne!(
             a.tiles.iter().map(|t| t.elevation).collect::<Vec<_>>(),
             b.tiles.iter().map(|t| t.elevation).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn terrain_tiles_are_placed_at_the_requested_topologys_origin_not_the_flat_grid() {
+        // Region 6 ("G") sits at flat6 origin (0, 64) but diagram origin
+        // (0, 192) (crates/geography's diagram_region_origin) — these
+        // must actually differ for this test to prove anything.
+        let flat = terrain_grid_for(6, 1, "flat6");
+        let diagram = terrain_grid_for(6, 1, "diagram");
+        let flat_origin = flat
+            .tiles
+            .iter()
+            .map(|t| (t.x, t.y))
+            .min()
+            .expect("non-empty grid");
+        let diagram_origin = diagram
+            .tiles
+            .iter()
+            .map(|t| (t.x, t.y))
+            .min()
+            .expect("non-empty grid");
+        assert_ne!(
+            flat_origin, diagram_origin,
+            "flat6 and diagram must place region 6's tiles at different origins"
+        );
+        assert_eq!(
+            diagram_origin,
+            (
+                geography::diagram_region_origin(identifiers::RegionId::new(6)).x,
+                geography::diagram_region_origin(identifiers::RegionId::new(6)).y
+            ),
+            "diagram-topology terrain tiles must be placed at diagram_region_origin, \
+             matching the same origin get_world_map uses for this region's box/individuals"
         );
     }
 

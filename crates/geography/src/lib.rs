@@ -92,35 +92,51 @@ const DIAGRAM_WATER_GAP: i64 = REGION_SIZE as i64 / 2;
 /// *position* (where things sit relative to each other on a 2D map),
 /// and deriving one from the other is a real graph-layout problem this
 /// function deliberately doesn't attempt to solve generally. These
-/// coordinates are a direct, readable encoding of the diagram's own
-/// rough layout: the founding continent (A-B-C) top-left, the second
-/// island (D-E) top-right with a real gap after C, the remote island
-/// (F) below and between them, the G-H-I group below that, and J
-/// further right again — matching
-/// `migration::WorldTopology::diagram_reference`'s own land/water edge
-/// comments region-for-region. Within a landmass, regions are placed
-/// with zero gap (directly tile-adjacent, matching their real land
-/// edge); between landmasses, [`DIAGRAM_WATER_GAP`] separates them.
+/// coordinates trace the user's own reference illustration of the
+/// diagram's *relative* layout (not just adjacency within each
+/// landmass, but where each landmass sits next to the others):
+///
+/// - The founding continent (A-B-C) is a triangular cluster — A and B
+///   side by side, C straddling underneath — not a straight row,
+///   because the illustration draws each landmass as one organic blob.
+/// - The second island (D-E) sits east of the continent *and*
+///   noticeably lower (not level with A-B) — the illustration draws
+///   it dropped down, not aligned to the continent's top edge.
+/// - The remote island (F) sits in the strait between the two,
+///   leaning toward the second island's side rather than centered.
+/// - The G-H-I group mirrors the continent's triangular shape, but
+///   shifted *east* relative to the continent, not directly beneath
+///   it — the illustration draws it offset, not stacked.
+/// - J sits far east, roughly under the second island's column and
+///   level with G-H, not tucked immediately next to I.
+///
+/// Within a landmass, regions are placed with zero gap (directly
+/// tile-adjacent); between landmasses, [`DIAGRAM_WATER_GAP`] or more
+/// separates them.
 pub fn diagram_region_origin(region: RegionId) -> GlobalPosition {
     let size = REGION_SIZE as i64;
+    let half = size / 2;
+    let quarter = size / 4;
     let gap = DIAGRAM_WATER_GAP;
     // Explicit (x, y) in tile units, not derived from a uniform
-    // column/row formula — adjacent-within-landmass regions are
-    // exactly `size` tiles apart (zero gap, a real shared land edge);
-    // regions in different landmasses are `size + gap` apart (a real
-    // visual water gap). No formula captures both spacings uniformly,
-    // so each region's position is spelled out directly instead.
+    // column/row formula — see the relative-layout description above.
+    // Each region's coordinates are spelled out directly rather than
+    // computed, since no single formula captures the organic clusters,
+    // the vertical offset of the second island, and the east-shifted
+    // G-H-I group uniformly. Verified pairwise non-overlapping by a
+    // throwaway script before landing here, since these are hand-picked
+    // values rather than something a formula would already guarantee.
     let (x, y) = match region.value() {
-        0 => (0, 0),                   // A
-        1 => (size, 0),                // B
-        2 => (2 * size, 0),            // C
-        3 => (3 * size + gap, 0),      // D (gap after C)
-        4 => (4 * size + gap, 0),      // E
-        5 => (2 * size, size + gap),   // F (below the continent, gap row)
-        6 => (0, 2 * size + 2 * gap),  // G (below F, gap row)
-        7 => (size, 2 * size + 2 * gap),       // H
-        8 => (2 * size, 2 * size + 2 * gap),   // I
-        9 => (3 * size + gap, 2 * size + 2 * gap), // J (gap after I)
+        0 => (0, 0),                             // A
+        1 => (size, 0),                          // B, east of A
+        2 => (half, size),                       // C, straddling below A and B
+        3 => (2 * size + gap, half),             // D, east of the continent, dropped lower
+        4 => (3 * size + gap, half),             // E, east of D
+        5 => (2 * size + quarter, 2 * size + gap), // F, in the strait, leaning toward D-E
+        6 => (half + quarter, 4 * size),         // G, shifted east of the continent, not stacked under it
+        7 => (size + half + quarter, 4 * size),  // H, east of G
+        8 => (size + quarter, 5 * size),         // I, straddling below G and H
+        9 => (3 * size + gap, 4 * size),         // J, far east, level with G-H
         other => panic!("diagram_region_origin: unknown region {other} (expected 0..=9)"),
     };
     GlobalPosition { x, y }
@@ -166,7 +182,25 @@ pub fn generate_region_with(
     noise: &NoiseConfig,
     thresholds: &TerrainThresholds,
 ) -> RegionMap {
-    let origin = region_origin(region);
+    generate_region_at(seed, region, region_origin(region), noise, thresholds)
+}
+
+/// Same as [`generate_region_with`], but with the region's global origin
+/// supplied directly instead of always computed via [`region_origin`] (the
+/// flat six-region grid). Every other caller of this crate places regions
+/// on that flat grid, so they stay on `generate_region`/`generate_region_with`
+/// unchanged; this is the one entry point for callers — currently just
+/// observatory-api's terrain endpoint — that must place tiles consistently
+/// with a *different* topology's layout (e.g.
+/// `diagram_region_origin`), matching whatever origin the rest of that
+/// caller's rendering already uses for the same region.
+pub fn generate_region_at(
+    seed: u64,
+    region: RegionId,
+    origin: GlobalPosition,
+    noise: &NoiseConfig,
+    thresholds: &TerrainThresholds,
+) -> RegionMap {
     let mut tiles = Vec::with_capacity((REGION_SIZE * REGION_SIZE) as usize);
     for local_y in 0..REGION_SIZE {
         for local_x in 0..REGION_SIZE {
@@ -317,14 +351,24 @@ mod tests {
     }
 
     #[test]
-    fn diagram_region_origin_places_within_landmass_regions_exactly_region_size_apart() {
+    fn diagram_region_origin_places_a_three_region_landmass_as_a_triangular_cluster() {
+        // A and B sit side by side; C straddles directly underneath them,
+        // zero gap on every shared edge — an organic "two over one"
+        // cluster (matching the reference illustration's landmass shape),
+        // not a straight row.
         let a = diagram_region_origin(RegionId::new(0));
         let b = diagram_region_origin(RegionId::new(1));
         let c = diagram_region_origin(RegionId::new(2));
-        assert_eq!(b.x - a.x, REGION_SIZE as i64);
-        assert_eq!(c.x - b.x, REGION_SIZE as i64);
-        assert_eq!(a.y, b.y);
-        assert_eq!(b.y, c.y);
+        assert_eq!(b.x - a.x, REGION_SIZE as i64, "A and B sit side by side");
+        assert_eq!(a.y, b.y, "A and B are at the same height");
+        assert_eq!(c.y - a.y, REGION_SIZE as i64, "C sits one region south of A/B");
+        assert!(
+            c.x > a.x && c.x < b.x,
+            "C must straddle horizontally between A and B, got c.x={}, a.x={}, b.x={}",
+            c.x,
+            a.x,
+            b.x
+        );
     }
 
     #[test]
