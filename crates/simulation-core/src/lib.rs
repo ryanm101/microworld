@@ -23,7 +23,7 @@ use ecology::{
     FireConfig, FireGrid, ForageSignal, ForagingConfig, ForagingGrid, PredatorConfig,
     PredatorGrid, RawMaterialConfig, RawMaterialGrid, ResourceKind,
 };
-use geography::{generate_region, RegionMap, TerrainType, REGION_SIZE};
+use geography::{generate_region, generate_region_at, RegionMap, TerrainType, REGION_SIZE};
 use identifiers::{IndividualId, RegionId};
 use migration::{attempt_boundary_crossing, BoundaryConfig, WaterRoute, WorldTopology};
 use motor::{
@@ -1155,9 +1155,37 @@ fn region_node_foraging_config() -> ForagingConfig {
 impl RegionRuntime {
     /// Deterministically generates a region's terrain, an initial
     /// foraging grid, and an initial raw-material grid for it, from the
-    /// world seed and region id.
+    /// world seed and region id. Always places the region at
+    /// `geography::region_origin` (the flat six-column grid) —
+    /// equivalent to `Self::generate_at(seed, region_id, geography::region_origin(region_id))`.
     pub fn generate(seed: u64, region_id: RegionId) -> Self {
-        let map = generate_region(seed, region_id);
+        Self::from_map(generate_region(seed, region_id), seed)
+    }
+
+    /// Same as [`generate`](Self::generate), but with the region's
+    /// global origin supplied directly instead of always
+    /// `geography::region_origin` — the gameplay-terrain sibling of
+    /// `geography::generate_region_at`, needed so a `--topology=diagram`
+    /// deployment's actual simulated terrain agrees with both its real
+    /// `WorldTopology` adjacency and the frontend map's visual
+    /// placement, instead of always silently using the flat six-column
+    /// grid underneath whatever topology is configured.
+    pub fn generate_at(seed: u64, region_id: RegionId, origin: geography::GlobalPosition) -> Self {
+        let map = generate_region_at(
+            seed,
+            region_id,
+            origin,
+            &geography::NoiseConfig::default(),
+            &geography::TerrainThresholds::default(),
+        );
+        Self::from_map(map, seed)
+    }
+
+    /// Shared by [`generate`](Self::generate)/[`generate_at`](Self::generate_at):
+    /// everything past terrain generation (foraging/raw-material grids,
+    /// fire, predators) only ever depends on the already-generated
+    /// `RegionMap`, never on how its origin was chosen.
+    fn from_map(map: RegionMap, seed: u64) -> Self {
         let food = ForagingGrid::generate(&map, &region_node_foraging_config(), seed);
         let raw_materials = RawMaterialGrid::generate(&map, &RawMaterialConfig::default(), seed);
         let fire = FireGrid::new(FireConfig::default());
@@ -3791,6 +3819,39 @@ mod tests {
             central_passable_tile(&region),
             central_passable_tile(&region)
         );
+    }
+
+    // --- RegionRuntime::generate_at ---
+
+    #[test]
+    fn generate_at_places_tiles_at_the_given_origin_not_the_flat_grid_default() {
+        let origin = geography::GlobalPosition { x: 1000, y: 2000 };
+        let runtime = RegionRuntime::generate_at(1, RegionId::new(0), origin);
+        let tile = runtime.map.tile_at(0, 0);
+        assert_eq!(tile.position, origin);
+    }
+
+    #[test]
+    fn generate_at_matches_generate_region_at_exactly() {
+        let origin = geography::GlobalPosition { x: 320, y: 64 };
+        let runtime = RegionRuntime::generate_at(7, RegionId::new(3), origin);
+        let expected_map = geography::generate_region_at(
+            7,
+            RegionId::new(3),
+            origin,
+            &geography::NoiseConfig::default(),
+            &geography::TerrainThresholds::default(),
+        );
+        assert_eq!(runtime.map, expected_map);
+    }
+
+    #[test]
+    fn generate_at_with_region_origin_matches_plain_generate() {
+        let region_id = RegionId::new(2);
+        let via_generate = RegionRuntime::generate(42, region_id);
+        let via_generate_at =
+            RegionRuntime::generate_at(42, region_id, geography::region_origin(region_id));
+        assert_eq!(via_generate.map, via_generate_at.map);
     }
 
     #[test]
