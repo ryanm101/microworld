@@ -1,13 +1,22 @@
-# Genesis Observatory (W4 — frontend)
+# Genesis Observatory (frontend)
 
-A minimal, real first slice of SPEC-web-observatory.md's frontend:
-fetches `/worlds/:id/status` from a running `observatory-api` and
-renders the lifecycle state as text plus a small PixiJS canvas (a
-colored circle, labeled with the state). Polls every 2 seconds.
+The real frontend for `specs/SPEC-web-observatory.md`: Svelte 5 +
+TypeScript, four tabs, all reading from a running `observatory-api`
+(see the repo root's [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md#observability-stack)
+for the full endpoint list).
 
-This is deliberately small — one page, one data point — not the full
-world/regional/individual/cognitive view set from the spec. See
-`tasks/todo-web-observatory.md` (W4) for what's left.
+- **Live** — polls the running cluster: a canvas World Map (every
+  region's real procedurally-generated terrain, individuals as dots,
+  pan/zoom/click-to-inspect), world status, and recent tick history.
+- **Historic** — queries persisted replay snapshots directly, so it
+  works even if the simulation cluster isn't currently up. Stops Live's
+  polling loop while active.
+- **News** — a narrated feed of real chronicle events (deaths,
+  elections, migrations, tool-assisted hunts, group migration events,
+  ...).
+- **KPIs** — per-region survival/learning/leadership/migration counts,
+  derived entirely from the same `/map` + `/chronicle/*` data the other
+  tabs already read — no separate measurement pipeline.
 
 ## Running
 
@@ -24,7 +33,13 @@ routes only).
 
 ## Verifying it actually renders
 
-`npm run build && npx vite preview` serves the production build.
-`scripts/visual-smoke-test.mjs` is a manual (not CI) smoke test that
-loads the page in a real headless Chromium, confirms the lifecycle text
-and a real `<canvas>` element are present, and saves a screenshot.
+```sh
+npm run check    # svelte-check + tsc, no emit
+npm run build && npx vite preview   # production build smoke test
+```
+
+`scripts/` has several manual (not CI) smoke tests that drive a real
+headless Chromium against the running dev/preview server and save a
+screenshot: `visual-smoke-test.mjs` (page loads, core elements present),
+`terrain-smoke-test.mjs` (World Map renders real terrain, not empty
+boxes), `a11y-check.mjs`, and `responsive-check.mjs`.
