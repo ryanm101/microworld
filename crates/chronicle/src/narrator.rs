@@ -301,6 +301,9 @@ fn narrate_event_clause(event: &Event) -> String {
         Event::BrainConverted { .. } => {
             "an individual's experience was reorganized at a real life milestone".to_string()
         }
+        Event::MigrationEventTriggered { count, .. } => {
+            format!("a migration event sent {count} individuals to found a new settlement elsewhere")
+        }
     }
 }
 
@@ -702,6 +705,15 @@ mod tests {
                     tick: 1,
                 },
                 "a border meeting turned into a skirmish",
+            ),
+            (
+                Event::MigrationEventTriggered {
+                    source_region: identifiers::RegionId::new(0),
+                    destination_region: identifiers::RegionId::new(1),
+                    count: 13,
+                    tick: 1,
+                },
+                "a migration event sent 13 individuals to found a new settlement elsewhere",
             ),
         ];
         for (event, expected_clause) in cases {

@@ -720,6 +720,29 @@ pub enum Event {
         weights_transferred: bool,
         tick: u64,
     },
+    /// A thriving region, nearing its own carrying capacity, split off
+    /// a cohort of its own living population and sent them to colonize
+    /// another region in one coordinated departure — a group migration
+    /// event, not individuals trickling out one at a time
+    /// (`region-node`'s own `handle_migration_event`). `count` is how
+    /// many individuals departed together; each one still produces its
+    /// own real [`Event::IndividualMigrated`] at the destination once
+    /// its own transaction finalises, exactly like any other migration
+    /// — this event is the *additional* fact that they departed
+    /// together, for the same reason, at the same tick, not a
+    /// replacement for that per-individual fact (and not a list of
+    /// which individuals, to keep this variant `Copy` like every other
+    /// one here). Recorded directly by the source region-node the
+    /// moment it decides to trigger the migration event, the same
+    /// "caller records a direct fact" invariant every other
+    /// gameplay-sourced event here keeps — chronicle never decides
+    /// whether or where to send one.
+    MigrationEventTriggered {
+        source_region: RegionId,
+        destination_region: RegionId,
+        count: u32,
+        tick: u64,
+    },
 }
 
 /// Why [`Event::LeadershipChanged`] happened — mirrors
