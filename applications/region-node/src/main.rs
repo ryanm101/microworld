@@ -512,6 +512,16 @@ const FOUNDERS_PER_REGION: u32 = 20;
 struct PopulationConfig {
     founders_per_region: u32,
     max_q_table_entries: usize,
+    /// Construct a custom `reproduction::FertilityConfig` per test/
+    /// experiment rather than editing the default — the same
+    /// discipline `FertilityConfig`'s own doc comment already states,
+    /// now actually reachable here too. Before this field existed,
+    /// `handle_conception`/`handle_births` each hardcoded
+    /// `FertilityConfig::default()` directly, so nothing using
+    /// `RegionPopulation` (including its own tests) could ever use a
+    /// faster-cycling fertility config the way every other test/
+    /// experiment file in this project already can.
+    fertility_config: reproduction::FertilityConfig,
 }
 
 impl Default for PopulationConfig {
@@ -519,6 +529,7 @@ impl Default for PopulationConfig {
         Self {
             founders_per_region: FOUNDERS_PER_REGION,
             max_q_table_entries: brain_tabular::TabularConfig::default().max_q_table_entries,
+            fertility_config: reproduction::FertilityConfig::default(),
         }
     }
 }
@@ -801,6 +812,12 @@ struct RegionPopulation {
     /// `applications/experiment-runner`'s baseline (B5.3) wiring
     /// doesn't have one.
     carrying_capacity: u32,
+    /// Set once at construction from `PopulationConfig::fertility_config`
+    /// — read every tick by `handle_conception`/`handle_births` instead
+    /// of each hardcoding its own local `FertilityConfig::default()`,
+    /// the same discipline `carrying_capacity`/`max_q_table_entries`
+    /// already follow for their own config fields.
+    fertility_config: reproduction::FertilityConfig,
     /// The world seed this population was generated from — kept around
     /// so a newborn's RNG derivation stays seed-deterministic (same
     /// seed, same run of births) rather than depending only on the
@@ -1000,6 +1017,7 @@ impl RegionPopulation {
             genealogies: HashMap::new(),
             next_newborn_id: region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64,
             carrying_capacity: config.carrying_capacity(),
+            fertility_config: config.fertility_config,
             world_seed,
             death_ticks: HashMap::new(),
             event_log: chronicle::EventLog::new(chronicle::EventLogConfig::default()),
@@ -1558,7 +1576,7 @@ impl RegionPopulation {
         if self.living_count() >= self.carrying_capacity as usize {
             return;
         }
-        let fertility_config = reproduction::FertilityConfig::default();
+        let fertility_config = self.fertility_config;
         let eligible_females: Vec<usize> = self
             .individuals
             .iter()
@@ -1579,8 +1597,10 @@ impl RegionPopulation {
                         self.individuals[female_idx].biology.is_alive(),
                         self.individuals[female_idx].biology.is_pregnant(),
                         self.individuals[female_idx].traits.fertility,
+                        self.individuals[female_idx].biology.age_ticks(),
                         i.biology.is_alive(),
                         i.traits.fertility,
+                        i.biology.age_ticks(),
                         &fertility_config,
                     )
                     .is_ok()
@@ -1608,7 +1628,7 @@ impl RegionPopulation {
     /// fresh spatial memory — never inherited, see `reproduction`'s own
     /// module doc for why.
     fn handle_births(&mut self, tick: u64) {
-        let fertility_config = reproduction::FertilityConfig::default();
+        let fertility_config = self.fertility_config;
         let mutation_config = genome::MutationConfig::default();
         let lifespan_range = biology::LifespanRange::default();
         // Must be `self.home_region`, not `self.regions.keys().next()`:
@@ -2036,6 +2056,7 @@ impl RegionPopulation {
             genealogies: HashMap::new(),
             next_newborn_id,
             carrying_capacity: config.carrying_capacity(),
+            fertility_config: config.fertility_config,
             world_seed,
             death_ticks: HashMap::new(),
             event_log: chronicle::EventLog::new(chronicle::EventLogConfig::default()),
@@ -3154,6 +3175,7 @@ async fn main() {
     let population_config = PopulationConfig {
         founders_per_region: args.founders_per_region,
         max_q_table_entries: args.max_q_table_entries,
+        ..PopulationConfig::default()
     };
     population_config.log_memory_budget(args.node_id);
 
@@ -3177,7 +3199,13 @@ async fn main() {
 
     let mut udp = UdpTransport::bind(args.bind).expect("failed to bind UDP socket");
     for (peer_id, addr_spec) in &args.peers {
-        udp.register_peer(NodeId::new(*peer_id), resolve_peer_addr_with_timeout(addr_spec, Duration::from_secs(args.peer_resolve_timeout_secs)));
+        udp.register_peer(
+            NodeId::new(*peer_id),
+            resolve_peer_addr_with_timeout(
+                addr_spec,
+                Duration::from_secs(args.peer_resolve_timeout_secs),
+            ),
+        );
     }
 
     // A dedicated, unframed side-channel for `RegionTickReport`s (see
@@ -3194,7 +3222,10 @@ async fn main() {
         .expect("failed to make tick-report socket non-blocking");
     let mut report_peer_addrs = HashMap::new();
     for (peer_id, addr_spec) in &args.peers {
-        let base = resolve_peer_addr_with_timeout(addr_spec, Duration::from_secs(args.peer_resolve_timeout_secs));
+        let base = resolve_peer_addr_with_timeout(
+            addr_spec,
+            Duration::from_secs(args.peer_resolve_timeout_secs),
+        );
         report_peer_addrs.insert(
             *peer_id,
             SocketAddr::new(base.ip(), report_port(base.port())),
@@ -3213,7 +3244,13 @@ async fn main() {
     let mut migration_udp =
         UdpTransport::bind(args.migration_bind).expect("failed to bind migration UDP socket");
     for (peer_id, addr_spec) in &args.migration_peers {
-        migration_udp.register_peer(NodeId::new(*peer_id), resolve_peer_addr_with_timeout(addr_spec, Duration::from_secs(args.peer_resolve_timeout_secs)));
+        migration_udp.register_peer(
+            NodeId::new(*peer_id),
+            resolve_peer_addr_with_timeout(
+                addr_spec,
+                Duration::from_secs(args.peer_resolve_timeout_secs),
+            ),
+        );
     }
     println!(
         "region-node {} migration channel listening on {}",
@@ -3237,7 +3274,10 @@ async fn main() {
         .expect("failed to make migration-report socket non-blocking");
     let mut migration_report_peer_addrs = HashMap::new();
     for (peer_id, addr_spec) in &args.peers {
-        let base = resolve_peer_addr_with_timeout(addr_spec, Duration::from_secs(args.peer_resolve_timeout_secs));
+        let base = resolve_peer_addr_with_timeout(
+            addr_spec,
+            Duration::from_secs(args.peer_resolve_timeout_secs),
+        );
         migration_report_peer_addrs.insert(
             *peer_id,
             SocketAddr::new(base.ip(), migration_report_port(base.port())),
@@ -3964,6 +4004,7 @@ mod tests {
                 genealogies: HashMap::new(),
                 next_newborn_id: region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64,
                 carrying_capacity: config.carrying_capacity(),
+                fertility_config: config.fertility_config,
                 world_seed: seed,
                 death_ticks: HashMap::new(),
                 event_log: chronicle::EventLog::new(chronicle::EventLogConfig { capacity: 2_000_000 }),
@@ -4061,16 +4102,37 @@ mod tests {
     }
 
     #[test]
-    fn a_real_population_eventually_produces_a_birth_with_default_fertility_config() {
+    fn a_real_population_eventually_produces_a_birth_with_a_fast_fertility_config() {
         // Reproduces a real bug: this binary never called into
         // `reproduction` at all, so a founder population was a fixed,
         // non-renewable resource — guaranteed to reach zero eventually
         // no matter how good foraging behavior was, since nothing ever
-        // added to it. `FertilityConfig::default()`'s 2,000-tick
-        // gestation means a birth can't appear before tick 2,000 even
-        // in the best case (instant conception at tick 0), so this runs
-        // comfortably past that.
-        let mut population = RegionPopulation::bootstrap(7, 1);
+        // added to it. A deliberate fast-cycle override, not
+        // `FertilityConfig::default()`: that default is human-scale
+        // (9-month gestation, 16-year reproductive maturity — see its
+        // own doc comment), and a single isolated region with no
+        // migration escape route isn't guaranteed to keep any individual
+        // alive that long (confirmed directly: a real run with the
+        // human-scale default went fully extinct around tick 20,000-
+        // 25,000, well short of the 38,880-tick gestation window, for
+        // this exact seed). This test's job is proving the birth/
+        // genealogy *wiring* works, not re-proving survival over
+        // human-scale timescales — a separate, real, and still-open
+        // question (does this project's current foraging/predation
+        // difficulty support any individual living long enough to
+        // complete even one human-scale pregnancy?) that a longer-
+        // running, multi-region deployment needs to answer, not this
+        // unit test.
+        let fast_fertility_config = reproduction::FertilityConfig {
+            min_fertility_trait: 0.3,
+            gestation_ticks: 200,
+            min_reproductive_age_ticks: 0.0,
+        };
+        let config = PopulationConfig {
+            fertility_config: fast_fertility_config,
+            ..PopulationConfig::default()
+        };
+        let mut population = RegionPopulation::bootstrap_with_config(7, 1, config);
         for tick in 1..=2_500 {
             population.advance_one_tick(tick);
         }
@@ -4109,7 +4171,7 @@ mod tests {
     fn bootstrap_with_config_honors_a_custom_founders_per_region() {
         let config = PopulationConfig {
             founders_per_region: 5,
-            max_q_table_entries: PopulationConfig::default().max_q_table_entries,
+            ..PopulationConfig::default()
         };
         let population = RegionPopulation::bootstrap_with_config(42, 7, config);
         assert_eq!(population.individuals.len(), 5);
@@ -4119,8 +4181,8 @@ mod tests {
     #[test]
     fn population_config_tabular_config_carries_the_configured_q_table_cap_through() {
         let config = PopulationConfig {
-            founders_per_region: PopulationConfig::default().founders_per_region,
             max_q_table_entries: 7,
+            ..PopulationConfig::default()
         };
         assert_eq!(config.tabular_config().max_q_table_entries, 7);
     }
@@ -4351,7 +4413,7 @@ mod tests {
     ) {
         let config = PopulationConfig {
             founders_per_region: 3,
-            max_q_table_entries: PopulationConfig::default().max_q_table_entries,
+            ..PopulationConfig::default()
         };
         let population =
             RegionPopulation::restore_or_bootstrap_with_config(9, 2, None, config);
@@ -5343,6 +5405,7 @@ mod tests {
             genealogies: HashMap::new(),
             next_newborn_id: region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64,
             carrying_capacity: 1_000,
+            fertility_config: reproduction::FertilityConfig::default(),
             world_seed: 1,
             death_ticks: HashMap::new(),
             event_log: chronicle::EventLog::new(chronicle::EventLogConfig::default()),
@@ -5960,7 +6023,7 @@ mod tests {
         // in the same pass.
         let zero_founders = PopulationConfig {
             founders_per_region: 0,
-            max_q_table_entries: PopulationConfig::default().max_q_table_entries,
+            ..PopulationConfig::default()
         };
         let mut population_a =
             RegionPopulation::bootstrap_with_config(99, 1, zero_founders);
@@ -6081,6 +6144,7 @@ mod tests {
             genealogies: HashMap::new(),
             next_newborn_id: region_id.value() * 1_000_000 + NEWBORN_ID_BASE_OFFSET as u64,
             carrying_capacity: 1_000,
+            fertility_config: reproduction::FertilityConfig::default(),
             world_seed: 1,
             death_ticks: HashMap::new(),
             event_log: chronicle::EventLog::new(chronicle::EventLogConfig::default()),
