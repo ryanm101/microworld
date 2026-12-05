@@ -33,11 +33,18 @@ pub struct LifespanRange {
 }
 
 impl Default for LifespanRange {
-    /// The original hardcoded calibration, unchanged.
+    /// Human-scale calibration (60-90 years), at this project's
+    /// 1-tick≈10-minute / 144-ticks≈1-day convention
+    /// (`chronicle::digest::DAILY_TICKS`): 1 year ≈ 365.25 days ≈
+    /// 52,596 ticks. Replaces the original 20,000-100,000 (≈4.6 months
+    /// to ≈1.9 years) placeholder once `reproduction::FertilityConfig`'s
+    /// gestation/maturity were recalibrated to the same human-scale
+    /// convention — a short lifespan paired with 9-month gestation and
+    /// a 16-year maturity age made no internal sense together.
     fn default() -> Self {
         Self {
-            min_ticks: 20_000.0,
-            max_ticks: 100_000.0,
+            min_ticks: 60.0 * 52_596.0,
+            max_ticks: 90.0 * 52_596.0,
         }
     }
 }
@@ -142,7 +149,7 @@ mod tests {
             0.5,
             0.5,
             0.5,
-            1_000_000.0,
+            10_000_000.0,
             0.5,
         );
         assert_eq!(traits.lifespan_ticks, LifespanRange::default().max_ticks);
@@ -150,9 +157,21 @@ mod tests {
 
     #[test]
     fn in_range_values_pass_through_unchanged() {
-        let traits = Traits::new(0.3, 0.4, 0.5, 0.6, 0.7, 0.2, 0.1, 0.9, 0.8, 50_000.0, 0.5);
+        let traits = Traits::new(
+            0.3,
+            0.4,
+            0.5,
+            0.6,
+            0.7,
+            0.2,
+            0.1,
+            0.9,
+            0.8,
+            4_000_000.0,
+            0.5,
+        );
         assert_eq!(traits.strength, 0.3);
-        assert_eq!(traits.lifespan_ticks, 50_000.0);
+        assert_eq!(traits.lifespan_ticks, 4_000_000.0);
     }
 
     #[test]

@@ -42,11 +42,12 @@ pub fn generate_founders(seed: u64, region: RegionId, count: u32) -> Vec<Founder
 }
 
 /// Generate `count` founders for `region`, deterministic given `seed`,
-/// using an explicit lifespan range. This is the `FIXED` founding
-/// population mode: every inhabited region gets exactly `count`
-/// founders, no more, no fewer, and no ecological carrying-capacity
-/// adjustment is applied here (per spec §3.3, founding size is
-/// independent of carrying capacity by default).
+/// using an explicit lifespan range and the default founding-age range
+/// (see [`generate_founders_with_ages`] for the fully explicit version).
+/// This is the `FIXED` founding population mode: every inhabited region
+/// gets exactly `count` founders, no more, no fewer, and no ecological
+/// carrying-capacity adjustment is applied here (per spec §3.3, founding
+/// size is independent of carrying capacity by default).
 ///
 /// IDs are derived from `(region, index)`, assuming fewer than one
 /// million founders per region — comfortably true for any configuration
@@ -56,6 +57,49 @@ pub fn generate_founders_with(
     region: RegionId,
     count: u32,
     lifespan_range: &LifespanRange,
+) -> Vec<Founder> {
+    generate_founders_with_ages(
+        seed,
+        region,
+        count,
+        lifespan_range,
+        &FoundingAgeRange::default(),
+    )
+}
+
+/// Minimum/maximum age, in simulation ticks, a founder may start at —
+/// a founding population is colonizing adults, not newborns. Exists
+/// specifically so a human-scale lifespan/maturity model doesn't create
+/// a real dead zone: if every founder started at age zero, nobody could
+/// conceive until `reproduction::FertilityConfig::
+/// min_reproductive_age_ticks` had elapsed in-simulation, even though a
+/// real founding population would already be adults. Default: 18-45
+/// years, comfortably below `LifespanRange::default()`'s 60-90-year
+/// minimum, so no founder can ever be generated already past its own
+/// assigned lifespan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoundingAgeRange {
+    pub min_ticks: f32,
+    pub max_ticks: f32,
+}
+
+impl Default for FoundingAgeRange {
+    fn default() -> Self {
+        Self {
+            min_ticks: 18.0 * 52_596.0,
+            max_ticks: 45.0 * 52_596.0,
+        }
+    }
+}
+
+/// Same as [`generate_founders_with`], but with the founding-age range
+/// also explicit rather than always [`FoundingAgeRange::default`].
+pub fn generate_founders_with_ages(
+    seed: u64,
+    region: RegionId,
+    count: u32,
+    lifespan_range: &LifespanRange,
+    founding_age_range: &FoundingAgeRange,
 ) -> Vec<Founder> {
     let mut state = seed ^ region.value().wrapping_mul(0xD6E8_FEB8_6659_FD93);
     let mut founders = Vec::with_capacity(count as usize);
@@ -81,12 +125,15 @@ pub fn generate_founders_with(
         } else {
             Sex::Male
         };
+        let founding_age_span = founding_age_range.max_ticks - founding_age_range.min_ticks;
+        let age_ticks =
+            founding_age_range.min_ticks + unit_f32(splitmix64(&mut state)) * founding_age_span;
 
         founders.push(Founder {
             id: IndividualId::new(region.value() * 1_000_000 + index as u64),
             region,
             traits,
-            biology: BiologicalState::founder(sex),
+            biology: BiologicalState::founder_with_age(sex, age_ticks),
         });
     }
     founders
@@ -154,13 +201,54 @@ mod tests {
     fn founders_start_with_the_exact_zero_knowledge_biological_baseline() {
         // There is no memory/knowledge field on Founder at all, but this
         // also checks the biology itself hasn't picked up any hidden
-        // "head start" (partial hunger, prior injury, nonzero age) during
-        // generation — every founder must match BiologicalState::founder
-        // exactly, modulo sex.
+        // "head start" (partial hunger, prior injury) during generation
+        // — every founder must match BiologicalState::founder_with_age
+        // exactly for its own assigned age, modulo sex. Age itself is
+        // deliberately *not* zero (see founders_start_at_a_realistic_
+        // founding_adult_age below) — a founding population is
+        // colonizing adults, not newborns.
         for founder in generate_founders(7, RegionId::new(0), 20) {
-            let expected = BiologicalState::founder(founder.biology.sex());
+            let expected = BiologicalState::founder_with_age(
+                founder.biology.sex(),
+                founder.biology.age_ticks(),
+            );
             assert_eq!(founder.biology, expected);
         }
+    }
+
+    #[test]
+    fn founders_start_at_a_realistic_founding_adult_age() {
+        let range = FoundingAgeRange::default();
+        for founder in generate_founders(7, RegionId::new(0), 20) {
+            let age = founder.biology.age_ticks();
+            assert!(
+                age >= range.min_ticks && age <= range.max_ticks,
+                "founder age {age} outside the configured founding-age range \
+                 {:?}..={:?}",
+                range.min_ticks,
+                range.max_ticks
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_founding_age_range_actually_changes_generated_founders_ages() {
+        let narrow = FoundingAgeRange {
+            min_ticks: 500.0,
+            max_ticks: 500.0,
+        };
+        let founders = generate_founders_with_ages(
+            42,
+            RegionId::new(0),
+            20,
+            &LifespanRange::default(),
+            &narrow,
+        );
+        assert!(
+            founders.iter().all(|f| f.biology.age_ticks() == 500.0),
+            "a zero-width custom founding-age range must pin every founder's age exactly, \
+             proving this is a real, live knob"
+        );
     }
 
     #[test]

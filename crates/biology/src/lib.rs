@@ -132,11 +132,32 @@ pub struct BiologicalState {
 }
 
 impl BiologicalState {
-    /// A healthy newborn/founder: full health and energy, no hunger,
-    /// thirst, or pain, body temperature at its ideal midpoint.
+    /// A healthy newborn/founder at age zero: full health and energy,
+    /// no hunger, thirst, or pain, body temperature at its ideal
+    /// midpoint. Used both for a real newborn (genuinely age zero) and,
+    /// historically, for a founder — see [`founder_with_age`]
+    /// (Self::founder_with_age) for the real founder path, which starts
+    /// at a realistic founding-adult age instead of zero under the
+    /// human-scale timeline (`reproduction::FertilityConfig`'s gestation/
+    /// maturity, `LifespanRange::default()`'s lifespan). Kept as the
+    /// zero-arg entry point rather than migrating every existing call
+    /// site (dozens, across tests unrelated to age realism) to the new
+    /// one.
     pub fn founder(sex: Sex) -> Self {
+        Self::founder_with_age(sex, 0.0)
+    }
+
+    /// Same as [`founder`](Self::founder), but at an explicit starting
+    /// age — the real path `biology::founders::generate_founders_with_ages`
+    /// uses to start a founding population as realistic adults (not
+    /// newborns), since under a human-scale lifespan/maturity model a
+    /// population that started every founder at age zero couldn't
+    /// reproduce at all until `FertilityConfig::min_reproductive_age_ticks`
+    /// had elapsed in-simulation — a real, avoidable dead zone, not a
+    /// property of real founding populations.
+    pub fn founder_with_age(sex: Sex, age_ticks: f32) -> Self {
         Self {
-            age_ticks: 0.0,
+            age_ticks,
             sex,
             health: 1.0,
             hunger: 0.0,
