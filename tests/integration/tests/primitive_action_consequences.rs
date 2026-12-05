@@ -121,6 +121,11 @@ fn a_non_manipulate_action_never_combines_materials_even_with_some_carried() {
     assert_eq!(apply_manipulate(intent, Some((a, b))), None);
 }
 
+/// A comfortably-above-`FertilityConfig::default().min_reproductive_age_ticks`
+/// age, so these tests exercise the `PhysicalInteraction`-gating logic
+/// they're actually about, not `reproduction`'s separate maturity gate.
+const ADULT_AGE: f32 = 1_000_000.0;
+
 /// A tick loop deciding whether reproduction may be *attempted*: per
 /// this project's "no high-level commands" rule, reproduction is not a
 /// `Mate` action a brain can directly invoke. Instead, `PhysicalInteraction`
@@ -146,8 +151,10 @@ fn attempt_conception(
         mother.is_alive(),
         mother.is_pregnant(),
         mother_fertility,
+        mother.age_ticks(),
         father.is_alive(),
         father_fertility,
+        father.age_ticks(),
         config,
     )
     .is_ok()
@@ -155,8 +162,8 @@ fn attempt_conception(
 
 #[test]
 fn conception_is_only_attempted_when_both_parents_chose_physical_interaction() {
-    let mother = BiologicalState::founder(Sex::Female);
-    let father = BiologicalState::founder(Sex::Male);
+    let mother = BiologicalState::founder_with_age(Sex::Female, ADULT_AGE);
+    let father = BiologicalState::founder_with_age(Sex::Male, ADULT_AGE);
     let config = FertilityConfig::default();
 
     assert!(
@@ -175,8 +182,8 @@ fn conception_is_only_attempted_when_both_parents_chose_physical_interaction() {
 
 #[test]
 fn conception_is_never_attempted_if_only_one_parent_chose_physical_interaction() {
-    let mother = BiologicalState::founder(Sex::Female);
-    let father = BiologicalState::founder(Sex::Male);
+    let mother = BiologicalState::founder_with_age(Sex::Female, ADULT_AGE);
+    let father = BiologicalState::founder_with_age(Sex::Male, ADULT_AGE);
     let config = FertilityConfig::default();
 
     assert!(!attempt_conception(
@@ -204,9 +211,9 @@ fn choosing_physical_interaction_does_not_bypass_biological_eligibility() {
     // Both choosing the action is necessary but not sufficient — a
     // dead/already-pregnant/below-fertility-threshold pair still can't
     // conceive just because they both picked PhysicalInteraction.
-    let mut mother = BiologicalState::founder(Sex::Female);
+    let mut mother = BiologicalState::founder_with_age(Sex::Female, ADULT_AGE);
     mother.adjust_health(-1.0).unwrap(); // kill the mother
-    let father = BiologicalState::founder(Sex::Male);
+    let father = BiologicalState::founder_with_age(Sex::Male, ADULT_AGE);
     let config = FertilityConfig::default();
 
     assert!(!attempt_conception(

@@ -596,8 +596,10 @@ pub fn run_and_measure(
                         individuals[female_idx].biology.is_alive(),
                         individuals[female_idx].biology.is_pregnant(),
                         individuals[female_idx].traits.fertility,
+                        individuals[female_idx].biology.age_ticks(),
                         i.biology.is_alive(),
                         i.traits.fertility,
+                        i.biology.age_ticks(),
                         &fertility_config,
                     )
                     .is_ok()

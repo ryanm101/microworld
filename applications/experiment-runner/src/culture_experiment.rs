@@ -68,6 +68,13 @@ fn culture_fertility_config() -> FertilityConfig {
     FertilityConfig {
         min_fertility_trait: 0.3,
         gestation_ticks: 80,
+        // Deliberately 0, not `FertilityConfig::default()`'s human-scale
+        // 16-year maturity gate: this experiment's entire question is
+        // whether a learned association survives past every founder's
+        // death, which needs several real generational turnovers inside
+        // a short, bounded run — the same reason gestation itself is
+        // 80 ticks here, not the human-scale default.
+        min_reproductive_age_ticks: 0.0,
     }
 }
 
@@ -426,8 +433,10 @@ pub fn run_culture_experiment(seed: u64, ticks: u32, population: u32) -> Culture
                         individuals[female_idx].biology.is_alive(),
                         individuals[female_idx].biology.is_pregnant(),
                         individuals[female_idx].traits.fertility,
+                        individuals[female_idx].biology.age_ticks(),
                         i.biology.is_alive(),
                         i.traits.fertility,
+                        i.biology.age_ticks(),
                         &fertility_config,
                     )
                     .is_ok()

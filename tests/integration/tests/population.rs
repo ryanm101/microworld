@@ -192,10 +192,14 @@ fn splitmix64(state: &mut u64) -> u64 {
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_population(seed: u64, brain_factory: impl Fn(u64) -> Box<dyn Brain>) -> PopulationRunReport {
+fn run_population(
+    seed: u64,
+    brain_factory: impl Fn(u64) -> Box<dyn Brain>,
+    fertility_config: &FertilityConfig,
+) -> PopulationRunReport {
     let layout = RegionGridLayout::default();
     let boundary_config = BoundaryConfig::default();
-    let fertility_config = FertilityConfig::default();
+    let fertility_config = *fertility_config;
     let mutation_config = MutationConfig::default();
     let lifespan_range = LifespanRange::default();
 
@@ -381,8 +385,10 @@ fn run_population(seed: u64, brain_factory: impl Fn(u64) -> Box<dyn Brain>) -> P
                             individuals[female_idx].biology.is_alive(),
                             individuals[female_idx].biology.is_pregnant(),
                             individuals[female_idx].traits.fertility,
+                            individuals[female_idx].biology.age_ticks(),
                             i.biology.is_alive(),
                             i.traits.fertility,
+                            i.biology.age_ticks(),
                             &fertility_config,
                         )
                         .is_ok()
@@ -491,9 +497,11 @@ fn run_population(seed: u64, brain_factory: impl Fn(u64) -> Box<dyn Brain>) -> P
 
 #[test]
 fn tabular_sarsa_population_runs_at_full_scale_across_all_six_regions_without_panicking() {
-    let report = run_population(10, |seed| {
-        Box::new(brain_tabular::TabularBrain::with_defaults(seed))
-    });
+    let report = run_population(
+        10,
+        |seed| Box::new(brain_tabular::TabularBrain::with_defaults(seed)),
+        &FertilityConfig::default(),
+    );
     // NOT asserting `final_population > 0`: SPEC-survival-learning.md
     // explicitly permits populations to "stagnate, regress, migrate,
     // collapse or become extinct" — and B5.3's scientific comparison
@@ -531,7 +539,11 @@ fn tabular_sarsa_population_runs_at_full_scale_across_all_six_regions_without_pa
 
 #[test]
 fn random_control_population_runs_at_full_scale_across_all_six_regions_without_panicking() {
-    let report = run_population(11, |seed| Box::new(brain_random::RandomBrain::new(seed)));
+    let report = run_population(
+        11,
+        |seed| Box::new(brain_random::RandomBrain::new(seed)),
+        &FertilityConfig::default(),
+    );
     assert!(
         report.final_population > 0,
         "the entire population should not have gone extinct in this seeded run"
@@ -546,12 +558,35 @@ fn random_control_population_runs_at_full_scale_across_all_six_regions_without_p
 
 #[test]
 fn reproduction_occurs_during_a_full_scale_run_and_newborns_are_tracked_correctly() {
-    // A separate, slightly longer run (gestation is 2,000 ticks; this
-    // run gives more margin for at least one full cycle to land) purely
-    // to prove births/genealogy wiring, kept separate from the two
-    // panics/migration tests above so a seed that happens to produce no
-    // births doesn't make this assertion flaky for *those* tests.
-    let report = run_population(12, |seed| Box::new(brain_random::RandomBrain::new(seed)));
+    // A real, deliberate fast-cycle override, not `FertilityConfig::
+    // default()`: that default is human-scale (9-month gestation,
+    // 16-year reproductive maturity — see its own doc comment), which
+    // cannot complete even once within `TICKS` (5,000). This test's
+    // whole job is proving the birth/genealogy *wiring* works, not
+    // re-proving human-scale timelines at a human-scale tick count —
+    // the same reasoning `culture_experiment.rs`'s own fast fertility
+    // config already documents for the identical problem.
+    //
+    // `gestation_ticks: 2_000` matches this project's *original*
+    // pre-recalibration default exactly, not an arbitrarily faster
+    // value — this harness (unlike `region-node`'s own
+    // `RegionPopulation`) enforces no carrying-capacity cap on births at
+    // all, so a much faster gestation (tried first: 200 ticks) let
+    // population size compound unboundedly over 5,000 ticks, turning
+    // the conception-pairing pass's own O(n²) cost catastrophic — a
+    // real, measured minutes-long hang, not a guess. 2,000 is the exact
+    // value this test already ran safely against for a long time before
+    // the human-scale recalibration touched this file at all.
+    let fast_fertility_config = FertilityConfig {
+        min_fertility_trait: 0.3,
+        gestation_ticks: 2_000,
+        min_reproductive_age_ticks: 0.0,
+    };
+    let report = run_population(
+        12,
+        |seed| Box::new(brain_random::RandomBrain::new(seed)),
+        &fast_fertility_config,
+    );
     assert!(
         report.births > 0,
         "over {TICKS} ticks with {FOUNDERS_PER_REGION} founders/region across {REGION_COUNT} \
