@@ -61,6 +61,8 @@ services:
       - --learners=6
       - --storage-dir=/data
       - --population-checkpoint-out=/data/population.checkpoint
+      - --population-checkpoint-interval=10
+      - --population-backup-keep=20
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
       - --replay-snapshot-dir=/replay-snapshots
@@ -89,6 +91,8 @@ services:
       - --learners=6
       - --storage-dir=/data
       - --population-checkpoint-out=/data/population.checkpoint
+      - --population-checkpoint-interval=10
+      - --population-backup-keep=20
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
       - --replay-snapshot-dir=/replay-snapshots
@@ -116,6 +120,8 @@ services:
       - --learners=6
       - --storage-dir=/data
       - --population-checkpoint-out=/data/population.checkpoint
+      - --population-checkpoint-interval=10
+      - --population-backup-keep=20
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
       - --replay-snapshot-dir=/replay-snapshots
@@ -143,6 +149,8 @@ services:
       - --learners=6
       - --storage-dir=/data
       - --population-checkpoint-out=/data/population.checkpoint
+      - --population-checkpoint-interval=10
+      - --population-backup-keep=20
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
       - --replay-snapshot-dir=/replay-snapshots
@@ -170,6 +178,8 @@ services:
       - --learners=6
       - --storage-dir=/data
       - --population-checkpoint-out=/data/population.checkpoint
+      - --population-checkpoint-interval=10
+      - --population-backup-keep=20
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
       - --replay-snapshot-dir=/replay-snapshots
@@ -197,6 +207,8 @@ services:
       - --learners=6
       - --storage-dir=/data
       - --population-checkpoint-out=/data/population.checkpoint
+      - --population-checkpoint-interval=10
+      - --population-backup-keep=20
       - --mqtt-host=host.containers.internal
       - --mqtt-port=1883
       - --replay-snapshot-dir=/replay-snapshots

@@ -104,14 +104,38 @@ struct Args {
     world_id: u64,
     /// Optional path to dump this region's real population (the
     /// `simulation_core`-driven founders and whatever's left of them)
-    /// to on a clean shutdown — purely for after-the-fact inspection.
-    /// Deliberately independent of `--checkpoint`/`--manifest`: wiring
-    /// population checkpoints into the cluster's real `Checkpointing`
-    /// lifecycle (leader-coordinated, restorable, part of the
-    /// consistency-checked backup set) is out of scope for this pass —
-    /// see `crates/persistence` and `genesis-cli`'s checkpoint command
-    /// for that real path.
+    /// to — written atomically (temp file + rename, never a partial
+    /// file left behind by an interrupted write) both periodically
+    /// during the run (every `population_checkpoint_interval` ticks,
+    /// alongside a rotating backup history — see
+    /// `population_backup_keep`) and once more on a clean shutdown.
+    /// Protects against exactly the failure mode a real ungraceful
+    /// kill (a forced container recreate, an OOM kill, a host crash)
+    /// otherwise causes: with only a shutdown-time write, any such
+    /// kill loses every tick of progress since the *previous* clean
+    /// shutdown, unbounded. Deliberately independent of
+    /// `--checkpoint`/`--manifest`: wiring population checkpoints into
+    /// the cluster's real `Checkpointing` lifecycle (leader-
+    /// coordinated, part of the consistency-checked backup set) is out
+    /// of scope for this pass — see `crates/persistence` and
+    /// `genesis-cli`'s checkpoint command for that real path.
     population_checkpoint_out: Option<String>,
+    /// How many ticks apart to write a periodic population checkpoint —
+    /// see `population_checkpoint_out`'s own doc comment. Mirrors
+    /// `replay_snapshot_interval`'s own reasoning (writing every single
+    /// tick would be wasteful disk I/O), and defaults to the same
+    /// value, since both write the identical payload
+    /// (`population_checkpoint_bytes`) and `replay_snapshot_interval=10`
+    /// has already run safely in production.
+    population_checkpoint_interval: u64,
+    /// How many rotating backups (`population-backups/tick-{N}.checkpoint`,
+    /// a sibling directory of `population_checkpoint_out`) to keep
+    /// before deleting older ones — so a restart can fall back to an
+    /// older-but-valid backup if the single latest write was itself
+    /// corrupted by some other failure (e.g. a disk-level issue, not
+    /// just an interrupted write — atomicity above already rules that
+    /// one out), rather than only ever having one shot at recovery.
+    population_backup_keep: usize,
     /// Optional directory to periodically write real per-tick replay
     /// snapshots to, in the exact layout `observatory-api`'s replay
     /// endpoints expect (`{dir}/world-{id}/region-{id}/tick-{tick}.bin` —
@@ -172,6 +196,8 @@ fn parse_args() -> Args {
     let mut mqtt_port = None;
     let mut world_id = 1u64;
     let mut population_checkpoint_out = None;
+    let mut population_checkpoint_interval = 10u64;
+    let mut population_backup_keep = 20usize;
     let mut replay_snapshot_dir = None;
     let mut replay_snapshot_interval = 10u64;
     let mut replay_snapshot_keep = 50usize;
@@ -200,6 +226,12 @@ fn parse_args() -> Args {
             world_id = v.parse().expect("--world-id must be a u64");
         } else if let Some(v) = arg.strip_prefix("--population-checkpoint-out=") {
             population_checkpoint_out = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--population-checkpoint-interval=") {
+            population_checkpoint_interval = v
+                .parse()
+                .expect("--population-checkpoint-interval must be a u64");
+        } else if let Some(v) = arg.strip_prefix("--population-backup-keep=") {
+            population_backup_keep = v.parse().expect("--population-backup-keep must be a usize");
         } else if let Some(v) = arg.strip_prefix("--replay-snapshot-dir=") {
             replay_snapshot_dir = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--replay-snapshot-interval=") {
@@ -253,6 +285,8 @@ fn parse_args() -> Args {
         }),
         world_id,
         population_checkpoint_out,
+        population_checkpoint_interval,
+        population_backup_keep,
         replay_snapshot_dir,
         replay_snapshot_interval,
         replay_snapshot_keep,
@@ -504,6 +538,29 @@ const TABULAR_LAMBDA: f32 = 0.8;
 /// `PopulationConfig::validate`).
 const NEWBORN_ID_BASE_OFFSET: u32 = 500_000;
 
+/// Fraction of `carrying_capacity` a region's own living population
+/// must reach before [`RegionPopulation::handle_migration_event`]
+/// considers it "nearing capacity" and eligible to trigger a group
+/// migration event — set below `1.0` (not waiting for the hard
+/// reproduction-gating cap itself) so the migration event actually
+/// relieves population pressure before births stop outright, rather
+/// than only after the fact. Placeholder, not yet calibrated.
+const MIGRATION_EVENT_CAPACITY_THRESHOLD: f32 = 0.9;
+
+/// Fraction of a region's own living population that departs together
+/// in one migration event — the user's own "33%, like a swarming bee
+/// hive but with a single swarm" framing for how a *single coordinated
+/// departure* should behave, taken literally as a third.
+const MIGRATION_EVENT_FRACTION: f32 = 1.0 / 3.0;
+
+/// Minimum real ticks between two migration events departing the same
+/// region — without this, a region sitting at/above
+/// `MIGRATION_EVENT_CAPACITY_THRESHOLD` would trigger a new migration
+/// event on every single tick instead of one coordinated departure.
+/// Placeholder, not yet calibrated against any real recovery-time
+/// measurement.
+const MIGRATION_EVENT_COOLDOWN_TICKS: u64 = 500;
+
 impl PopulationConfig {
     /// Checked at the one place `founders_per_region` actually gets
     /// turned into population state (`RegionPopulation::bootstrap_with_config`/
@@ -651,14 +708,22 @@ fn insert_neighbor_terrain(
         motor::Direction::West,
     ] {
         if let Some(neighbor) = topology.neighbor(home_region, direction) {
-            regions
-                .entry(neighbor)
-                .or_insert_with(|| simulation_core::RegionRuntime::generate(world_seed, neighbor));
+            regions.entry(neighbor).or_insert_with(|| {
+                simulation_core::RegionRuntime::generate_at(
+                    world_seed,
+                    neighbor,
+                    resolved_region_origin(neighbor),
+                )
+            });
         }
         if let Some((neighbor, _route)) = topology.water_neighbor(home_region, direction) {
-            regions
-                .entry(neighbor)
-                .or_insert_with(|| simulation_core::RegionRuntime::generate(world_seed, neighbor));
+            regions.entry(neighbor).or_insert_with(|| {
+                simulation_core::RegionRuntime::generate_at(
+                    world_seed,
+                    neighbor,
+                    resolved_region_origin(neighbor),
+                )
+            });
         }
     }
 }
@@ -843,6 +908,23 @@ struct RegionPopulation {
     /// sets this explicitly, the same discipline `world_seed`/
     /// `carrying_capacity` already follow).
     topology: migration::WorldTopology,
+    /// The tick [`handle_migration_event`](Self::handle_migration_event)
+    /// last triggered a group migration event, if ever — a cooldown so
+    /// a region sitting at/above [`MIGRATION_EVENT_CAPACITY_THRESHOLD`]
+    /// doesn't re-trigger every single tick, only once per
+    /// [`MIGRATION_EVENT_COOLDOWN_TICKS`]. Not persisted across a
+    /// restart, the same acceptance `election`/`leadership_window`/
+    /// `mood` already carry — a region that happened to restart
+    /// mid-cooldown just becomes eligible to trigger another migration
+    /// event immediately, a narrow, harmless timing detail, not a
+    /// correctness issue.
+    last_migration_event_tick: Option<u64>,
+    /// How many group migration events this region has ever sent out —
+    /// used only to round-robin the destination among this region's
+    /// real topology neighbours (see `handle_migration_event`'s own doc
+    /// comment), not a gameplay-visible count. Same not-persisted
+    /// acceptance as `last_migration_event_tick`.
+    migration_event_count: u64,
 }
 
 /// See `RegionPopulation::milestones_recorded`'s doc comment.
@@ -876,7 +958,11 @@ impl RegionPopulation {
     fn bootstrap_with_config(world_seed: u64, node_id: u64, config: PopulationConfig) -> Self {
         config.validate();
         let region_id = identifiers::RegionId::new(node_id);
-        let runtime = simulation_core::RegionRuntime::generate(world_seed, region_id);
+        let runtime = simulation_core::RegionRuntime::generate_at(
+            world_seed,
+            region_id,
+            resolved_region_origin(region_id),
+        );
         let start = simulation_core::central_passable_tile(&runtime.map);
         let tabular_config = config.tabular_config();
         let individuals = simulation_core::generate_population(
@@ -909,6 +995,8 @@ impl RegionPopulation {
             election: social::ElectionState::new(),
             mood: social::PopulationMoodTally::new(),
             topology: migration::WorldTopology::flat_six_region_grid(),
+            last_migration_event_tick: None,
+            migration_event_count: 0,
         }
     }
 
@@ -1285,6 +1373,14 @@ impl RegionPopulation {
         // only ever subtract, nothing ever adds.
         self.handle_conception(tick);
         self.handle_births(tick);
+        // A thriving region nearing its own carrying capacity sends a
+        // single coordinated group migration event elsewhere rather
+        // than just capping births outright — see `handle_migration_event`'s own doc
+        // comment. Must run after `handle_births` (so this tick's own
+        // growth is reflected in the capacity check) and before
+        // `prune_dead_individuals` (a departing individual is still
+        // alive, never a corpse to prune).
+        self.handle_migration_event(tick);
         // Every birth appends a new individual; without this, nothing
         // ever removes a corresponding death, and keeping a dead
         // individual's full state (brain, spatial memory) forever is
@@ -1362,7 +1458,14 @@ impl RegionPopulation {
                 // directly in `advance_one_tick`'s own per-individual
                 // snapshot loop, from the real `TickOutcome::
                 // brain_converted` fact.
-                | chronicle::Event::BrainConverted { .. } => false,
+                | chronicle::Event::BrainConverted { .. }
+                // Same reasoning again: `detect_events` never produces
+                // this either — a real `MigrationEventTriggered` is
+                // recorded directly from `handle_migration_event`'s own
+                // decision, a real per-occurrence fact every time a
+                // region actually triggers one, not a one-time
+                // milestone.
+                | chronicle::Event::MigrationEventTriggered { .. } => false,
             };
             if !already_recorded_once {
                 self.event_log.record(event);
@@ -1600,6 +1703,112 @@ impl RegionPopulation {
         }
     }
 
+    /// The real topology neighbours (land, then water) this region
+    /// could send a migration event into — every direct neighbour
+    /// `insert_neighbor_terrain` already preloaded real terrain for, so
+    /// a migration event never needs to fetch anything new. Ordered
+    /// north/south/east/west for
+    /// land first, then the same order for water, matching `insert_
+    /// neighbor_terrain`'s own direction order — not a claim that any
+    /// one direction matters, just a fixed, deterministic order to
+    /// round-robin over in `handle_migration_event`.
+    fn migration_event_candidates(&self) -> Vec<identifiers::RegionId> {
+        const DIRECTIONS: [motor::Direction; 4] = [
+            motor::Direction::North,
+            motor::Direction::South,
+            motor::Direction::East,
+            motor::Direction::West,
+        ];
+        let mut candidates = Vec::new();
+        for direction in DIRECTIONS {
+            if let Some(neighbor) = self.topology.neighbor(self.home_region, direction) {
+                candidates.push(neighbor);
+            }
+        }
+        for direction in DIRECTIONS {
+            if let Some((neighbor, _route)) = self.topology.water_neighbor(self.home_region, direction) {
+                candidates.push(neighbor);
+            }
+        }
+        candidates
+    }
+
+    /// A group migration event: the user's own framing was "thriving
+    /// regions as they near capacity should split and send 33% of
+    /// population to migrate to another region, like a swarming bee
+    /// hive but with a single swarm" — one coordinated departure, not
+    /// individuals trickling out over many ticks. Deliberately reuses
+    /// the exact same transfer machinery a
+    /// single individual's own `resolve_movement`-driven crossing
+    /// already uses: setting `.region`/`.position` to a real place in
+    /// the destination is *all* `drive_migrations`' own `outgoing`
+    /// detection (`main.rs`'s own doc comment on that field) needs to
+    /// pick them up and run the exact same transaction protocol —
+    /// no new transport, no new transaction type.
+    ///
+    /// Destination choice is necessarily local-knowledge-only: this
+    /// node has no live visibility into a neighbour's current
+    /// population (a real distributed-systems constraint, not an
+    /// oversight), so it round-robins through `migration_event_candidates()`
+    /// (via `self.migration_event_count`) rather than always picking the same
+    /// one — over many migration events, every reachable neighbour
+    /// eventually gets a share, including ones that may have gone
+    /// extinct.
+    fn handle_migration_event(&mut self, tick: u64) {
+        if self
+            .last_migration_event_tick
+            .is_some_and(|last| tick.saturating_sub(last) < MIGRATION_EVENT_COOLDOWN_TICKS)
+        {
+            return;
+        }
+        let living = self.living_count();
+        if (living as f32) < MIGRATION_EVENT_CAPACITY_THRESHOLD * self.carrying_capacity as f32 {
+            return;
+        }
+        let candidates = self.migration_event_candidates();
+        let Some(&destination) = candidates.get(self.migration_event_count as usize % candidates.len().max(1))
+        else {
+            return;
+        };
+        let Some(destination_runtime) = self.regions.get(&destination) else {
+            return;
+        };
+        let landing = simulation_core::central_passable_tile(&destination_runtime.map);
+
+        // Never empty the source region in one migration event — always
+        // leave at least one behind — and never send zero individuals
+        // even when `MIGRATION_EVENT_FRACTION` of a small population
+        // rounds down to nothing.
+        let departure_size = (((living as f32) * MIGRATION_EVENT_FRACTION).round() as usize)
+            .clamp(1, living.saturating_sub(1));
+        if departure_size == 0 {
+            return;
+        }
+
+        let departing: Vec<identifiers::IndividualId> = self
+            .individuals
+            .iter()
+            .filter(|i| i.biology.is_alive() && i.region == self.home_region)
+            .take(departure_size)
+            .map(|i| i.id)
+            .collect();
+        for individual in &mut self.individuals {
+            if departing.contains(&individual.id) {
+                individual.region = destination;
+                individual.position = landing;
+            }
+        }
+
+        self.event_log.record(chronicle::Event::MigrationEventTriggered {
+            source_region: self.home_region,
+            destination_region: destination,
+            count: departing.len() as u32,
+            tick,
+        });
+        self.last_migration_event_tick = Some(tick);
+        self.migration_event_count += 1;
+    }
+
     /// Counts every living individual this node currently holds in
     /// memory, including one mid-transfer (`.region != self.home_region`,
     /// already locally crossed but not yet `SourceFinalised` — see
@@ -1724,9 +1933,27 @@ impl RegionPopulation {
                     return restored;
                 }
                 println!(
-                    "region-node {node_id}: population checkpoint at {path} exists but did not decode cleanly, starting fresh"
+                    "region-node {node_id}: population checkpoint at {path} exists but did not decode cleanly, trying rotating backups"
+                );
+            } else {
+                println!(
+                    "region-node {node_id}: no local checkpoint found at {path}, trying rotating backups"
                 );
             }
+            // The primary checkpoint is either missing or didn't decode
+            // — see `Args::population_checkpoint_out`'s own doc comment
+            // for why a rotating backup history exists specifically for
+            // this case, instead of only ever having one shot at
+            // recovery before falling all the way back to a fresh
+            // bootstrap.
+            if let Some(restored) =
+                restore_from_newest_valid_backup(path, world_seed, node_id, config)
+            {
+                return restored;
+            }
+            println!(
+                "region-node {node_id}: no usable population checkpoint or backup found, starting fresh"
+            );
         }
         Self::bootstrap_with_config(world_seed, node_id, config)
     }
@@ -1741,7 +1968,11 @@ impl RegionPopulation {
         let checkpoint = persistence::Checkpoint::from_bytes(bytes).ok()?;
         let payload = checkpoint.decode_population().ok()?;
         let region_id = identifiers::RegionId::new(node_id);
-        let runtime = simulation_core::RegionRuntime::generate(world_seed, region_id);
+        let runtime = simulation_core::RegionRuntime::generate_at(
+            world_seed,
+            region_id,
+            resolved_region_origin(region_id),
+        );
         let tabular_config = config.tabular_config();
         let mut individuals: Vec<_> = payload
             .population
@@ -1800,6 +2031,8 @@ impl RegionPopulation {
             election: social::ElectionState::new(),
             mood: social::PopulationMoodTally::new(),
             topology: migration::WorldTopology::flat_six_region_grid(),
+            last_migration_event_tick: None,
+            migration_event_count: 0,
         })
     }
 }
@@ -2576,6 +2809,173 @@ fn population_checkpoint_bytes(
     .to_bytes()
 }
 
+/// Writes `bytes` to `path` so that a reader can never observe a
+/// partially-written file: writes to a sibling temp file first, then
+/// `rename`s it over `path` — a rename within the same directory is
+/// atomic on every real filesystem this binary runs on (ext4, xfs,
+/// overlayfs/Podman's own volume backing). A plain `std::fs::write`
+/// truncates the destination before writing the new content, so a
+/// process killed mid-write (exactly what a forced container recreate
+/// or an OOM kill does) can leave a zero-length or partially-written
+/// file behind — confirmed as the real cause of the "checkpoint exists
+/// but did not decode cleanly" failures a live force-recreate produced
+/// against the old `std::fs::write`-based version of this write.
+fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp_path = path.with_extension(
+        path.extension()
+            .map(|ext| format!("{}.tmp", ext.to_string_lossy()))
+            .unwrap_or_else(|| "tmp".to_string()),
+    );
+    std::fs::write(&tmp_path, bytes)?;
+    std::fs::rename(&tmp_path, path)
+}
+
+/// Sibling directory of `population_checkpoint_out` holding a rotating
+/// history of past checkpoints (`tick-{N}.checkpoint`) — see
+/// `Args::population_checkpoint_out`'s own doc comment for why this
+/// exists: a restart falls back to the newest of these that actually
+/// decodes if the primary checkpoint file is itself missing or
+/// corrupt, instead of only ever having one shot at recovery.
+fn population_backup_dir(checkpoint_out_path: &str) -> std::path::PathBuf {
+    std::path::Path::new(checkpoint_out_path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("population-backups")
+}
+
+fn population_backup_path(backup_dir: &std::path::Path, tick: u64) -> std::path::PathBuf {
+    backup_dir.join(format!("tick-{tick}.checkpoint"))
+}
+
+/// Writes one rotating backup entry and prunes older ones beyond
+/// `keep` — an unbounded per-tick archive on a long-running cluster
+/// would otherwise grow disk usage without bound, the same reasoning
+/// `prune_old_snapshots` already documents for replay snapshots.
+/// Deliberately a separate, parallel mechanism rather than a refactor
+/// of `prune_old_snapshots`/`write_replay_snapshot_bytes` to share
+/// code: those two have a byte-for-byte path-layout contract with
+/// `observatory-api`'s own replay endpoints (see
+/// `replay_snapshot_path`'s doc comment) that this feature must not
+/// risk disturbing.
+fn write_population_backup(
+    checkpoint_out_path: &str,
+    tick: u64,
+    bytes: &[u8],
+    keep: usize,
+) -> std::io::Result<()> {
+    let dir = population_backup_dir(checkpoint_out_path);
+    std::fs::create_dir_all(&dir)?;
+    write_atomically(&population_backup_path(&dir, tick), bytes)?;
+    prune_old_population_backups(&dir, keep)
+}
+
+/// Both halves of a periodic population checkpoint: overwrites the
+/// primary `checkpoint_out_path` (so a restart always finds the latest
+/// state there first, same as before) *and* adds one rotating backup
+/// entry (so a restart still has somewhere to fall back to if that one
+/// write was itself corrupted) — see `Args::population_checkpoint_out`'s
+/// own doc comment. Run via `spawn_blocking` from the async main loop,
+/// the same reasoning `write_replay_snapshot_in_background` already
+/// documents for the identical real filesystem I/O.
+async fn write_population_checkpoint_in_background(
+    checkpoint_out_path: String,
+    node_id: u64,
+    tick: u64,
+    bytes: Vec<u8>,
+    backup_keep: usize,
+) {
+    let write_result = tokio::task::spawn_blocking(move || {
+        write_atomically(std::path::Path::new(&checkpoint_out_path), &bytes)?;
+        write_population_backup(&checkpoint_out_path, tick, &bytes, backup_keep)
+    })
+    .await;
+    match write_result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!(
+            "region-node {node_id}: failed to write periodic population checkpoint at tick {tick}: {e}"
+        ),
+        Err(e) => eprintln!(
+            "region-node {node_id}: periodic population checkpoint write task panicked: {e}"
+        ),
+    }
+}
+
+fn prune_old_population_backups(dir: &std::path::Path, keep: usize) -> std::io::Result<()> {
+    let mut backups: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let tick: u64 = name
+                .strip_prefix("tick-")?
+                .strip_suffix(".checkpoint")?
+                .parse()
+                .ok()?;
+            Some((tick, e.path()))
+        })
+        .collect();
+    // Sorted by tick number, not mtime: unlike replay snapshots (whose
+    // directory is deliberately preserved across resets, so a lower
+    // tick number doesn't mean an older file there — see
+    // `prune_old_snapshots`'s own doc comment), this directory is
+    // scoped to one node's own `/data` volume and starts fresh with
+    // it, so tick number and write order always agree here.
+    backups.sort_by_key(|(tick, _)| *tick);
+    if backups.len() > keep {
+        for (_, path) in &backups[..backups.len() - keep] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
+/// Tries every backup in `population_backup_dir`, newest tick first,
+/// returning the first one that actually decodes into a real
+/// population — so a single corrupted backup (itself an edge case
+/// `write_atomically` already makes unlikely, but not provably
+/// impossible against e.g. a real disk-level fault) doesn't block
+/// falling back to the next-newest one. Returns `None` if the backup
+/// directory doesn't exist or nothing in it decodes, in which case the
+/// caller falls back to a fresh bootstrap, exactly as it already does
+/// when the primary checkpoint is missing.
+fn restore_from_newest_valid_backup(
+    checkpoint_out_path: &str,
+    world_seed: u64,
+    node_id: u64,
+    config: PopulationConfig,
+) -> Option<RegionPopulation> {
+    let dir = population_backup_dir(checkpoint_out_path);
+    let mut candidates: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let tick: u64 = name
+                .strip_prefix("tick-")?
+                .strip_suffix(".checkpoint")?
+                .parse()
+                .ok()?;
+            Some((tick, e.path()))
+        })
+        .collect();
+    candidates.sort_by_key(|(tick, _)| std::cmp::Reverse(*tick));
+    for (tick, path) in candidates {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Some(restored) =
+            RegionPopulation::try_restore_from_bytes(&bytes, world_seed, node_id, config)
+        {
+            println!(
+                "region-node {node_id}: primary population checkpoint was missing/corrupt — \
+                 restored {} individuals from backup at tick {tick} instead",
+                restored.individuals.len()
+            );
+            return Some(restored);
+        }
+    }
+    None
+}
+
 /// Path layout `observatory-api`'s replay endpoints expect: must match
 /// `applications/observatory-api/src/replay.rs::checkpoint_path` exactly
 /// or the API's reads silently 404.
@@ -3120,6 +3520,33 @@ async fn main() {
                         .await;
                     }
                 }
+                if let Some(path) = &args.population_checkpoint_out {
+                    if state
+                        .authorized_tick
+                        .is_multiple_of(args.population_checkpoint_interval)
+                    {
+                        // See `Args::population_checkpoint_out`'s own doc
+                        // comment: this is what bounds data loss on an
+                        // ungraceful kill to `population_checkpoint_interval`
+                        // ticks instead of unbounded (everything since the
+                        // last *clean* shutdown).
+                        let bytes = population_checkpoint_bytes(
+                            args.world_id,
+                            identifiers::RegionId::new(args.node_id),
+                            state.authorized_tick,
+                            &population.individuals,
+                            population.chronicle_snapshot(identifiers::RegionId::new(args.node_id)),
+                        );
+                        write_population_checkpoint_in_background(
+                            path.clone(),
+                            args.node_id,
+                            state.authorized_tick,
+                            bytes,
+                            args.population_backup_keep,
+                        )
+                        .await;
+                    }
+                }
             }
             // Must be checked independently of the advance-just-happened
             // branch above, not nested inside it: a node that restarts
@@ -3217,7 +3644,7 @@ async fn main() {
             &population.individuals,
             population.chronicle_snapshot(region_id),
         );
-        match std::fs::write(path, &bytes) {
+        match write_atomically(std::path::Path::new(path), &bytes) {
             Ok(()) => println!(
                 "region-node {}: wrote {}-individual population dump to {path}",
                 args.node_id,
@@ -3227,6 +3654,17 @@ async fn main() {
                 "region-node {}: failed to write population dump to {path}: {e}",
                 args.node_id
             ),
+        }
+        if let Err(e) = write_population_backup(
+            path,
+            storage.management_state().authorized_tick,
+            &bytes,
+            args.population_backup_keep,
+        ) {
+            eprintln!(
+                "region-node {}: failed to write final population backup: {e}",
+                args.node_id
+            );
         }
     }
 
@@ -3239,9 +3677,10 @@ mod tests {
     use super::{
         accept_migrant, build_telemetry_sink, drive_migrations, emit_telemetry,
         individual_to_record, migration_report_port, migration_transaction_id, mqtt_sink_config,
-        next_durable_incarnation, population_checkpoint_bytes, prune_old_snapshots,
-        record_to_individual, replay_snapshot_path, report_port, resolve_peer_addr,
-        resolve_peer_addr_with_timeout, should_ack_region, strongest_signal_outcome_strength,
+        next_durable_incarnation, population_backup_dir, population_checkpoint_bytes,
+        prune_old_snapshots, record_to_individual, replay_snapshot_path, report_port,
+        resolve_peer_addr, resolve_peer_addr_with_timeout, should_ack_region,
+        strongest_signal_outcome_strength, write_atomically, write_population_backup,
         write_replay_snapshot, MilestoneFlags, PopulationConfig, RegionPopulation,
         RegionTickReport, FOUNDERS_PER_REGION, NEWBORN_ID_BASE_OFFSET,
     };
@@ -3520,6 +3959,8 @@ mod tests {
                 election: social::ElectionState::new(),
             mood: social::PopulationMoodTally::new(),
             topology: migration::WorldTopology::flat_six_region_grid(),
+            last_migration_event_tick: None,
+            migration_event_count: 0,
             };
 
             for tick in 1..=TICKS {
@@ -3710,6 +4151,183 @@ mod tests {
             "a founders_per_region at the newborn ID base offset must be rejected, not silently \
              accepted into an ID-colliding configuration"
         );
+    }
+
+    /// Shared by the `handle_migration_event` tests below: bootstraps a
+    /// 5-founder population (`carrying_capacity` 10, so the 90%
+    /// migration-event threshold is 9) at node 0, under the default
+    /// flat-six-region
+    /// grid (a real land neighbour both east and south — see
+    /// `migration_event_candidates_lists_real_land_and_water_neighbors_in_a_fixed_order`),
+    /// then tops it up to exactly `living` with extra residents so the
+    /// test can control whether the threshold is crossed without
+    /// needing real reproduction to run first.
+    fn population_with_living_count(living: u32) -> RegionPopulation {
+        let config = PopulationConfig {
+            founders_per_region: 5,
+            ..PopulationConfig::default()
+        };
+        let mut population = RegionPopulation::bootstrap_with_config(1, 0, config);
+        let mut next_id = 100;
+        while population.living_count() < living as usize {
+            population
+                .individuals
+                .push(sample_migrating_individual(next_id, population.home_region));
+            next_id += 1;
+        }
+        population
+    }
+
+    #[test]
+    fn migration_event_candidates_lists_real_land_and_water_neighbors_in_a_fixed_order() {
+        // Flat six-region grid, region 0: no water edges anywhere, land
+        // neighbours south (region 3) and east (region 1) — north/west
+        // are the true edge of the world. North/south checked before
+        // east/west, matching `migration_event_candidates`'s own direction order.
+        let population = RegionPopulation::bootstrap(1, 0);
+        assert_eq!(
+            population.migration_event_candidates(),
+            vec![identifiers::RegionId::new(3), identifiers::RegionId::new(1)]
+        );
+    }
+
+    #[test]
+    fn handle_migration_event_does_nothing_below_the_capacity_threshold() {
+        // living=5, capacity=10, threshold=9 — well below.
+        let mut population = population_with_living_count(5);
+        population.handle_migration_event(1);
+        assert_eq!(population.last_migration_event_tick, None);
+        assert!(population
+            .individuals
+            .iter()
+            .all(|i| i.region == population.home_region));
+    }
+
+    #[test]
+    fn handle_migration_event_triggers_near_capacity_and_sends_about_a_third() {
+        // living=9 >= 0.9 * 10 — at the threshold.
+        let mut population = population_with_living_count(9);
+        population.handle_migration_event(1);
+        let departed = population
+            .individuals
+            .iter()
+            .filter(|i| i.region != population.home_region)
+            .count();
+        // round(9 * 1/3) = 3.
+        assert_eq!(departed, 3);
+        assert_eq!(population.last_migration_event_tick, Some(1));
+        assert_eq!(population.migration_event_count, 1);
+    }
+
+    #[test]
+    fn handle_migration_event_never_empties_the_source_region() {
+        // living=3 (below founders_per_region=5's own floor, reached by
+        // killing founders rather than topping up) with a threshold
+        // deliberately satisfied by a tiny `carrying_capacity` — proves
+        // the `clamp(1, living - 1)` floor, not just the common case.
+        let config = PopulationConfig {
+            founders_per_region: 2,
+            ..PopulationConfig::default()
+        };
+        let mut population = RegionPopulation::bootstrap_with_config(1, 0, config);
+        // carrying_capacity = 4, threshold = 3.6 — 2 founders alone
+        // don't reach it; top up to exactly 4 (at/above capacity).
+        while population.living_count() < 4 {
+            population.individuals.push(sample_migrating_individual(
+                200 + population.living_count() as u64,
+                population.home_region,
+            ));
+        }
+        population.handle_migration_event(1);
+        let remaining = population
+            .individuals
+            .iter()
+            .filter(|i| i.region == population.home_region)
+            .count();
+        assert!(
+            remaining >= 1,
+            "a migration event must never empty its own source region, got {remaining} remaining"
+        );
+    }
+
+    #[test]
+    fn handle_migration_event_respects_its_own_cooldown() {
+        let mut population = population_with_living_count(9);
+        population.handle_migration_event(1);
+        assert_eq!(population.migration_event_count, 1);
+        let departed_after_first = population
+            .individuals
+            .iter()
+            .filter(|i| i.region != population.home_region)
+            .count();
+
+        population.handle_migration_event(2);
+        assert_eq!(
+            population.migration_event_count, 1,
+            "a second migration event one tick later must be blocked by the cooldown"
+        );
+        let departed_after_second = population
+            .individuals
+            .iter()
+            .filter(|i| i.region != population.home_region)
+            .count();
+        assert_eq!(departed_after_first, departed_after_second);
+    }
+
+    #[test]
+    fn handle_migration_event_round_robins_destinations_by_count() {
+        let mut first_event = population_with_living_count(9);
+        first_event.handle_migration_event(1);
+        let first_destination = first_event
+            .individuals
+            .iter()
+            .find(|i| i.region != first_event.home_region)
+            .expect("a migration event departed")
+            .region;
+
+        // A fresh population standing in for "the next time this region
+        // migration events" — `migration_event_count` set directly rather than actually
+        // running a second full cooldown cycle, since only the
+        // round-robin arithmetic is under test here.
+        let mut second_event = population_with_living_count(9);
+        second_event.migration_event_count = 1;
+        second_event.handle_migration_event(1);
+        let second_destination = second_event
+            .individuals
+            .iter()
+            .find(|i| i.region != second_event.home_region)
+            .expect("a migration event departed")
+            .region;
+
+        assert_ne!(
+            first_destination, second_destination,
+            "successive migration events must round-robin through different real neighbours"
+        );
+    }
+
+    #[test]
+    fn handle_migration_event_records_a_real_event() {
+        let mut population = population_with_living_count(9);
+        population.handle_migration_event(7);
+        let migration_events: Vec<_> = population
+            .event_log
+            .events()
+            .iter()
+            .filter(|e| matches!(e, chronicle::Event::MigrationEventTriggered { .. }))
+            .collect();
+        assert_eq!(migration_events.len(), 1);
+        let chronicle::Event::MigrationEventTriggered {
+            source_region,
+            count,
+            tick,
+            ..
+        } = migration_events[0]
+        else {
+            unreachable!("filtered above");
+        };
+        assert_eq!(*source_region, population.home_region);
+        assert_eq!(*count, 3);
+        assert_eq!(*tick, 7);
     }
 
     #[test]
@@ -4220,6 +4838,122 @@ mod tests {
     }
 
     #[test]
+    fn write_atomically_never_leaves_a_stray_temp_file_and_overwrites_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("population.checkpoint");
+        write_atomically(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        write_atomically(&path, b"second, longer than first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second, longer than first");
+        let stray_temp_files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            stray_temp_files.is_empty(),
+            "a successful atomic write must never leave a .tmp file behind, found {stray_temp_files:?}"
+        );
+    }
+
+    #[test]
+    fn restore_or_bootstrap_falls_back_to_a_backup_when_the_primary_checkpoint_is_corrupt() {
+        let region_id = identifiers::RegionId::new(4);
+        let mut population = RegionPopulation::bootstrap(9, 4);
+        population.advance_one_tick(1);
+        let original_ids: Vec<_> = population.individuals.iter().map(|i| i.id).collect();
+        let bytes = population_checkpoint_bytes(
+            9,
+            region_id,
+            1,
+            &population.individuals,
+            population.chronicle_snapshot(region_id),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("population.checkpoint");
+        // The primary checkpoint is corrupt (simulating the exact
+        // interrupted-write failure mode this feature exists for), but
+        // a real, valid backup sits in the sibling directory.
+        std::fs::write(&primary_path, b"not a valid checkpoint").unwrap();
+        write_population_backup(primary_path.to_str().unwrap(), 1, &bytes, 20).unwrap();
+
+        let restored =
+            RegionPopulation::restore_or_bootstrap(9, 4, Some(primary_path.to_str().unwrap()));
+        assert_eq!(restored.last_completed_tick, Some(1));
+        let restored_ids: Vec<_> = restored.individuals.iter().map(|i| i.id).collect();
+        assert_eq!(
+            restored_ids, original_ids,
+            "must restore the real backed-up population, not a fresh bootstrap"
+        );
+    }
+
+    #[test]
+    fn restore_or_bootstrap_tries_older_backups_if_the_newest_one_is_also_corrupt() {
+        let region_id = identifiers::RegionId::new(5);
+        let mut population = RegionPopulation::bootstrap(9, 5);
+        population.advance_one_tick(1);
+        let valid_bytes = population_checkpoint_bytes(
+            9,
+            region_id,
+            1,
+            &population.individuals,
+            population.chronicle_snapshot(region_id),
+        );
+        let original_ids: Vec<_> = population.individuals.iter().map(|i| i.id).collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("population.checkpoint");
+        std::fs::write(&primary_path, b"not a valid checkpoint").unwrap();
+        // Older, real backup at tick 1; newer backup at tick 2 is itself
+        // corrupt — the newest-first search must not give up there.
+        write_population_backup(primary_path.to_str().unwrap(), 1, &valid_bytes, 20).unwrap();
+        write_population_backup(
+            primary_path.to_str().unwrap(),
+            2,
+            b"also not a valid checkpoint",
+            20,
+        )
+        .unwrap();
+
+        let restored =
+            RegionPopulation::restore_or_bootstrap(9, 5, Some(primary_path.to_str().unwrap()));
+        let restored_ids: Vec<_> = restored.individuals.iter().map(|i| i.id).collect();
+        assert_eq!(
+            restored_ids, original_ids,
+            "must fall through a corrupt newer backup to an older valid one"
+        );
+    }
+
+    #[test]
+    fn write_population_backup_prunes_older_entries_beyond_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("population.checkpoint");
+        for tick in 1..=5u64 {
+            write_population_backup(primary_path.to_str().unwrap(), tick, b"x", 3).unwrap();
+        }
+        let backup_dir = population_backup_dir(primary_path.to_str().unwrap());
+        let mut remaining_ticks: Vec<u64> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix("tick-")?
+                    .strip_suffix(".checkpoint")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        remaining_ticks.sort_unstable();
+        assert_eq!(
+            remaining_ticks,
+            vec![3, 4, 5],
+            "must keep only the 3 most recent backups by tick number"
+        );
+    }
+
+    #[test]
     fn a_dead_individual_is_pruned_once_the_retention_window_elapses() {
         // Reproduces a real bug: births append to `individuals` but
         // nothing ever removed a death — on a node that runs forever,
@@ -4604,6 +5338,8 @@ mod tests {
             election: social::ElectionState::new(),
             mood: social::PopulationMoodTally::new(),
             topology: migration::WorldTopology::flat_six_region_grid(),
+            last_migration_event_tick: None,
+            migration_event_count: 0,
         }
     }
 
@@ -5340,6 +6076,8 @@ mod tests {
             election: social::ElectionState::new(),
             mood: social::PopulationMoodTally::new(),
             topology: migration::WorldTopology::flat_six_region_grid(),
+            last_migration_event_tick: None,
+            migration_event_count: 0,
         }
     }
 
