@@ -4,3 +4,6 @@ platforms/esp32/
 .claude/
 tasks/
 *.md
+
+# Local infrastructure endpoints
+/servers.local.env

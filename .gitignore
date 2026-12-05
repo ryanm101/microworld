@@ -10,3 +10,6 @@ platforms/esp32/.embuild
 # (writer) and deployments/observability/compose.yaml (reader) for real
 # per-tick replay snapshots — see the comments in both compose files.
 /data/replay-snapshots/
+
+# Local infrastructure endpoints
+/servers.local.env
