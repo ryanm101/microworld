@@ -22,13 +22,27 @@ pub struct FertilityConfig {
     pub min_fertility_trait: f32,
     /// How many ticks a pregnancy lasts before birth is possible.
     pub gestation_ticks: u64,
+    /// Minimum age, in ticks, *both* parents must have reached before
+    /// they can conceive — see `can_conceive`'s own doc comment for why
+    /// this exists (a real human-timeline recalibration found no
+    /// maturity gate existed at all: a newborn could conceive the tick
+    /// after birth).
+    pub min_reproductive_age_ticks: f32,
 }
 
 impl Default for FertilityConfig {
+    /// Human-scale calibration, at this project's 1-tick≈10-minute /
+    /// 144-ticks≈1-day convention (1 year ≈ 52,596 ticks): 9-month
+    /// gestation (270 days, 9 thirty-day months — `38_880` ticks) and a
+    /// 16-year reproductive maturity age (`841_536` ticks). Replaces the
+    /// original 2,000-tick (≈14-day) gestation and no-maturity-gate-at-
+    /// all placeholder, which made no sense once paired with
+    /// `LifespanRange::default()`'s human-scale lifespan.
     fn default() -> Self {
         Self {
             min_fertility_trait: 0.3,
-            gestation_ticks: 2_000,
+            gestation_ticks: 38_880,
+            min_reproductive_age_ticks: 16.0 * 52_596.0,
         }
     }
 }
@@ -41,6 +55,8 @@ impl Default for FertilityConfig {
 pub enum ReproductionError {
     #[error("one or both parents are below the minimum fertility threshold")]
     BelowFertilityThreshold,
+    #[error("one or both parents are below the minimum reproductive age")]
+    TooYoungToConceive,
     #[error("the mother is already pregnant")]
     AlreadyPregnant,
     #[error("either parent is dead")]
@@ -53,14 +69,24 @@ pub enum ReproductionError {
 }
 
 /// Whether two parents are currently eligible to conceive. Checks
-/// fertility trait thresholds, that neither parent is dead, and that
-/// the mother isn't already pregnant — it does not mutate anything.
+/// fertility trait thresholds, minimum reproductive age, that neither
+/// parent is dead, and that the mother isn't already pregnant — it does
+/// not mutate anything.
+///
+/// The age check is a real gap a human-timeline recalibration found: a
+/// newborn (age zero) could conceive the very next tick, with nothing
+/// anywhere enforcing a maturity period. `mother_age_ticks`/
+/// `father_age_ticks` come from each parent's own
+/// `biology::BiologicalState::age_ticks()`.
+#[allow(clippy::too_many_arguments)]
 pub fn can_conceive(
     mother_alive: bool,
     mother_pregnant: bool,
     mother_fertility_trait: f32,
+    mother_age_ticks: f32,
     father_alive: bool,
     father_fertility_trait: f32,
+    father_age_ticks: f32,
     config: &FertilityConfig,
 ) -> Result<(), ReproductionError> {
     if !mother_alive || !father_alive {
@@ -73,6 +99,11 @@ pub fn can_conceive(
         || father_fertility_trait < config.min_fertility_trait
     {
         return Err(ReproductionError::BelowFertilityThreshold);
+    }
+    if mother_age_ticks < config.min_reproductive_age_ticks
+        || father_age_ticks < config.min_reproductive_age_ticks
+    {
+        return Err(ReproductionError::TooYoungToConceive);
     }
     Ok(())
 }
@@ -166,7 +197,12 @@ pub fn give_birth(
     let sex_draw = splitmix64(&mut state);
 
     let child_genome = recombine(&mother_genome, &father_genome, recombination_seed);
-    let mutated_genome = mutate(&child_genome, mutation_config, mutation_seed);
+    let mutated_genome = mutate(
+        &child_genome,
+        mutation_config,
+        lifespan_range,
+        mutation_seed,
+    );
     let traits = mutated_genome.to_traits(lifespan_range);
 
     let sex = if (sex_draw >> 40).is_multiple_of(2) {
@@ -208,21 +244,29 @@ mod tests {
         }
     }
 
+    /// A comfortably-above-`min_reproductive_age_ticks` age, used by
+    /// every test below that isn't itself testing the age gate — keeps
+    /// those tests about fertility/death/pregnancy, not age.
+    const ADULT_AGE: f32 = 1_000_000.0;
+
     #[test]
     fn two_fertile_living_unpregnant_parents_can_conceive() {
         let config = FertilityConfig::default();
-        assert_eq!(can_conceive(true, false, 0.5, true, 0.5, &config), Ok(()));
+        assert_eq!(
+            can_conceive(true, false, 0.5, ADULT_AGE, true, 0.5, ADULT_AGE, &config),
+            Ok(())
+        );
     }
 
     #[test]
     fn a_dead_parent_cannot_conceive() {
         let config = FertilityConfig::default();
         assert_eq!(
-            can_conceive(false, false, 0.5, true, 0.5, &config),
+            can_conceive(false, false, 0.5, ADULT_AGE, true, 0.5, ADULT_AGE, &config),
             Err(ReproductionError::ParentIsDead)
         );
         assert_eq!(
-            can_conceive(true, false, 0.5, false, 0.5, &config),
+            can_conceive(true, false, 0.5, ADULT_AGE, false, 0.5, ADULT_AGE, &config),
             Err(ReproductionError::ParentIsDead)
         );
     }
@@ -231,7 +275,7 @@ mod tests {
     fn an_already_pregnant_mother_cannot_conceive_again() {
         let config = FertilityConfig::default();
         assert_eq!(
-            can_conceive(true, true, 0.5, true, 0.5, &config),
+            can_conceive(true, true, 0.5, ADULT_AGE, true, 0.5, ADULT_AGE, &config),
             Err(ReproductionError::AlreadyPregnant)
         );
     }
@@ -240,12 +284,44 @@ mod tests {
     fn below_threshold_fertility_on_either_parent_blocks_conception() {
         let config = FertilityConfig::default();
         assert_eq!(
-            can_conceive(true, false, 0.0, true, 0.5, &config),
+            can_conceive(true, false, 0.0, ADULT_AGE, true, 0.5, ADULT_AGE, &config),
             Err(ReproductionError::BelowFertilityThreshold)
         );
         assert_eq!(
-            can_conceive(true, false, 0.5, true, 0.0, &config),
+            can_conceive(true, false, 0.5, ADULT_AGE, true, 0.0, ADULT_AGE, &config),
             Err(ReproductionError::BelowFertilityThreshold)
+        );
+    }
+
+    #[test]
+    fn below_minimum_reproductive_age_on_either_parent_blocks_conception() {
+        let config = FertilityConfig::default();
+        let too_young = config.min_reproductive_age_ticks - 1.0;
+        assert_eq!(
+            can_conceive(true, false, 0.5, too_young, true, 0.5, ADULT_AGE, &config),
+            Err(ReproductionError::TooYoungToConceive)
+        );
+        assert_eq!(
+            can_conceive(true, false, 0.5, ADULT_AGE, true, 0.5, too_young, &config),
+            Err(ReproductionError::TooYoungToConceive)
+        );
+    }
+
+    #[test]
+    fn exactly_the_minimum_reproductive_age_is_old_enough() {
+        let config = FertilityConfig::default();
+        assert_eq!(
+            can_conceive(
+                true,
+                false,
+                0.5,
+                config.min_reproductive_age_ticks,
+                true,
+                0.5,
+                config.min_reproductive_age_ticks,
+                &config
+            ),
+            Ok(())
         );
     }
 
