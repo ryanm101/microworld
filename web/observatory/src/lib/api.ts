@@ -300,6 +300,13 @@ function isChronicleEvent(value: unknown): value is ChronicleEvent {
         typeof payload.weights_transferred === 'boolean' &&
         typeof payload.tick === 'number'
       );
+    case 'MigrationEventTriggered':
+      return (
+        typeof payload.source_region === 'number' &&
+        typeof payload.destination_region === 'number' &&
+        typeof payload.count === 'number' &&
+        typeof payload.tick === 'number'
+      );
     default:
       return false;
   }

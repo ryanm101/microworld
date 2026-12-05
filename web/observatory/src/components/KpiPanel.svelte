@@ -38,6 +38,11 @@
     /** Real `chronicle::Event::BrainConverted` count —
      * `evolution::lifetime_conversion` actually firing, live. */
     brainConversions: number;
+    /** Real `chronicle::Event::MigrationEventTriggered` count — how
+     * many times this region, nearing its own carrying capacity, sent
+     * a group migration event elsewhere (`region-node`'s
+     * `handle_migration_event`). */
+    migrationEventsSent: number;
   };
 
   let result = $state<ApiResult<RegionKpis[]>>({ status: 'loading' });
@@ -63,6 +68,7 @@
     let friendlyContacts = 0;
     let adversarialContacts = 0;
     let brainConversions = 0;
+    let migrationEventsSent = 0;
 
     for (const event of events) {
       const [kind] = Object.keys(event) as (keyof ChronicleEvent)[];
@@ -91,6 +97,8 @@
         }
       } else if (kind === 'BrainConverted') {
         brainConversions += 1;
+      } else if (kind === 'MigrationEventTriggered') {
+        migrationEventsSent += 1;
       }
     }
 
@@ -107,6 +115,7 @@
       friendlyContacts,
       adversarialContacts,
       brainConversions,
+      migrationEventsSent,
     };
   }
 
@@ -199,6 +208,7 @@
             <th scope="col">Migrations in</th>
             <th scope="col">Contacts (friendly/adversarial)</th>
             <th scope="col">Brain refreshes</th>
+            <th scope="col">Migration events sent</th>
           </tr>
         </thead>
         <tbody>
@@ -240,6 +250,7 @@
               <td class="mono" data-testid="kpi-brain-conversions-{row.regionId}">
                 {row.brainConversions}
               </td>
+              <td class="mono" data-testid="kpi-migration-events-{row.regionId}">{row.migrationEventsSent}</td>
             </tr>
           {/each}
         </tbody>

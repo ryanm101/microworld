@@ -144,8 +144,12 @@
         ? `Tick ${tick} — a border meeting resolved peacefully and resources were traded`
         : `Tick ${tick} — a border meeting turned into a skirmish`;
     }
-    const { individual, tick } = event.BrainConverted;
-    return `Tick ${tick} — individual ${individual}'s experience was reorganized at a real life milestone`;
+    if ('BrainConverted' in event) {
+      const { individual, tick } = event.BrainConverted;
+      return `Tick ${tick} — individual ${individual}'s experience was reorganized at a real life milestone`;
+    }
+    const { count, destination_region, tick } = event.MigrationEventTriggered;
+    return `Tick ${tick} — a migration event sent ${count} individuals to region ${destination_region} to found a new settlement`;
   }
 
   onMount(() => {
