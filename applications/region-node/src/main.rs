@@ -13,9 +13,17 @@
 //! resolvable hostname (`HOST:PORT`), so the same binary works for
 //! loopback-based process tests and for container deployments where
 //! peers are addressed by service/hostname (e.g. Podman's built-in DNS).
-//! Hostname resolution retries for a few seconds at startup since a
-//! peer container's network alias may not be registered the instant
-//! this process starts.
+//! Hostname resolution retries for up to `--peer-resolve-timeout-secs`
+//! (default 120s) at startup since a peer container's network alias may
+//! not be registered the instant this process starts — a real, measured
+//! failure mode on a simultaneous cold start of a 10+ node cluster
+//! (every node resolves every other node, full mesh), where enough
+//! containers starting at once can push DNS registration past a short
+//! window even though every peer genuinely comes up within seconds.
+//! The default was raised from an original 15s after exactly that
+//! cascade took down an entire 10-node deployment: one node's resolve
+//! timeout fired, that node exited, and every other node waiting on
+//! *it* then failed its own resolve in turn.
 //!
 //! `--bootstrap` is passed to exactly one node (by convention, the
 //! lowest voter id) — it calls `Raft::initialize`, adds learners, starts
@@ -49,13 +57,11 @@ use transport::{ReliableChannel, ReliableChannelConfig};
 
 /// Resolves a peer address spec that may be an IP literal or a
 /// hostname (e.g. a container's service name). IP literals resolve
-/// instantly; hostnames are retried for a bounded window to tolerate
-/// a peer container's DNS alias not being registered yet at the
-/// instant this process starts.
-fn resolve_peer_addr(spec: &str) -> SocketAddr {
-    resolve_peer_addr_with_timeout(spec, Duration::from_secs(15))
-}
-
+/// instantly; hostnames are retried for up to `timeout` to tolerate a
+/// peer container's DNS alias not being registered yet at the instant
+/// this process starts — see this binary's module doc for why the real
+/// caller (`main`) uses `Args::peer_resolve_timeout_secs`, not a fixed
+/// value, here.
 fn resolve_peer_addr_with_timeout(spec: &str, timeout: Duration) -> SocketAddr {
     if let Ok(addr) = spec.parse::<SocketAddr>() {
         return addr;
@@ -93,6 +99,10 @@ struct Args {
     /// see `migration_bind`'s doc comment for why this can't just
     /// reuse `peers`/`--peer`'s own addresses untouched.
     migration_peers: Vec<(u64, String)>,
+    /// How long `resolve_peer_addr_with_timeout` retries a hostname
+    /// peer spec before giving up and panicking — see this binary's
+    /// module doc for why the default is 120s, not the original 15s.
+    peer_resolve_timeout_secs: u64,
     voters: Vec<u64>,
     learners: Vec<u64>,
     storage_dir: String,
@@ -186,6 +196,7 @@ fn parse_args() -> Args {
     let mut peers = Vec::new();
     let mut migration_bind = None;
     let mut migration_peers = Vec::new();
+    let mut peer_resolve_timeout_secs = 120u64;
     let mut voters = Vec::new();
     let mut learners = Vec::new();
     let mut storage_dir = None;
@@ -254,6 +265,10 @@ fn parse_args() -> Args {
                 .split_once('=')
                 .expect("--migration-peer must be ID=HOST:PORT");
             migration_peers.push((id.parse().expect("peer id must be a u64"), addr.to_string()));
+        } else if let Some(v) = arg.strip_prefix("--peer-resolve-timeout-secs=") {
+            peer_resolve_timeout_secs = v
+                .parse()
+                .expect("--peer-resolve-timeout-secs must be a u64");
         } else if let Some(v) = arg.strip_prefix("--voters=") {
             voters = v.split(',').map(|s| s.parse().unwrap()).collect();
         } else if let Some(v) = arg.strip_prefix("--learners=") {
@@ -271,6 +286,7 @@ fn parse_args() -> Args {
         peers,
         migration_bind: migration_bind.expect("--migration-bind is required"),
         migration_peers,
+        peer_resolve_timeout_secs,
         voters,
         learners,
         storage_dir: storage_dir.expect("--storage-dir is required"),
@@ -3161,7 +3177,7 @@ async fn main() {
 
     let mut udp = UdpTransport::bind(args.bind).expect("failed to bind UDP socket");
     for (peer_id, addr_spec) in &args.peers {
-        udp.register_peer(NodeId::new(*peer_id), resolve_peer_addr(addr_spec));
+        udp.register_peer(NodeId::new(*peer_id), resolve_peer_addr_with_timeout(addr_spec, Duration::from_secs(args.peer_resolve_timeout_secs)));
     }
 
     // A dedicated, unframed side-channel for `RegionTickReport`s (see
@@ -3178,7 +3194,7 @@ async fn main() {
         .expect("failed to make tick-report socket non-blocking");
     let mut report_peer_addrs = HashMap::new();
     for (peer_id, addr_spec) in &args.peers {
-        let base = resolve_peer_addr(addr_spec);
+        let base = resolve_peer_addr_with_timeout(addr_spec, Duration::from_secs(args.peer_resolve_timeout_secs));
         report_peer_addrs.insert(
             *peer_id,
             SocketAddr::new(base.ip(), report_port(base.port())),
@@ -3197,7 +3213,7 @@ async fn main() {
     let mut migration_udp =
         UdpTransport::bind(args.migration_bind).expect("failed to bind migration UDP socket");
     for (peer_id, addr_spec) in &args.migration_peers {
-        migration_udp.register_peer(NodeId::new(*peer_id), resolve_peer_addr(addr_spec));
+        migration_udp.register_peer(NodeId::new(*peer_id), resolve_peer_addr_with_timeout(addr_spec, Duration::from_secs(args.peer_resolve_timeout_secs)));
     }
     println!(
         "region-node {} migration channel listening on {}",
@@ -3221,7 +3237,7 @@ async fn main() {
         .expect("failed to make migration-report socket non-blocking");
     let mut migration_report_peer_addrs = HashMap::new();
     for (peer_id, addr_spec) in &args.peers {
-        let base = resolve_peer_addr(addr_spec);
+        let base = resolve_peer_addr_with_timeout(addr_spec, Duration::from_secs(args.peer_resolve_timeout_secs));
         migration_report_peer_addrs.insert(
             *peer_id,
             SocketAddr::new(base.ip(), migration_report_port(base.port())),
@@ -3679,7 +3695,7 @@ mod tests {
         individual_to_record, migration_report_port, migration_transaction_id, mqtt_sink_config,
         next_durable_incarnation, population_backup_dir, population_checkpoint_bytes,
         prune_old_snapshots, record_to_individual, replay_snapshot_path, report_port,
-        resolve_peer_addr, resolve_peer_addr_with_timeout, should_ack_region,
+        resolve_peer_addr_with_timeout, should_ack_region,
         strongest_signal_outcome_strength, write_atomically, write_population_backup,
         write_replay_snapshot, MilestoneFlags, PopulationConfig, RegionPopulation,
         RegionTickReport, FOUNDERS_PER_REGION, NEWBORN_ID_BASE_OFFSET,
@@ -5218,7 +5234,7 @@ mod tests {
 
     #[test]
     fn an_ip_literal_resolves_without_touching_dns() {
-        let addr = resolve_peer_addr("127.0.0.1:9001");
+        let addr = resolve_peer_addr_with_timeout("127.0.0.1:9001", Duration::from_secs(15));
         assert_eq!(addr.to_string(), "127.0.0.1:9001");
     }
 
@@ -5227,7 +5243,7 @@ mod tests {
         // Exercises the ToSocketAddrs fallback path (not just the IP
         // literal fast path) using a hostname every environment can
         // resolve, without depending on container DNS being present.
-        let addr = resolve_peer_addr("localhost:9001");
+        let addr = resolve_peer_addr_with_timeout("localhost:9001", Duration::from_secs(15));
         assert_eq!(addr.port(), 9001);
         assert!(addr.ip().is_loopback());
     }

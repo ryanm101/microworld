@@ -37,6 +37,12 @@ x-region-node: &region-node
     context: ../..
     dockerfile: deployments/containers/Containerfile
   networks: [genesis-net]
+  # See compose.diagram.yaml's own comment on this same key: self-heals
+  # a node that crashed (e.g. a peer-DNS resolution timeout during a
+  # simultaneous cluster cold start) without ever fighting an
+  # intentional `podman stop` (which exits 0, so "on-failure" leaves it
+  # stopped).
+  restart: on-failure
 
 services:
   region-1:
@@ -57,6 +63,7 @@ services:
       - --migration-peer=4=region-4:9002
       - --migration-peer=5=region-5:9002
       - --migration-peer=6=region-6:9002
+      - --peer-resolve-timeout-secs=120
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
@@ -87,6 +94,7 @@ services:
       - --migration-peer=4=region-4:9002
       - --migration-peer=5=region-5:9002
       - --migration-peer=6=region-6:9002
+      - --peer-resolve-timeout-secs=120
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
@@ -116,6 +124,7 @@ services:
       - --migration-peer=4=region-4:9002
       - --migration-peer=5=region-5:9002
       - --migration-peer=6=region-6:9002
+      - --peer-resolve-timeout-secs=120
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
@@ -145,6 +154,7 @@ services:
       - --migration-peer=3=region-3:9002
       - --migration-peer=5=region-5:9002
       - --migration-peer=6=region-6:9002
+      - --peer-resolve-timeout-secs=120
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
@@ -174,6 +184,7 @@ services:
       - --migration-peer=3=region-3:9002
       - --migration-peer=4=region-4:9002
       - --migration-peer=6=region-6:9002
+      - --peer-resolve-timeout-secs=120
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data
@@ -203,6 +214,7 @@ services:
       - --migration-peer=3=region-3:9002
       - --migration-peer=4=region-4:9002
       - --migration-peer=5=region-5:9002
+      - --peer-resolve-timeout-secs=120
       - --voters=1,2,3,4,5
       - --learners=6
       - --storage-dir=/data

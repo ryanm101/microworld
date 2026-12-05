@@ -29,6 +29,14 @@ x-region-node: &region-node
     context: ../..
     dockerfile: deployments/containers/Containerfile
   networks: [genesis-net-diagram]
+  # Self-heals from exactly the failure mode a real 10-node simultaneous
+  # cold start produced: one node's peer-DNS resolution timing out
+  # cascades into every other node also failing to resolve *it*, and
+  # with no restart policy a crashed container just stays dead forever,
+  # requiring manual `podman start` per node. "on-failure" only retries
+  # a non-zero exit (a panic), never a clean `podman stop`/SIGTERM
+  # shutdown (which exits 0) — so this never fights an intentional stop.
+  restart: on-failure
 
 services:
   region-0:
@@ -57,6 +65,7 @@ services:
       - --migration-peer=7=region-7:9002
       - --migration-peer=8=region-8:9002
       - --migration-peer=9=region-9:9002
+      - --peer-resolve-timeout-secs=120
       - --topology=diagram
       - --voters=0,1,2,3,4
       - --learners=5,6,7,8,9
@@ -96,6 +105,7 @@ services:
       - --migration-peer=7=region-7:9002
       - --migration-peer=8=region-8:9002
       - --migration-peer=9=region-9:9002
+      - --peer-resolve-timeout-secs=120
       - --topology=diagram
       - --voters=0,1,2,3,4
       - --learners=5,6,7,8,9
@@ -134,6 +144,7 @@ services:
       - --migration-peer=7=region-7:9002
       - --migration-peer=8=region-8:9002
       - --migration-peer=9=region-9:9002
+      - --peer-resolve-timeout-secs=120
       - --topology=diagram
       - --voters=0,1,2,3,4
       - --learners=5,6,7,8,9
@@ -172,6 +183,7 @@ services:
       - --migration-peer=7=region-7:9002
       - --migration-peer=8=region-8:9002
       - --migration-peer=9=region-9:9002
+      - --peer-resolve-timeout-secs=120
       - --topology=diagram
       - --voters=0,1,2,3,4
       - --learners=5,6,7,8,9
@@ -210,6 +222,7 @@ services:
       - --migration-peer=7=region-7:9002
       - --migration-peer=8=region-8:9002
       - --migration-peer=9=region-9:9002
+      - --peer-resolve-timeout-secs=120
       - --topology=diagram
       - --voters=0,1,2,3,4
       - --learners=5,6,7,8,9
@@ -248,6 +261,7 @@ services:
       - --migration-peer=7=region-7:9002
       - --migration-peer=8=region-8:9002
       - --migration-peer=9=region-9:9002
+      - --peer-resolve-timeout-secs=120
       - --topology=diagram
       - --voters=0,1,2,3,4
       - --learners=5,6,7,8,9
@@ -286,6 +300,7 @@ services:
       - --migration-peer=7=region-7:9002
       - --migration-peer=8=region-8:9002
       - --migration-peer=9=region-9:9002
+      - --peer-resolve-timeout-secs=120
       - --topology=diagram
       - --voters=0,1,2,3,4
       - --learners=5,6,7,8,9
@@ -324,6 +339,7 @@ services:
       - --migration-peer=6=region-6:9002
       - --migration-peer=8=region-8:9002
       - --migration-peer=9=region-9:9002
+      - --peer-resolve-timeout-secs=120
       - --topology=diagram
       - --voters=0,1,2,3,4
       - --learners=5,6,7,8,9
@@ -362,6 +378,7 @@ services:
       - --migration-peer=6=region-6:9002
       - --migration-peer=7=region-7:9002
       - --migration-peer=9=region-9:9002
+      - --peer-resolve-timeout-secs=120
       - --topology=diagram
       - --voters=0,1,2,3,4
       - --learners=5,6,7,8,9
@@ -400,6 +417,7 @@ services:
       - --migration-peer=6=region-6:9002
       - --migration-peer=7=region-7:9002
       - --migration-peer=8=region-8:9002
+      - --peer-resolve-timeout-secs=120
       - --topology=diagram
       - --voters=0,1,2,3,4
       - --learners=5,6,7,8,9
